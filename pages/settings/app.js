@@ -507,9 +507,7 @@ function recordingTitle(song) {
 
 function storedRecordings() {
   const recordings = new Map();
-  for (const song of [...storedSongs].sort((a, b) =>
-    recordingTitle(a).localeCompare(recordingTitle(b), "zh-CN") || a.number - b.number
-  )) {
+  for (const song of [...storedSongs].sort((a, b) => a.number - b.number)) {
     if (!recordings.has(song.recording)) recordings.set(song.recording, []);
     recordings.get(song.recording).push(song);
   }

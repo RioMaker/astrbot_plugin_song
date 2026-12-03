@@ -726,6 +726,8 @@ async def test_legacy_songs_get_persistent_numbers_concurrently(plugin, monkeypa
     assert await collect(plugin.instance.command_library(Event("/歌库"))) == [
         "#1 旧歌\n#2 1989"
     ]
+    listed = json.loads(await plugin.instance.list_stored_songs_tool(Event()))
+    assert [song["number"] for song in listed["songs"]] == [1, 2]
     numeric_title = Event("/点歌 1989")
     assert "《1989》" in (await collect(plugin.instance.command_sing(numeric_title)))[0]
     await drain(plugin.instance)

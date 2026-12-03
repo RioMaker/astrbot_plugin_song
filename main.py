@@ -726,6 +726,7 @@ class SongPlugin(Star):
             (keyword or "").strip(),
             include_voice=include_voice,
         )
+        matches.sort(key=lambda song: song.number)
         start = (page - 1) * LIBRARY_PAGE_SIZE
         end = start + LIBRARY_PAGE_SIZE
         return json.dumps(
