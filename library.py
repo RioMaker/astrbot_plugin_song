@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -14,6 +15,7 @@ from contextlib import closing, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from stat import S_ISREG
+from time import time_ns
 
 from . import media
 from .netease import song_id_from_url
@@ -134,6 +136,7 @@ class StoredSong:
     artist: str
     voice: str
     netease_id: str
+    created_at_ns: int
     full_song: bool = False
     number: int | None = None
     version_number: int | None = None
@@ -404,7 +407,7 @@ class SongLibrary:
     def __init__(self, root: Path):
         self.root = root
 
-    def _read(self, *, pending=None):
+    def _stored_songs(self):
         songs = []
         for info in self.root.glob("*/track.json"):
             entry = info.parent
@@ -421,6 +424,19 @@ class SongLibrary:
                 audio_stat = audio.lstat()
                 if not S_ISREG(audio_stat.st_mode) or audio_stat.st_size == 0:
                     continue
+                created_at_ns = data.get("created_at_ns")
+                if type(created_at_ns) is not int or not 0 < created_at_ns < 2**63:
+                    directory = entry.stat()
+                    directory_time = (
+                        directory.st_ctime_ns
+                        if os.name == "nt"
+                        else directory.st_mtime_ns
+                    )
+                    created_at_ns = min(
+                        getattr(directory, "st_birthtime_ns", directory_time),
+                        info.stat().st_mtime_ns,
+                        audio_stat.st_mtime_ns,
+                    )
                 parameters = data.get("parameters")
                 if isinstance(parameters, dict):
                     parameters = validate_patch(
@@ -438,6 +454,7 @@ class SongLibrary:
                     StoredSong(
                         entry.name,
                         audio,
+                        created_at_ns=created_at_ns,
                         size_bytes=audio_stat.st_size,
                         full_song=data.get("full_song") is True,
                         origin=origin
@@ -481,9 +498,15 @@ class SongLibrary:
                 song.id,
             ),
         )
-        if pending is not None:
-            songs.append(pending)
-        return self._assign_numbers(songs)
+        return songs
+
+    def _read(self):
+        index = self.root / "song_numbers.sqlite3"
+        if not index.exists() and not any(self.root.glob("*/track.json")):
+            return []
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._assign_numbers(db, self._stored_songs())
 
     def _catalog_numbers(self, db, songs):
         db.execute(
@@ -504,6 +527,10 @@ class SongLibrary:
             "version_number INTEGER NOT NULL, PRIMARY KEY (recording_number, song_id), "
             "UNIQUE (recording_number, version_number))"
         )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recording_times ("
+            "recording_key TEXT PRIMARY KEY, first_version_at_ns INTEGER NOT NULL)"
+        )
         legacy = dict(db.execute("SELECT song_id, number FROM song_numbers"))
         recordings = dict(
             db.execute("SELECT recording_key, number FROM recording_numbers")
@@ -522,7 +549,7 @@ class SongLibrary:
 
         # Migrate old audio numbers in order. The first version keeps its old
         # number for the recording, and retired numbers stay reserved.
-        numbers = {}
+        numbers, first_times = {}, {}
         for song in sorted(
             songs, key=lambda song: (song.id not in legacy, legacy.get(song.id, 0))
         ):
@@ -555,33 +582,38 @@ class SongLibrary:
                     (number, song.id, version),
                 )
                 last_versions[number] = versions[version_key] = version
-            numbers[song.id] = (number, versions[version_key], keys_by_number[number])
+            recording = keys_by_number[number]
+            numbers[song.id] = (number, versions[version_key], recording)
+            first_times[recording] = min(
+                first_times.get(recording, song.created_at_ns), song.created_at_ns
+            )
+        db.executemany(
+            "INSERT INTO recording_times VALUES (?, ?) "
+            "ON CONFLICT(recording_key) DO UPDATE SET "
+            "first_version_at_ns = excluded.first_version_at_ns "
+            "WHERE excluded.first_version_at_ns < recording_times.first_version_at_ns",
+            first_times.items(),
+        )
         return numbers
 
-    def _assign_numbers(self, songs):
-        if not songs:
-            return []
-        with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            numbers = self._catalog_numbers(db, songs)
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS song_defaults ("
-                "recording_key TEXT PRIMARY KEY, song_id TEXT NOT NULL)"
-            )
-            defaults = dict(
-                db.execute("SELECT recording_key, song_id FROM song_defaults")
-            )
-            db.execute(_CREATE_SONG_REMARKS)
-            remarks = dict(db.execute("SELECT recording_key, remark FROM song_remarks"))
-            titles = {}
-            if any(song.title_from_query and song.netease_id for song in songs):
-                db.execute(_CREATE_NETEASE_TITLES)
-                titles = {
-                    song_id: (title, artist)
-                    for song_id, title, artist in db.execute(
-                        "SELECT netease_id, title, artist FROM netease_titles"
-                    )
-                }
+    def _assign_numbers(self, db, songs):
+        numbers = self._catalog_numbers(db, songs)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS song_defaults ("
+            "recording_key TEXT PRIMARY KEY, song_id TEXT NOT NULL)"
+        )
+        defaults = dict(db.execute("SELECT recording_key, song_id FROM song_defaults"))
+        db.execute(_CREATE_SONG_REMARKS)
+        remarks = dict(db.execute("SELECT recording_key, remark FROM song_remarks"))
+        titles = {}
+        if any(song.title_from_query and song.netease_id for song in songs):
+            db.execute(_CREATE_NETEASE_TITLES)
+            titles = {
+                song_id: (title, artist)
+                for song_id, title, artist in db.execute(
+                    "SELECT netease_id, title, artist FROM netease_titles"
+                )
+            }
         numbered = []
         for song in songs:
             number, version_number, recording_key = numbers[song.id]
@@ -604,6 +636,52 @@ class SongLibrary:
                 )
             )
         return numbered
+
+    def renumber(self):
+        if not self.root.is_dir():
+            return [], 0
+        with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            songs = self._assign_numbers(db, self._stored_songs())
+            active = {song.number for song in songs}
+            ordered = [
+                (number, key)
+                for number, key in db.execute(
+                    "SELECT r.number, r.recording_key FROM recording_numbers AS r "
+                    "JOIN recording_times AS t USING (recording_key) "
+                    "ORDER BY t.first_version_at_ns, r.number"
+                )
+                if number in active
+            ]
+            numbers = {old: new for new, (old, _) in enumerate(ordered, 1)}
+            aliases = [
+                (key, numbers[old])
+                for key, old in db.execute(
+                    "SELECT recording_key, recording_number FROM recording_aliases"
+                )
+                if old in numbers
+            ]
+            versions = [
+                (numbers[old], song_id, version)
+                for old, song_id, version in db.execute(
+                    "SELECT recording_number, song_id, version_number FROM recording_versions"
+                )
+                if old in numbers
+            ]
+
+            # Rebuild the index in one transaction so swapped numbers cannot collide.
+            db.execute("DELETE FROM song_numbers")
+            db.execute("DELETE FROM recording_aliases")
+            db.execute("DELETE FROM recording_versions")
+            db.execute("DELETE FROM recording_numbers")
+            db.executemany(
+                "INSERT INTO recording_numbers VALUES (?, ?)",
+                ((numbers[old], key) for old, key in ordered),
+            )
+            db.executemany("INSERT INTO recording_aliases VALUES (?, ?)", aliases)
+            db.executemany("INSERT INTO recording_versions VALUES (?, ?, ?)", versions)
+        numbered = [replace(song, number=numbers[song.number]) for song in songs]
+        return numbered, len(numbers)
 
     def cache_netease_titles(self, details):
         titles = []
@@ -745,6 +823,7 @@ class SongLibrary:
         return StoredSong(
             track_id,
             target / "audio.mp3",
+            created_at_ns=time_ns(),
             full_song=full_song,
             origin=origin,
             provider=provider or ("flowbee" if origin == "preload" else ""),
@@ -763,7 +842,9 @@ class SongLibrary:
             **fields,
         )
 
-    def online_song(self, cover, query, voice, mix_key, settings, mix):
+    def online_song(
+        self, cover, query, voice, mix_key, settings, mix, *, created_at_ns
+    ):
         title = _clean_song_text(cover.title)
         if not text_key(title):
             title = "点播歌曲"
@@ -786,6 +867,7 @@ class SongLibrary:
         return StoredSong(
             track_id,
             self.root / track_id / "audio.mp3",
+            created_at_ns=created_at_ns,
             full_song=settings.full_song,
             origin="online",
             provider=settings.generation_provider,
@@ -844,14 +926,18 @@ class SongLibrary:
         audio = stage / "audio.mp3"
         song = replace(song, size_bytes=audio.stat().st_size)
         if previous is None:
-            return await self._publish(song, stage)
+            return await asyncio.to_thread(self._publish, song, stage)
         target = self._existing_directory(previous)
         if song.parameters is None:
             audio.replace(previous.path)
             return song
 
         # Publish the new audio and its parameters together through the track index.
-        updated = replace(song, path=target / f"audio-{uuid.uuid4().hex}.mp3")
+        updated = replace(
+            song,
+            path=target / f"audio-{uuid.uuid4().hex}.mp3",
+            created_at_ns=previous.created_at_ns,
+        )
         self._write_track(updated, stage)
         audio.replace(updated.path)
         try:
@@ -870,6 +956,7 @@ class SongLibrary:
                 "artist",
                 "voice",
                 "netease_id",
+                "created_at_ns",
                 "full_song",
                 "origin",
                 "provider",
@@ -889,17 +976,23 @@ class SongLibrary:
             encoding="utf-8",
         )
 
-    async def _publish(self, song, stage):
-        try:
-            *_, song = await asyncio.to_thread(self._read, pending=song)
-        except sqlite3.Error as exc:
-            raise SettingsError("无法保存歌库序号。", 500) from exc
-        self._write_track(song, stage)
+    def _publish(self, song, stage):
         target = song.path.parent
+        published = False
         try:
-            stage.rename(target)
-        except OSError as exc:
-            if target.exists():
-                raise SettingsError("这首歌的同一版本已经入库。", 409) from exc
-            raise
+            with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                *_, song = self._assign_numbers(db, [*self._stored_songs(), song])
+                self._write_track(song, stage)
+                try:
+                    stage.rename(target)
+                except OSError as exc:
+                    if target.exists():
+                        raise SettingsError("这首歌的同一版本已经入库。", 409) from exc
+                    raise
+                published = True
+        except sqlite3.Error as exc:
+            if published:
+                target.rename(stage)
+            raise SettingsError("无法保存歌库序号。", 500) from exc
         return song

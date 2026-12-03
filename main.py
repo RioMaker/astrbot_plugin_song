@@ -10,7 +10,7 @@ from contextlib import suppress
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time_ns
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
@@ -129,6 +129,7 @@ class SongPlugin(Star):
             ("library/remark", self.page_library_remark, "POST"),
             ("library/default", self.page_library_default, "POST"),
             ("library/delete", self.page_library_delete, "POST"),
+            ("library/renumber", self.page_library_renumber, "POST"),
             ("library/progress", self.page_library_progress, "GET"),
             ("library/audio", self.page_library_audio, "GET"),
             ("replicate/check", self.page_check, "POST"),
@@ -387,6 +388,7 @@ class SongPlugin(Star):
                 alias=alias,
                 mix_key=mix_key,
                 clip=clip,
+                created_at_ns=time_ns(),
             )
         )
         if command_request:
@@ -429,6 +431,7 @@ class SongPlugin(Star):
         alias,
         mix_key,
         clip,
+        created_at_ns,
     ):
         self._queued -= 1
         error = ""
@@ -452,6 +455,7 @@ class SongPlugin(Star):
                 mix_key,
                 settings,
                 mix,
+                created_at_ns=created_at_ns,
             )
             stored = await self._save_cover(entry, cover.path, clip)
             await self.usage.commit(ticket)
@@ -515,6 +519,8 @@ class SongPlugin(Star):
     async def _save_cover(self, entry, path, clip):
         async with self._library_lock:
             songs = await self.library.songs()
+            if clip:
+                clip = next((song for song in songs if song.id == clip.id), None)
             for song in songs:
                 if library.same_version(song, entry) and (
                     song.full_song or not entry.full_song and song.generated_clip
@@ -939,16 +945,35 @@ class SongPlugin(Star):
     async def page_library_list(self):
         async with self._library_lock:
             revision = self._catalog_revision
-            return {
-                "songs": [song.dashboard() for song in await self.library.songs()],
-                **self._library_progress(),
-                "revision": revision,
-            }
+            return self._library_catalog(await self.library.songs(), revision)
+
+    def _library_catalog(self, songs, revision):
+        return {
+            "songs": [song.dashboard() for song in songs],
+            **self._library_progress(),
+            "revision": revision,
+        }
 
     async def page_library_import(self):
         song = await self.library.import_mp3(await self._body())
-        self._catalog_revision = uuid.uuid4().hex
+        async with self._library_lock:
+            self._catalog_revision = uuid.uuid4().hex
         return {"song": song.dashboard()}
+
+    async def page_library_renumber(self):
+        if (await self._body()).get("confirmed") is not True:
+            raise SettingsError("请先确认整理歌库序号。")
+        async with self._library_lock:
+            songs, count = await asyncio.to_thread(self.library.renumber)
+            numbers = {song.reference: song.number for song in songs}
+            for reference, job in self._library_jobs.items():
+                if reference in numbers:
+                    job["number"] = numbers[reference]
+                    if "song" in job:
+                        job["song"]["number"] = job["number"]
+            self._catalog_revision = uuid.uuid4().hex
+            catalog = self._library_catalog(songs, self._catalog_revision)
+            return {"count": count, **catalog}
 
     def _library_generation(self, payload, source):
         parameters = payload.get("parameters", {})
@@ -1154,6 +1179,8 @@ class SongPlugin(Star):
         return self._library_progress()
 
     def _finish_library_job(self, job, **result):
+        if "song" in result and job["number"] is not None:
+            result["song"]["number"] = job["number"]
         job.update(result)
         reference = job["reference"]
         self._library_pending.pop(reference, None)

@@ -586,6 +586,7 @@ function updateStoredControls() {
   const disabled = storedBusy || !state;
   $("stored-import").disabled = disabled;
   $("stored-generate").disabled = disabled;
+  $("stored-renumber").disabled = disabled || !catalogRevision;
   const atLimit = storedJobsAtLimit();
   for (const action of $("stored-list").querySelectorAll("button")) {
     if (action.hasAttribute("data-preview")) continue;
@@ -831,6 +832,26 @@ async function setDefaultVersion(song) {
   }
 }
 
+const renumberDialog = $("stored-renumber-dialog");
+$("stored-renumber").addEventListener("click", () => {
+  renumberDialog.returnValue = "cancel";
+  renumberDialog.showModal();
+});
+renumberDialog.addEventListener("close", async () => {
+  if (renumberDialog.returnValue !== "renumber" || storedBusy) return;
+  setStoredBusy(true);
+  storedStatus("正在整理歌库序号…");
+  try {
+    const catalog = await bridge.apiPost("library/renumber", { confirmed: true });
+    applyStoredCatalog(catalog);
+    storedStatus(catalog.count ? `已整理 ${catalog.count} 首歌曲的序号。` : "歌库暂无歌曲，下次入库从 #1 开始编号。");
+  } catch (error) {
+    storedStatus(error.message || "整理歌库序号失败。", true);
+  } finally {
+    setStoredBusy(false);
+  }
+});
+
 $("stored-search").addEventListener("input", renderStoredSongs);
 $("stored-file").addEventListener("change", () => {
   const file = $("stored-file").files[0];
@@ -1046,6 +1067,7 @@ function renderPreviewVersions(reference = $("preview-version").value) {
   select.replaceChildren(...versions.map((song) => new Option(previewVersionLabel(song), song.reference)));
   select.value = chosen?.reference || "";
   if (previous !== select.value) resetPreview();
+  $("preview-download").download = chosen ? `${chosen.title}-${storedVersionNumber(chosen)}.mp3` : "";
   select.disabled = !chosen;
   $("preview-play").disabled = !chosen;
 }
@@ -1090,7 +1112,6 @@ async function previewAudio(song) {
     previewURL = URL.createObjectURL(new Blob([decodePreview(result.audio_base64)], { type: "audio/mpeg" }));
     player.src = previewURL;
     $("preview-download").href = previewURL;
-    $("preview-download").download = `${song.title}-${storedVersionNumber(song)}.mp3`;
     $("preview-player-area").hidden = false;
     previewStatus(versionDetails(song));
     player.play().catch(() => {});
@@ -1116,6 +1137,10 @@ async function loadStoredSongs() {
   const request = ++catalogRequest;
   const catalog = await bridge.apiGet("library/list");
   if (storedBusy || request !== catalogRequest) return;
+  applyStoredCatalog(catalog);
+}
+
+function applyStoredCatalog(catalog) {
   const selection = $("preview-version").value;
   const replaced = catalog.jobs.find((job) => job.reference === selection && job.replacing && job.status === "succeeded");
   if (replaced && !storedJobs.some((job) => job.id === replaced.id && job.status === "succeeded")) resetPreview();

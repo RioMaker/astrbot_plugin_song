@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -869,6 +870,101 @@ async def test_migrate_legacy_version_numbers_before_the_first_import(
     ]
 
 
+async def test_library_renumber_keeps_first_version_time_and_playback(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    monkeypatch.setattr(
+        plugin.main.library, "time_ns", Mock(side_effect=[10, 30, 20, 40, 50])
+    )
+    removed = (await add_stored(plugin, title="已删除"))["song"]
+    later = (await add_stored(plugin, title="稻香"))["song"]
+    original = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
+    preferred = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
+    plugin.request.payload = {"reference": preferred["reference"]}
+    assert (await plugin.route("library/default")())["is_default"]
+    plugin.request.payload["remark"] = "晚安曲"
+    assert (await plugin.route("library/remark")())["remark"] == "晚安曲"
+    for song in (removed, original):
+        reference = song["reference"]
+        plugin.request.payload = {"reference": reference}
+        assert (await plugin.route("library/delete")()) == {"reference": reference}
+
+    before = await plugin.route("library/list")()
+    renumber = plugin.route("library/renumber")
+    plugin.request.payload = {"confirmed": "true"}
+    assert (await renumber())["status"] == 400
+    plugin.request.payload = {"confirmed": True}
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin.request, "username", "")
+        assert (await renumber())["status"] == 401
+
+    catalog = plugin.instance.library
+    with closing(sqlite3.connect(catalog.root / "song_numbers.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TRIGGER fail_renumber BEFORE INSERT ON recording_numbers "
+            "BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+        )
+        assert (await renumber())["status"] == 500
+        assert await plugin.route("library/list")() == before
+        db.execute("DROP TRIGGER fail_renumber")
+
+    result = await renumber()
+    assert result["count"] == 2
+    assert result["revision"] != before["revision"]
+    assert (await renumber())["songs"] == result["songs"]
+    instance = plugin.instance
+    instance.library = type(catalog)(catalog.root)
+    songs = {
+        song["reference"]: song
+        for song in (await plugin.route("library/list")())["songs"]
+    }
+    assert songs[later["reference"]] == {**later, "number": 2}
+    assert songs[preferred["reference"]] == {
+        **preferred,
+        "number": 1,
+        "title": "晚安曲",
+        "remark": "晚安曲",
+        "is_default": True,
+    }
+    assert await collect(instance.command_library(Event("/歌库"))) == [
+        "#1 晚安曲（整首）\n#2 稻香"
+    ]
+    event = Event("/点歌 #1")
+    assert "《晚安曲》" in (await collect(instance.command_sing(event)))[0]
+    await drain(instance)
+    assert preferred["reference"][1:] in event.sent[-1].file
+    assert (await add_stored(plugin, title="新歌"))["song"]["number"] == 3
+
+
+async def test_library_renumber_uses_legacy_file_times(plugin):
+    catalog = plugin.instance.library
+    newer = catalog.new_song({"title": "后点的歌"})
+    earlier = catalog.new_song({"title": "先点的歌"})
+    for song, second in ((newer, 1_700_000_020), (earlier, 1_700_000_010)):
+        song.path.parent.mkdir(parents=True)
+        song.path.write_bytes(b"ID3fake")
+        info = song.path.with_name("track.json")
+        info.write_text(json.dumps({"title": song.title}), encoding="utf-8")
+        for path in (song.path, info):
+            os.utime(path, (second, second))
+    with closing(sqlite3.connect(catalog.root / "song_numbers.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TABLE song_numbers (number INTEGER PRIMARY KEY, song_id TEXT NOT NULL UNIQUE)"
+        )
+        db.executemany(
+            "INSERT INTO song_numbers VALUES (?, ?)",
+            [(7, newer.id), (9, earlier.id), (99, "0000000000000000")],
+        )
+
+    plugin.request.payload = {"confirmed": True}
+    result = await plugin.route("library/renumber")()
+    assert {song["reference"]: song["number"] for song in result["songs"]} == {
+        earlier.reference: 1,
+        newer.reference: 2,
+    }
+
+
 async def test_library_only_blocks_online_generation_on_a_miss(plugin):
     plugin.config["library_only"] = True
     response = await plugin.instance.sing_song_tool(Event(), "晴天")
@@ -1734,37 +1830,58 @@ async def test_failed_full_upgrade_refunds_and_keeps_the_playable_clip(plugin):
 async def test_song_remark_follows_an_upgrade_that_adds_a_source_id(
     plugin, monkeypatch, tmp_path
 ):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
     instance = plugin.instance
+    removed = (await add_stored(plugin, title="已删除"))["song"]
     await collect(instance.command_sing(Event("/点歌 晴天")))
     await drain(instance)
-    (clip,) = await instance.library.songs()
+    clip = next(
+        song for song in await instance.library.songs() if song.origin == "online"
+    )
     assert not clip.netease_id
+    plugin.request.payload = {"reference": removed["reference"]}
+    await plugin.route("library/delete")()
+    other = (await add_stored(plugin, title="稻香"))["song"]
     plugin.request.payload = {"reference": clip.reference, "remark": "晚安曲"}
     assert (await plugin.route("library/remark")())["remark"] == "晚安曲"
     plugin.config["full_song"] = True
 
     audio = tmp_path / "whole.mp3"
     audio.write_bytes(b"ID3whole")
-    sing = AsyncMock(
-        return_value=plugin.singer.Cover(
+    release = asyncio.Event()
+
+    async def finish_upgrade(*args, **kwargs):
+        await release.wait()
+        return plugin.singer.Cover(
             audio, "晴天", "周杰伦", "小雪", 25, False, netease_id="123"
         )
-    )
+
+    sing = AsyncMock(side_effect=finish_upgrade)
     monkeypatch.setattr(instance.singer, "sing", sing)
     event = Event("/点歌 晚安曲")
     assert "收到" in (await collect(instance.command_sing(event)))[0]
-    await drain(instance)
+    plugin.request.payload = {"confirmed": True}
+    renumber = plugin.route("library/renumber")
+    try:
+        assert (await renumber())["count"] == 2
+    finally:
+        release.set()
+        await drain(instance)
 
     assert sing.await_args.args[1] == "晴天 周杰伦"
     assert "《晚安曲》" in event.sent[0].text
-    (whole,) = await instance.library.songs()
+    assert (await renumber())["count"] == 2
+    instance.library = type(instance.library)(instance.library.root)
+    tracks = {song.reference: song for song in await instance.library.songs()}
+    whole = next(song for song in tracks.values() if song.netease_id == "123")
     assert whole.full_song and whole.netease_id == "123"
     assert (whole.title, whole.remark) == ("晴天", "晚安曲")
-    assert whole.command_reference == clip.command_reference
+    assert whole.recording_key == clip.recording_key
+    assert (whole.number, tracks[other["reference"]].number) == (1, 2)
     assert whole.version_number == clip.version_number + 1
     assert await collect(
-        instance.command_library(Event(f"/歌库 {clip.command_reference}"))
-    ) == [f"{clip.command_reference} 晚安曲（整首）"]
+        instance.command_library(Event(f"/歌库 {whole.command_reference}"))
+    ) == [f"{whole.command_reference} 晚安曲（整首）"]
     assert not clip.path.exists()
 
 

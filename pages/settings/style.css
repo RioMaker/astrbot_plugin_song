@@ -79,7 +79,7 @@ audio{width:100%;height:36px}
 .stored-jobs{list-style:none;margin:8px 0 0;padding:0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .stored-jobs li+li{margin-top:5px}
 .stored-jobs .error,#stored-status.error{color:var(--danger)}
-.stored-toolbar{grid-template-columns:minmax(0,1fr);margin-top:16px}
+.stored-toolbar{grid-template-columns:minmax(0,1fr) auto;align-items:center;margin-top:16px}
 .stored-list,.stored-versions{list-style:none;padding:0;margin:0}
 .stored-list{max-height:32rem;overflow:auto;margin-top:12px}
 .stored-recording{padding:12px;border:1px solid var(--line);border-radius:12px;margin-bottom:8px}

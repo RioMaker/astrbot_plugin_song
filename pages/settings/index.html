@@ -238,8 +238,20 @@
       </section>
       <div class="toolbar stored-toolbar">
         <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、备注、原唱、版本或音色">
+        <button id="stored-renumber" class="secondary" type="button" disabled>整理序号</button>
       </div>
       <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"></ul>
+      <dialog id="stored-renumber-dialog" class="stored-dialog" aria-labelledby="stored-renumber-title" aria-describedby="stored-renumber-message">
+        <form method="dialog">
+          <h3 id="stored-renumber-title">整理歌库序号</h3>
+          <p id="stored-renumber-message">全库歌曲将按首版点歌时间从早到晚排序，主编号从 #1 连续重排。原有的点歌编号可能指向其他歌曲。</p>
+          <p class="help">导入歌曲按入库时间排序。缺少原始时间的旧版本按现存文件时间估算。</p>
+          <div class="inline-actions end">
+            <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
+            <button class="primary" type="submit" value="renumber">确认整理</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="stored-remark-dialog" class="stored-dialog" aria-labelledby="stored-remark-heading">
         <form id="stored-remark-form">
           <h3 id="stored-remark-heading">编辑歌曲备注</h3>
