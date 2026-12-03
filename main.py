@@ -150,6 +150,8 @@ class SongPlugin(Star):
         is_admin = self._is_admin(settings, event)
         admin_private = is_admin and not group_id
         if not (admin_private or settings.allows(group_id)):
+            if settings.enabled and group_id and settings.open_library_to_all_groups:
+                return replace(settings, library_only=True)
             return None
         if is_admin:
             return replace(settings, library_only=False, allow_user_mix=True)

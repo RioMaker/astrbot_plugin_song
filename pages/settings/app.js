@@ -69,7 +69,7 @@ function idList(id) {
 }
 function renderGroupWhitelist() {
   const ids = [...new Set(idList("groups"))];
-  $("group-count").textContent = ids.length ? `已填写 ${ids.length} 个群` : "空 · 所有群都被拒绝";
+  $("group-count").textContent = ids.length ? `已填写 ${ids.length} 个群` : "未填写群号";
   const savedIds = new Set(state.settings.allowed_group_ids);
   const unavailable = groupNames === null ? "正在读取群名…" : "群名暂不可用";
   const rows = ids.filter((id) => /^[0-9]{1,30}$/.test(id)).map((id) => {
@@ -301,6 +301,7 @@ function render(next) {
   $("version").textContent = `v${state.version}`;
   $("token-env").textContent = state.token_env;
   $("enabled").checked = s.enabled;
+  $("open-library-to-all-groups").checked = s.open_library_to_all_groups;
   $("allow-private").checked = s.allow_private;
   $("library-only").checked = s.library_only;
   $("allow-user-mix").checked = s.allow_user_mix;
@@ -390,7 +391,10 @@ function renderConnection() {
   const canPlay = storedSongs.length || ((!s.library_only || hasAdmins) && onlineReady);
   const badge = $("connection");
   badge.className = "badge";
-  if (!regularAccess && !hasAdmins) {
+  if (s.enabled && s.open_library_to_all_groups) {
+    badge.textContent = storedSongs.length ? "已向所有群开放歌库" : "已向所有群开放歌库 · 暂无歌曲";
+    badge.classList.toggle("ready", storedSongs.length > 0);
+  } else if (!regularAccess && !hasAdmins) {
     badge.textContent = s.enabled ? "白名单为空 · 未开放私聊" : "群聊和普通私聊已关闭";
   } else if (!canPlay) badge.textContent = "等待导入歌曲或配置在线翻唱";
   else {
@@ -402,6 +406,7 @@ function renderConnection() {
 function changes() {
   const result = {
     enabled: $("enabled").checked,
+    open_library_to_all_groups: $("open-library-to-all-groups").checked,
     library_only: $("library-only").checked,
     allow_private: $("allow-private").checked,
     allow_user_mix: $("allow-user-mix").checked,

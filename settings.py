@@ -62,6 +62,7 @@ VOICE_FIELDS = tuple(Voice.__dataclass_fields__)
 @dataclass(frozen=True)
 class Settings:
     enabled: bool = True
+    open_library_to_all_groups: bool = False
     library_only: bool = False
     generation_provider: str = "replicate"
     flowbee_api_key: str = field(default="", repr=False)
@@ -321,6 +322,7 @@ def validate_patch(values, strict_voices=True):
     result = dict(values)
     for key in (
         "enabled",
+        "open_library_to_all_groups",
         "library_only",
         "allow_private",
         "allow_user_mix",

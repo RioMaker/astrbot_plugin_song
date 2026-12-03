@@ -32,6 +32,7 @@ async def test_empty_whitelist_denies_everything(plugin):
 
 
 async def test_private_chat_needs_switch(plugin):
+    plugin.config["open_library_to_all_groups"] = True
     event = Event("/点歌", group="")
     assert await collect(plugin.instance.command_sing(event)) == []
     plugin.config["allow_private"] = True
@@ -43,6 +44,7 @@ async def test_private_chat_needs_switch(plugin):
 async def test_qq_admin_can_use_private_commands_and_tools(plugin, monkeypatch):
     plugin.config.update(
         enabled=False,
+        open_library_to_all_groups=True,
         allow_private=False,
         allowed_group_ids=[],
         admin_qq_ids=["42"],
@@ -56,6 +58,7 @@ async def test_qq_admin_can_use_private_commands_and_tools(plugin, monkeypatch):
         instance.singer, "candidates", AsyncMock(return_value=[candidate])
     )
 
+    assert await collect(instance.command_library(Event("/歌库"))) == []
     assert "歌库" in (await collect(instance.command_library(admin)))[0]
     assert json.loads(await instance.list_voices_tool(admin))["default"] == "xue"
     assert json.loads(await instance.list_stored_songs_tool(admin))["songs"] == []
@@ -339,6 +342,7 @@ async def test_group_names_recover_after_offline_and_skip_empty_whitelist(plugin
 
 async def test_save_round_trip_and_stale_revision(plugin):
     state = await plugin.route("state")()
+    assert state["settings"]["open_library_to_all_groups"] is False
     plugin.request.query = {"revision": state["revision"]}
     assert await plugin.route("state")() == {"revision": state["revision"]}
 
@@ -353,6 +357,7 @@ async def test_save_round_trip_and_stale_revision(plugin):
     assert external["settings"]["clip_duration"] == 40
     changes = {
         "allowed_group_ids": ["123", 456],
+        "open_library_to_all_groups": True,
         "admin_qq_ids": [" 42 ", "42", 1000],
         "clip_duration": 30,
         "replicate_api_token": "",
@@ -364,6 +369,8 @@ async def test_save_round_trip_and_stale_revision(plugin):
     plugin.request.payload["revision"] = external["revision"]
     saved = await plugin.route("settings/save")()
     assert saved["settings"]["allowed_group_ids"] == ["123", "456"]
+    assert saved["settings"]["open_library_to_all_groups"] is True
+    assert plugin.config.saved["open_library_to_all_groups"] is True
     assert saved["settings"]["admin_qq_ids"] == ["42", "1000"]
     assert plugin.config.saved["admin_qq_ids"] == ["42", "1000"]
     assert saved["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
@@ -716,6 +723,59 @@ async def test_library_only_blocks_online_generation_on_a_miss(plugin):
     assert not plugin.fake.calls
     plugin.request.payload = {"voice": "xue", "song": "晴天"}
     assert (await plugin.route("test/start")())["status"] == 400
+
+
+async def test_all_groups_can_play_the_library_without_upgrading_clips(
+    plugin, monkeypatch
+):
+    plugin.config.update(
+        open_library_to_all_groups=True,
+        allowed_group_ids=[],
+        admin_qq_ids=["42"],
+        full_song=True,
+    )
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    song = (await add_stored(plugin, full_song=False))["song"]
+    instance = plugin.instance
+    member = Event("/歌库 周杰伦", group="999", sender="43")
+    assert await collect(instance.command_library(member)) == ["#1 晴天（片段）"]
+    listed = json.loads(await instance.list_stored_songs_tool(member, "晴天"))
+    assert [entry["reference"] for entry in listed["songs"]] == [song["reference"]]
+    candidates = json.loads(await instance.confirm_song_tool(member, "晴天"))
+    assert candidates["candidates"] == listed["songs"]
+
+    member.message_str = "/点歌 晴天"
+    admin = Event("/点歌 #1", group="999")
+    for event in (member, admin):
+        assert "歌库" in (await collect(instance.command_sing(event)))[0]
+    ai_request = Event(group="999")
+    assert "歌库" in await instance.sing_song_tool(ai_request, song["reference"])
+    await drain(instance)
+    for event in (member, admin, ai_request):
+        assert isinstance(event.sent[-1], Record)
+        assert song["reference"][1:] in event.sent[-1].file
+    assert not plugin.fake.calls
+    assert (await instance.usage.summary())["total_24h"] == 0
+
+
+async def test_open_library_keeps_generation_in_whitelisted_groups(plugin, monkeypatch):
+    plugin.config.update(open_library_to_all_groups=True, admin_qq_ids=["42"])
+    instance = plugin.instance
+    candidates = AsyncMock(return_value=[])
+    monkeypatch.setattr(instance.singer, "candidates", candidates)
+    miss = plugin.main.LIBRARY_MISS
+    for sender in ("42", "43"):
+        outsider = Event("/点歌 晴天", group="999", sender=sender)
+        assert await collect(instance.command_sing(outsider)) == [miss]
+        assert await instance.sing_song_tool(outsider, "晴天") == miss
+        assert "没有匹配" in await instance.confirm_song_tool(outsider, "晴天")
+    candidates.assert_not_awaited()
+    assert not instance._tasks
+
+    listed = Event("/点歌 晴天", group="123", sender="43")
+    assert "收到" in (await collect(instance.command_sing(listed)))[0]
+    await drain(instance)
+    assert plugin.fake.calls == [("晴天", "xue", {})]
 
 
 async def test_import_rejects_invalid_and_duplicate_audio(plugin, monkeypatch):

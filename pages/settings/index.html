@@ -22,11 +22,13 @@
           <div class="section-head"><div><span class="step">01</span><h3>访问控制</h3></div><label class="switch-label"><input id="enabled" type="checkbox">开放群聊和普通私聊</label></div>
           <label class="label" for="admin-qq-ids">管理员 QQ 号</label>
           <textarea id="admin-qq-ids" rows="3" spellcheck="false" placeholder="每行一个 QQ 号" aria-describedby="admin-qq-help"></textarea>
-          <p id="admin-qq-help" class="help">管理员可直接私聊，在私聊和已开放群里点歌均免冷却、每日次数和同时生成上限。</p>
+          <p id="admin-qq-help" class="help">管理员可直接私聊，在私聊和白名单群在线生成均免冷却、每日次数和同时生成上限。</p>
           <label class="label" for="groups">群白名单 <span id="group-count" class="small-status"></span></label>
-          <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号；留空 = 所有群都不能使用"></textarea>
+          <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
           <ul id="whitelist-groups" class="group-list" aria-label="白名单群名" tabindex="0" hidden></ul>
-          <p class="help">默认全部拒绝：只有列在这里的群可以点歌。其他群里点歌指令会被静默忽略，AI 也无法调用唱歌工具。</p>
+          <p class="help">白名单群可使用歌库，并按当前设置在线生成。名单留空时，所有群的在线生成权限均关闭。</p>
+          <label class="check-row"><input id="open-library-to-all-groups" type="checkbox" aria-describedby="all-groups-library-help">向所有群开放歌库</label>
+          <p id="all-groups-library-help" class="help">开启后，名单外的群也能用 /歌库 查看曲目，用 /点歌 播放已入库歌曲。群聊仍受总开关控制。</p>
           <label class="check-row"><input id="allow-private" type="checkbox">允许普通用户私聊点歌</label>
           <label class="check-row"><input id="library-only" type="checkbox">普通用户仅播放已入库歌曲</label>
         </section>
