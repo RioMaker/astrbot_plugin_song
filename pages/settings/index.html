@@ -100,8 +100,11 @@
           </div>
           <p id="range-help" class="help"></p>
           <div class="grid four">
-            <div><label class="label" for="pitch">全局升降调（半音）</label><input id="pitch" type="number" required min="-24" max="24" step="1"></div>
-            <div><label class="label" for="pitch-mode">跨性别变调</label><select id="pitch-mode"></select></div>
+            <div>
+              <label class="label" for="pitch">全局升降调（半音）</label>
+              <input id="pitch" type="number" required min="-24" max="24" step="1" aria-describedby="pitch-help">
+              <p id="pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
+            </div>
             <div><label class="label" for="instrumental">默认伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
             <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
           </div>
@@ -169,7 +172,11 @@
             <label class="label" for="v-desc">简介</label>
             <input id="v-desc" type="text" maxlength="200">
             <div class="grid three">
-              <div><label class="label" for="v-pitch">额外升降调</label><input id="v-pitch" type="number" min="-24" max="24" step="1"></div>
+              <div>
+                <label class="label" for="v-pitch">额外升降调（半音）</label>
+                <input id="v-pitch" type="number" min="-24" max="24" step="1" aria-describedby="v-pitch-help">
+                <p id="v-pitch-help" class="help">-24 到 +24。</p>
+              </div>
               <div><label class="label" for="v-index">index_rate（0～1）</label><input id="v-index" type="number" min="0" max="1" step="0.01"></div>
               <div><label class="label" for="v-protect">protect（0～0.5）</label><input id="v-protect" type="number" min="0" max="0.5" step="0.01"></div>
             </div>
@@ -236,9 +243,12 @@
             <div><label class="label" for="version-start">片段开始（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
             <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
           </div>
-          <div class="grid version-pair">
-            <div><label class="label" for="version-pitch">升降调（半音）</label><input id="version-pitch" type="number" required min="-24" max="24" step="1"></div>
-            <div><label class="label" for="version-pitch-mode">跨性别变调</label><select id="version-pitch-mode"></select></div>
+          <div class="grid three">
+            <div>
+              <label class="label" for="version-pitch">升降调（半音）</label>
+              <input id="version-pitch" type="number" required min="-24" max="24" step="1" aria-describedby="version-pitch-help">
+              <p id="version-pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
+            </div>
             <div><label class="label" for="version-instrumental">伴奏音量（dB）</label><input id="version-instrumental" type="number" required min="-60" max="12" step="1"></div>
             <div><label class="label" for="version-backup">和声音量（dB）</label><input id="version-backup" type="number" required min="-60" max="12" step="1"></div>
           </div>

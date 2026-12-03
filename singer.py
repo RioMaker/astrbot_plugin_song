@@ -11,10 +11,9 @@ import aiohttp
 
 from . import flowbee, media, netease
 from .replicate_api import Replicate, ReplicateError, ascii_url
-from .settings import VOLUME_MAX, VOLUME_MIN
+from .settings import PITCH_MAX, PITCH_MIN, PITCH_OFFSETS, VOLUME_MAX, VOLUME_MIN
 
 OUTPUT_TTL_SECONDS = 6 * 3600
-_OCTAVES = {"male-to-female": 1, "female-to-male": -1}
 
 
 class SingError(Exception):
@@ -38,10 +37,9 @@ def _clamp(value, minimum, maximum):
 
 
 def build_payload(settings, voice, song_url, mix=None):
-    """AICoverGen input; octave shifts fold into the whole-mix transpose."""
+    """Build AICoverGen input with the total semitone shift."""
     mix = mix if settings.allow_user_mix and mix else {}
-    octaves = _OCTAVES.get(settings.pitch_mode, 0)
-    pitch = _clamp(settings.pitch + voice.pitch + octaves * 12, -24, 24)
+    pitch = settings.pitch + voice.pitch + PITCH_OFFSETS.get(settings.pitch_mode, 0)
     instrumental = mix.get("instrumental_volume", settings.instrumental_volume)
     backup = mix.get("backup_vocals_volume", settings.backup_vocals_volume)
     return {
@@ -49,7 +47,7 @@ def build_payload(settings, voice, song_url, mix=None):
         "rvc_model": "CUSTOM",
         "custom_rvc_model_download_url": ascii_url(voice.model_url),
         "pitch_change": "no-change",
-        "pitch_change_all": pitch,
+        "pitch_change_all": _clamp(pitch, PITCH_MIN, PITCH_MAX),
         "index_rate": float(voice.index_rate),
         "filter_radius": 3,
         "rms_mix_rate": 0.25,

@@ -5,7 +5,7 @@ const NAME_RE = /^[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}$/;
 const EDITOR = [["v-name", "name"], ["v-label", "label"], ["v-url", "model_url"], ["v-gender", "gender"], ["v-desc", "description"], ["v-preview", "preview_url"], ["v-pitch", "pitch"], ["v-index", "index_rate"], ["v-protect", "protect"]];
 const NUMBERS = [
   ["timeout", "prediction_timeout_seconds"], ["clip-start", "clip_start"],
-  ["clip-duration", "clip_duration"], ["pitch", "pitch"], ["instrumental", "instrumental_volume"],
+  ["clip-duration", "clip_duration"], ["instrumental", "instrumental_volume"],
   ["backup", "backup_vocals_volume"], ["cooldown", "cooldown_seconds"],
   ["per-user", "per_user_daily"], ["per-group", "per_group_daily"], ["total", "total_daily"],
   ["clip-per-user", "clip_per_user_daily"], ["clip-per-group", "clip_per_group_daily"],
@@ -16,7 +16,7 @@ const PROVIDER_NAMES = { flowbee: "FlowBee", replicate: "Replicate" };
 const STORED_REPLICATE_VOICE = ":stored-voice";
 const VERSION_NUMBERS = [
   ["version-start", "clip_start"], ["version-duration", "clip_duration"],
-  ["version-pitch", "pitch"], ["version-instrumental", "instrumental_volume"],
+  ["version-instrumental", "instrumental_volume"],
   ["version-backup", "backup_vocals_volume"],
 ];
 let state = null;
@@ -68,6 +68,15 @@ function updateSaveState() {
 function markDirty() {
   dirty = true;
   updateSaveState();
+}
+function displayedPitch({ pitch, pitch_mode }) {
+  const [min, max] = state.pitch_range;
+  return Math.max(min, Math.min(max, pitch + (state.pitch_offsets[pitch_mode] ?? 0)));
+}
+function renderPitch(id, parameters) {
+  const input = $(id);
+  input.value = displayedPitch(parameters);
+  delete input.dataset.edited;
 }
 function setBusy(value) {
   busy = value;
@@ -311,9 +320,7 @@ function render(next) {
   $("key-state").textContent = credentialStatus(s.key_source);
   $("model").value = s.replicate_model;
   $("model-version").value = s.replicate_model_version;
-  const mode = $("pitch-mode");
-  if (!mode.options.length) for (const [value, label] of Object.entries(state.pitch_modes)) mode.add(new Option(label, value));
-  mode.value = s.pitch_mode;
+  renderPitch("pitch", s);
   for (const [id, key] of NUMBERS) $(id).value = s[key];
   $("singing-range").value = s.full_song ? "full" : "clip";
   renderSingingRange();
@@ -403,8 +410,8 @@ function changes() {
     flowbee_api_key: $("flowbee-key").value.trim(),
     flowbee_voice: $("flowbee-voice").value.trim(),
     full_song: $("singing-range").value === "full",
-    pitch_mode: $("pitch-mode").value,
   };
+  if ($("pitch").dataset.edited) result.pitch_semitones = $("pitch").valueAsNumber;
   if (result.generation_provider === "replicate") {
     result.replicate_api_token = $("token").value.trim();
     result.replicate_model = $("model").value.trim();
@@ -414,6 +421,10 @@ function changes() {
   }
   for (const [id, key] of NUMBERS) result[key] = Number($(id).value);
   return result;
+}
+
+for (const id of ["pitch", "version-pitch"]) {
+  $(id).addEventListener("input", (event) => { event.currentTarget.dataset.edited = "true"; });
 }
 
 $("settings-form").addEventListener("input", (event) => {
@@ -538,7 +549,7 @@ function versionDetails(song) {
   const params = song.parameters;
   if (params) {
     if (!song.full_song) details.push(`第 ${params.clip_start} 秒起 · ${params.clip_duration} 秒`);
-    details.push(`升降调 ${params.pitch}`, state.pitch_modes[params.pitch_mode]);
+    if (Number.isInteger(params.pitch)) details.push(`升降调 ${displayedPitch(params)} 半音`);
   }
   const mix = params || song.mix;
   if (mix?.instrumental_volume != null) details.push(`伴奏 ${mix.instrumental_volume} dB`, `和声 ${mix.backup_vocals_volume} dB`);
@@ -801,7 +812,8 @@ function openVersionDialog(fields, source = null, replacing = false) {
   if (storedBusy || !state) return;
   const settings = state.settings;
   const params = { ...settings, ...source?.mix, ...source?.parameters };
-  versionDraft = { fields, source, replacing };
+  const pitchParameters = { pitch: params.pitch, pitch_mode: params.pitch_mode };
+  versionDraft = { fields, source, replacing, pitchParameters };
   $("version-heading").textContent = replacing ? "调整版本参数" : "生成新版本";
   $("version-song").textContent = replacing
     ? `${recordingTitle(source)} · ${storedNumber(source)}` : recordingTitle(source || fields);
@@ -814,9 +826,7 @@ function openVersionDialog(fields, source = null, replacing = false) {
   const full = source ? source.full_song : params.full_song;
   $("version-scope").value = full ? "full" : "clip";
   for (const [id, field] of VERSION_NUMBERS) $(id).value = params[field];
-  const pitchMode = $("version-pitch-mode");
-  pitchMode.replaceChildren(...Object.entries(state.pitch_modes).map(([value, label]) => new Option(label, value)));
-  pitchMode.value = params.pitch_mode;
+  renderPitch("version-pitch", pitchParameters);
   const inputVoice = source?.voice || fields.voice || "";
   $("version-flowbee-voice").value = source?.provider === "replicate" ? "" : inputVoice;
   const platformVoice = source?.provider === "flowbee" && !source.voice && (source.online || source.parameters);
@@ -854,10 +864,14 @@ $("version-form").addEventListener("submit", (event) => {
   if ((event.submitter || $("version-generate")).disabled) return;
   const provider = $("version-provider").value;
   const voice = provider === "flowbee" ? $("version-flowbee-voice").value.trim() : $("version-replicate-voice").value;
-  const { fields, source, replacing } = versionDraft;
+  const { fields, source, replacing, pitchParameters } = versionDraft;
   const preservePlatformVoice = provider === "flowbee" && !voice && source?.provider === "flowbee"
     && !source.voice && (source.online || source.parameters);
-  const parameters = { full_song: $("version-scope").value === "full", pitch_mode: $("version-pitch-mode").value };
+  const pitch = $("version-pitch");
+  const parameters = {
+    full_song: $("version-scope").value === "full",
+    ...(pitch.dataset.edited ? { pitch: pitch.valueAsNumber } : pitchParameters),
+  };
   for (const [id, field] of VERSION_NUMBERS) {
     if (!$(id).disabled) parameters[field] = $(id).valueAsNumber;
   }

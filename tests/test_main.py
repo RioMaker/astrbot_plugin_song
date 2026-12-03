@@ -350,18 +350,24 @@ async def test_save_round_trip_and_stale_revision(plugin):
 
     # AstrBot's gear form saves to the same config the Page reads.
     plugin.config.update(
-        admin_qq_ids=["45"], flowbee_voice=LONG_FLOWBEE_VOICE, clip_duration=40
+        admin_qq_ids=["45"],
+        flowbee_voice=LONG_FLOWBEE_VOICE,
+        clip_duration=40,
+        pitch=5,
+        pitch_mode="male-to-female",
     )
     plugin.config.save_config()
     external = await plugin.route("state")()
     assert external["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
     assert external["settings"]["admin_qq_ids"] == ["45"]
     assert external["settings"]["clip_duration"] == 40
+    assert external["settings"]["pitch_mode"] == "male-to-female"
     changes = {
         "allowed_group_ids": ["123", 456],
         "open_library_to_all_groups": True,
         "admin_qq_ids": [" 42 ", "42", 1000],
         "clip_duration": 30,
+        "pitch_semitones": 0,
         "replicate_api_token": "",
     }
     plugin.request.payload = {"revision": state["revision"], "changes": changes}
@@ -377,6 +383,8 @@ async def test_save_round_trip_and_stale_revision(plugin):
     assert plugin.config.saved["admin_qq_ids"] == ["42", "1000"]
     assert saved["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
     assert plugin.config.saved["clip_duration"] == 30
+    assert plugin.config.saved["pitch_semitones"] == saved["settings"]["pitch"] == 0
+    assert saved["settings"]["pitch_mode"] == "no-change"
     assert plugin.config.saved["replicate_api_token"] == TOKEN
     assert await collect(plugin.instance.command_sing(Event("/点歌", group=""))) == [
         plugin.main.SING_USAGE
@@ -898,6 +906,17 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     await drain(plugin.instance)
     assert received[1][1] == received[2][1]
     assert (await plugin.route("library/progress")())["job"]["song"] == second
+
+    plugin.request.payload = {
+        "reference": second["reference"],
+        "parameters": {"pitch": -24},
+    }
+    adjusted = (await plugin.route("library/regenerate")())["job"]
+    await drain(plugin.instance)
+    sent = received[-1][1]
+    assert (sent["pitch"], sent["pitch_mode"]) == (-24, "no-change")
+    assert adjusted["song"]["number"] == second["number"]
+    assert adjusted["song"]["parameters"]["pitch_mode"] == "no-change"
 
 
 async def test_replicate_library_version_reuses_saved_parameters(plugin, monkeypatch):

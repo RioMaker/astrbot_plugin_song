@@ -20,6 +20,15 @@ def test_whitelist_and_switches():
     assert not Settings(enabled=False, allowed_group_ids=["123"]).allows("123")
 
 
+@pytest.mark.parametrize("pitch", [-24, 0, 24])
+def test_manual_pitch_uses_the_entered_semitones(pitch):
+    old = {"pitch": 5, "pitch_mode": "male-to-female"}
+    legacy = Settings.read({**old, "pitch_semitones": None})
+    assert (legacy.pitch, legacy.pitch_mode) == (5, "male-to-female")
+    manual = Settings.read({**old, "pitch_semitones": pitch})
+    assert (manual.pitch, manual.pitch_mode) == (pitch, "no-change")
+
+
 @pytest.mark.parametrize("key", ["allowed_group_ids", "admin_qq_ids"])
 def test_qq_ids_are_normalised_and_validated(key):
     result = validate_patch({key: [123, " 456 ", "123"]})
@@ -43,6 +52,10 @@ def test_qq_ids_are_normalised_and_validated(key):
         {"enabled": 1},
         {"open_library_to_all_groups": "false"},
         {"pitch_mode": "x"},
+        {"pitch_semitones": -25},
+        {"pitch_semitones": 25},
+        {"pitch_semitones": 1.5},
+        {"pitch_semitones": True},
         {"replicate_model": "no-slash"},
         {"replicate_model_version": "abc"},
         {"replicate_api_token": "r8 x"},

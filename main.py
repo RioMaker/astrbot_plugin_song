@@ -25,7 +25,9 @@ from .settings import (
     FLOWBEE_VOICE_PLAZA,
     GENDERS,
     GENERATION_PROVIDERS,
-    PITCH_MODES,
+    PITCH_MAX,
+    PITCH_MIN,
+    PITCH_OFFSETS,
     PLUGIN_NAME,
     TOKEN_ENV,
     VERSION,
@@ -851,7 +853,8 @@ class SongPlugin(Star):
             "version": VERSION,
             "token_env": TOKEN_ENV,
             "flowbee_key_configured": public_settings["flowbee_key_configured"],
-            "pitch_modes": PITCH_MODES,
+            "pitch_offsets": PITCH_OFFSETS,
+            "pitch_range": [PITCH_MIN, PITCH_MAX],
             "genders": GENDERS,
             "volume_range": [VOLUME_MIN, VOLUME_MAX],
             "runtime": {**self.singer.status, "ffmpeg": bool(media.ffmpeg_path())},
@@ -933,6 +936,8 @@ class SongPlugin(Star):
                 ),
             }
         )
+        if "pitch" in changes:
+            changes.setdefault("pitch_mode", "no-change")
         settings = replace(current, **{**inherited, **changes})
         provider = settings.generation_provider
         same_provider = source and (source_provider or "flowbee") == provider

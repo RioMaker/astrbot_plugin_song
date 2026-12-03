@@ -18,10 +18,12 @@ VOICE_TEMPLATE = "voice"
 MAX_VOICES = 100
 VOLUME_MIN = -60
 VOLUME_MAX = 12
-PITCH_MODES = {
-    "no-change": "保持原调",
-    "male-to-female": "男声歌 → 女声音色（升 12 半音）",
-    "female-to-male": "女声歌 → 男声音色（降 12 半音）",
+PITCH_MIN = -24
+PITCH_MAX = 24
+PITCH_OFFSETS = {
+    "no-change": 0,
+    "male-to-female": 12,
+    "female-to-male": -12,
 }
 GENDERS = {"female": "女声", "male": "男声", "other": "其他"}
 
@@ -104,6 +106,10 @@ class Settings:
     def read(cls, config, strict=False):
         defaults = asdict(cls())
         values = {key: config.get(key, value) for key, value in defaults.items()}
+        # Keep legacy pitch and preset pairs for configurations without a manual value.
+        manual_pitch = config.get("pitch_semitones")
+        if manual_pitch is not None:
+            values.update(pitch=manual_pitch, pitch_mode="no-change")
         values = validate_patch(values, strict_voices=strict)
         names = {voice["name"].casefold() for voice in values["voices"]}
         if values["default_voice"] and values["default_voice"].casefold() not in names:
@@ -268,7 +274,7 @@ def validate_voice(item):
         gender=gender,
         description=_text(raw["description"], f"音色「{name}」的简介", 200),
         preview_url=_https(raw["preview_url"], f"音色「{name}」的试听音频链接"),
-        pitch=_number(raw["pitch"], f"音色「{name}」的升降调", -24, 24),
+        pitch=_number(raw["pitch"], f"音色「{name}」的升降调", PITCH_MIN, PITCH_MAX),
         index_rate=_number(
             raw["index_rate"], f"音色「{name}」的 index_rate", 0, 1, False
         ),
@@ -317,7 +323,7 @@ def validate_patch(values, strict_voices=True):
     if not isinstance(values, dict):
         raise SettingsError("配置必须是 JSON 对象。")
     allowed = asdict(Settings())
-    if set(values) - set(allowed):
+    if set(values).difference(allowed, {"pitch_semitones"}):
         raise SettingsError("配置包含未知字段，请刷新页面后重试。")
     result = dict(values)
     for key in (
@@ -334,7 +340,7 @@ def validate_patch(values, strict_voices=True):
         ("prediction_timeout_seconds", 120, 1800),
         ("clip_start", 0, 3600),
         ("clip_duration", 5, 300),
-        ("pitch", -24, 24),
+        ("pitch", PITCH_MIN, PITCH_MAX),
         ("instrumental_volume", VOLUME_MIN, VOLUME_MAX),
         ("backup_vocals_volume", VOLUME_MIN, VOLUME_MAX),
         ("cooldown_seconds", 0, 86400),
@@ -348,9 +354,11 @@ def validate_patch(values, strict_voices=True):
     ):
         if key in result:
             _number(result[key], key, minimum, maximum)
+    if result.get("pitch_semitones") is not None:
+        _number(result["pitch_semitones"], "升降调（半音）", PITCH_MIN, PITCH_MAX)
     if "pitch_mode" in result:
         mode = result["pitch_mode"]
-        if not isinstance(mode, str) or mode not in PITCH_MODES:
+        if not isinstance(mode, str) or mode not in PITCH_OFFSETS:
             raise SettingsError("pitch_mode 的选项无效。")
     if "generation_provider" in result:
         provider = _text(result["generation_provider"], "在线生成平台", 16, True)
