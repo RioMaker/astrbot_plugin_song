@@ -64,30 +64,52 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status", "error_text"),
-    [(503, "HTTP 503"), (400, LONG_FLOWBEE_VOICE[:40])],
+    ("status", "request_headers", "request_id"),
+    [
+        (503, {}, ""),
+        (400, {"X-OneAPI-Request-Id": "flowbee-id_42"}, "flowbee-id_42"),
+        (400, {"X-Request-Id": "proxy-request-42"}, "proxy-request-42"),
+        (400, {"X-OneAPI-Request-Id": "invalid id"}, ""),
+    ],
 )
 async def test_flowbee_reports_failure_without_resubmitting(
-    monkeypatch, status, error_text
+    monkeypatch, caplog, status, request_headers, request_id
 ):
     calls = 0
-    truncated_voice = LONG_FLOWBEE_VOICE[:40]
 
     async def submit(request):
         nonlocal calls
         calls += 1
-        assert (await request.json())["voice"] == truncated_voice
-        return web.json_response({"detail": "unknown voice"}, status=status)
+        assert (await request.json())["voice"] == LONG_FLOWBEE_VOICE
+        return web.json_response(
+            {"detail": "unknown voice", "extra": "raw gateway body"},
+            status=status,
+            headers=request_headers,
+        )
 
     app = web.Application()
     app.router.add_post("/jobs", submit)
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         monkeypatch.setattr(flowbee, "JOBS_URL", str(server.make_url("/jobs")))
-        with pytest.raises(flowbee.FlowBeeError, match=error_text):
+        with pytest.raises(flowbee.FlowBeeError, match=f"HTTP {status}") as raised:
             await flowbee.generate(
-                session, "fake-key", flowbee.SongQuery("晴天", truncated_voice), Settings()
+                session,
+                "fake-key",
+                flowbee.SongQuery("晴天", LONG_FLOWBEE_VOICE),
+                Settings(),
             )
     assert calls == 1
+    if status == 400:
+        message = str(raised.value)
+        assert LONG_FLOWBEE_VOICE in message
+        assert message in caplog.text
+        assert "POST" in caplog.text and "/jobs" in caplog.text
+        assert "fake-key" not in caplog.text
+        assert "raw gateway body" not in caplog.text
+        if request_id:
+            assert f"请求 ID {request_id}" in message
+        else:
+            assert "请求 ID" not in message
 
 
 @pytest.mark.parametrize("seconds", [238, 601])

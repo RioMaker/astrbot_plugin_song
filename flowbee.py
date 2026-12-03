@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -11,14 +12,17 @@ import aiohttp
 
 from . import netease
 from .library import MAX_STORED_AUDIO_BYTES
+from .settings import PLUGIN_NAME
 
 JOBS_URL = "https://flowbee.top/sing/v1/jobs"
 CHAT_URL = "https://flowbee.top/v1/chat/completions"
 POLL_SECONDS = 3
 MAX_SONG_SECONDS = 600
 _JOB_ID = re.compile(r"job_[a-zA-Z0-9_-]{1,124}")
+_REQUEST_ID = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=15)
 _AUDIO_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=15)
+_logger = logging.getLogger(f"astrbot.plugin.{PLUGIN_NAME}")
 
 
 class FlowBeeError(Exception):
@@ -84,9 +88,14 @@ async def _json_request(session, method, url, headers, **kwargs):
             if b"unknown voice" in detail.lower():
                 voice = kwargs.get("json", {}).get("voice")
                 requested = f"「{voice}」" if voice else ""
-                raise FlowBeeError(
-                    f"FlowBee 找不到音色{requested}，请从音色广场复制完整音色名。"
+                message = f"FlowBee 唱歌接口返回 HTTP 400，找不到音色{requested}。"
+                request_id = response.headers.get(
+                    "X-OneAPI-Request-Id", response.headers.get("X-Request-Id", "")
                 )
+                if _REQUEST_ID.fullmatch(request_id):
+                    message += f"请求 ID {request_id}。"
+                _logger.warning("%s %s %s", method, url, message)
+                raise FlowBeeError(message)
         if not 200 <= response.status < 300:
             operation = "提交" if method == "POST" else "查询"
             raise FlowBeeError(f"FlowBee {operation}返回 HTTP {response.status}。")
