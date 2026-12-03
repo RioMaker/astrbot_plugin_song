@@ -483,10 +483,16 @@ async def test_preview_reads_the_selected_version_without_generating(
                 audio_base64=base64.b64encode(contents).decode("ascii"),
             )
         )["song"]
+        assert song["size_bytes"] == len(contents)
         plugin.request.query = {"reference": song["reference"]}
         audio = await plugin.route("library/audio")()
         assert audio["content_type"] == "audio/mpeg"
         assert base64.b64decode(audio["audio_base64"]) == contents
+    catalog = await plugin.route("library/list")()
+    assert {song["scope"]: song["size_bytes"] for song in catalog["songs"]} == {
+        "full": len(b"ID3whole"),
+        "clip": len(b"ID3clip"),
+    }
     monkeypatch.setattr(plugin.main.library, "MAX_STORED_AUDIO_BYTES", 3)
     assert (await plugin.route("library/audio")())["status"] == 413
     plugin.request.query = {"reference": "#../song_numbers.sqlite3"}
@@ -1015,6 +1021,7 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
 ):
     started = asyncio.Event()
     finish = asyncio.Event()
+    new_audio = b"ID3replacement"
 
     async def generate(session, key, track, settings):
         started.set()
@@ -1023,7 +1030,7 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
         assert settings.full_song and settings.instrumental_volume == -6
         assert settings.backup_vocals_volume == -60
         return plugin.main.flowbee.RenderedSong(
-            b"ID3new", track.title, track.artist, 240, 240
+            new_audio, track.title, track.artist, 240, 240
         )
 
     validate = AsyncMock()
@@ -1061,9 +1068,10 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
 
     state = await plugin.route("library/list")()
     assert state["job"]["status"] == "succeeded"
-    assert state["job"]["song"] == original.dashboard()
-    assert len(state["songs"]) == 2 and original.dashboard() in state["songs"]
-    assert original.path.read_bytes() == b"ID3new"
+    updated = {**original.dashboard(), "size_bytes": len(new_audio)}
+    assert state["job"]["song"] == updated
+    assert len(state["songs"]) == 2 and updated in state["songs"]
+    assert original.path.read_bytes() == new_audio
     assert clip.path.read_bytes() == b"ID3clip"
     assert validate.await_args.kwargs == {"expected_seconds": 240}
 

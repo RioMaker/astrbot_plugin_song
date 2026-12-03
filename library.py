@@ -13,6 +13,7 @@ import uuid
 from contextlib import closing, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from stat import S_ISREG
 
 from . import media
 from .netease import song_id_from_url
@@ -139,6 +140,7 @@ class StoredSong:
     replicate_voice: Voice | None = None
     is_default: bool = False
     managed: bool = False
+    size_bytes: int = 0
 
     @property
     def recording_key(self):
@@ -233,6 +235,7 @@ class StoredSong:
         return {
             **self.public(),
             "recording": self.recording_key,
+            "size_bytes": self.size_bytes,
             "is_default": self.is_default,
             "version_name": self.version_name,
             "provider": self.provider,
@@ -367,11 +370,8 @@ class SongLibrary:
                 if not isinstance(filename, str) or not _AUDIO_FILE.fullmatch(filename):
                     continue
                 audio = entry / filename
-                if (
-                    audio.is_symlink()
-                    or not audio.is_file()
-                    or audio.stat().st_size == 0
-                ):
+                audio_stat = audio.lstat()
+                if not S_ISREG(audio_stat.st_mode) or audio_stat.st_size == 0:
                     continue
                 parameters = data.get("parameters")
                 if isinstance(parameters, dict):
@@ -390,6 +390,7 @@ class SongLibrary:
                     StoredSong(
                         entry.name,
                         audio,
+                        size_bytes=audio_stat.st_size,
                         full_song=data.get("full_song") is True,
                         origin=origin
                         if origin in ("online", "preload", "upload")
@@ -699,17 +700,19 @@ class SongLibrary:
             return await self._save_audio(song, stage, previous)
 
     async def _save_audio(self, song, stage, previous):
+        audio = stage / "audio.mp3"
+        song = replace(song, size_bytes=audio.stat().st_size)
         if previous is None:
             return await self._publish(song, stage)
         target = self._existing_directory(previous)
         if song.parameters is None:
-            (stage / "audio.mp3").replace(previous.path)
+            audio.replace(previous.path)
             return song
 
         # Publish the new audio and its parameters together through the track index.
         updated = replace(song, path=target / f"audio-{uuid.uuid4().hex}.mp3")
         self._write_track(updated, stage)
-        (stage / "audio.mp3").replace(updated.path)
+        audio.replace(updated.path)
         try:
             (stage / "track.json").replace(target / "track.json")
         except OSError:

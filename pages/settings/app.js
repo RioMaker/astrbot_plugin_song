@@ -604,6 +604,11 @@ function recordingTitle(song) {
   return song.artist ? `${song.title} — ${song.artist}` : song.title;
 }
 
+function formatAudioSize(bytes) {
+  const megabytes = bytes / 1_000_000;
+  return bytes > 0 && megabytes < 0.01 ? "< 0.01 MB" : `${megabytes.toFixed(2)} MB`;
+}
+
 function storedRecordings() {
   const recordings = new Map();
   for (const song of [...storedSongs].sort((a, b) => a.number - b.number)) {
@@ -615,7 +620,10 @@ function storedRecordings() {
 
 function versionDetails(song) {
   const voice = song.voice || (song.provider === "flowbee" ? "平台默认音色" : "");
-  const details = [song.online ? "在线点歌" : "", PROVIDER_NAMES[song.provider], voice];
+  const details = [
+    `占用 ${formatAudioSize(song.size_bytes)}`,
+    song.online ? "在线点歌" : "", PROVIDER_NAMES[song.provider], voice,
+  ];
   const params = song.parameters;
   if (params) {
     if (!song.full_song) details.push(`第 ${params.clip_start} 秒起 · ${params.clip_duration} 秒`);
@@ -633,8 +641,7 @@ function storedVersionRow(song) {
   const version = [song.version_name, STORED_SCOPE[song.scope]].filter(Boolean).join(" · ");
   label.append(el("strong", "", version), el("code", "", `/点歌 ${reference}`));
   if (song.is_default) label.append(el("span", "stored-default", "默认"));
-  const details = versionDetails(song);
-  if (details) label.append(el("small", "muted", details));
+  label.append(el("small", "muted", versionDetails(song)));
   const play = button("试听", () => {
     $("library-preview").scrollIntoView({ block: "nearest" });
     previewAudio(song);
@@ -688,7 +695,8 @@ function renderStoredSongs() {
     content.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
   }
   list.replaceChildren(content);
-  $("stored-count").textContent = `${recordings.size} 首 · ${storedSongs.length} 个版本`;
+  const totalBytes = storedSongs.reduce((total, song) => total + song.size_bytes, 0);
+  $("stored-count").textContent = `${recordings.size} 首 · ${storedSongs.length} 个版本 · 音频总占用 ${formatAudioSize(totalBytes)}`;
   updateStoredControls();
 }
 
