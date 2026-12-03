@@ -46,6 +46,7 @@ LIBRARY_PAGE_SIZE = 12
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
 SING_FAILED = "❌ 点歌失败，请稍后再试。"
+LIBRARY_MISS = "歌库里没有匹配的成品。可以用 /歌库 查看序号。"
 SELECTION_UNAVAILABLE = "当前无法按所选设置点歌，请使用默认设置重试。"
 
 
@@ -75,12 +76,17 @@ class SongPlugin(Star):
         self.config = config
         data_dir = Path(get_astrbot_data_path()) / "plugin_data" / PLUGIN_NAME
         self.singer = Singer(data_dir)
-        self.usage = UsageLog(data_dir / "usage.json")
+        self.usage = UsageLog(
+            data_dir / "usage.json", legacy_full_song=config.get("full_song") is True
+        )
         self.library = library.SongLibrary(data_dir / "library")
         self._tasks = set()
         self._queued = 0
+        self._generating = {}
+        self._playing = {}
         self._tests = {}
         self._library_job = None
+        self._catalog_revision = uuid.uuid4().hex
         self._library_lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
         for path, handler, method in (
@@ -140,109 +146,298 @@ class SongPlugin(Star):
         task.add_done_callback(self._tasks.discard)
         return task
 
-    async def _submit(
-        self, event, settings, song, voice, mix, *, command_request=False
-    ):
-        """Book a slot and start generation; returns a refusal text or ``None``."""
-        if settings.library_only:
-            return "歌库里没有匹配的成品。可以用 /歌库 查看已入库歌曲。"
-        if not settings.generation_key():
-            return f"管理员还没有配置 {settings.generation_key_label}。"
-        if voice is None:
-            if event.get_group_id() or command_request:
-                return "在线翻唱尚未配置完成，请联系管理员。"
-            return "音色库还是空的，请管理员先在配置页添加音色。"
-        if len(song) > 80:
-            return "歌名太长了，请只写歌名和歌手。"
-        is_admin = self._is_admin(settings, event)
-        ticket = None
-        if not is_admin:
-            if self.singer.active + self._queued >= settings.max_concurrent:
-                return "正在生成的歌曲太多了，请稍后再点。"
-            user, group = self._keys(event)
-            refusal, ticket = await self.usage.consume(settings, user, group)
-            if refusal:
-                return refusal
-        # Counted until the task starts, so a burst cannot all pass the check
-        # above before any of them reaches Singer.sing.
-        self._queued += 1
-        # Generation takes minutes; running it in the background keeps it clear
-        # of AstrBot's tool_call_timeout.
-        self._spawn(
-            self._generate(
-                event, settings, song, voice, mix, ticket, is_admin, command_request
-            )
-        )
-        return None
-
-    def _play_stored(
-        self, event, settings, songs, song, voice_name, mix, *, command_request=False
+    async def _request_song(
+        self, event, settings, song, voice_name="", mix=None, *, command_request=False
     ):
         reference = library.is_reference(song)
         include_voice = not (event.get_group_id() or command_request)
-        if mix and settings.allow_user_mix:
+        mix = mix if settings.allow_user_mix and mix else {}
+        mix_key = ""
+        if mix:
             if reference or settings.library_only:
                 return "歌库音频按成品播放，去掉伴奏或和声参数即可点播。"
-            return None
+            instrumental = mix.get("instrumental_volume", settings.instrumental_volume)
+            backup = mix.get("backup_vocals_volume", settings.backup_vocals_volume)
+            mix_key = f"{instrumental},{backup}"
         if voice_name or settings.generation_provider == "replicate":
             voice = settings.resolve_voice(voice_name)
             aliases = (voice.name, voice.label) if voice else ()
         else:
-            aliases = (settings.flowbee_voice,) if settings.flowbee_voice else ()
-        matches = library.matches(
-            songs,
-            song,
-            voices=(voice_name, *aliases) if voice_name else (),
-            default_voices=aliases if not voice_name else (),
-        )
-        if len(matches) > 1:
-            listed = "\n".join(
-                f"{item.command_reference} {item.label(include_voice=include_voice)}"
-                for item in matches[:5]
+            aliases = (settings.flowbee_voice,)
+        async with self._library_lock:
+            songs = await self.library.songs()
+            matches = library.matches(
+                songs,
+                song,
+                voices=(voice_name, *aliases) if voice_name else (),
+                default_voices=aliases if not voice_name else (),
+                mix_key=mix_key,
             )
-            return f"歌库匹配到多个版本，可用 /点歌 #编号 选中一首。\n{listed}"
-        if not matches:
+            if len(matches) > 1:
+                listed = "\n".join(
+                    f"{item.command_reference} {item.label(include_voice=include_voice)}"
+                    for item in matches[:5]
+                )
+                return f"歌库匹配到多个版本，可用 /点歌 #编号 选中一首。\n{listed}"
+            track = matches[0] if matches else None
+            if track and reference and track.scope == "clip":
+                track = next(
+                    (
+                        item
+                        for item in songs
+                        if item.full_song and library.same_version(item, track)
+                    ),
+                    track,
+                )
+            if track and reference and track.mix_key and settings.allow_user_mix:
+                mix = track.mix()
+                mix_key = track.mix_key if mix else ""
+            if track and (
+                track.full_song
+                or settings.library_only
+                or not settings.full_song
+                or track.scope == "unknown"
+                or (track.mix_key and not mix)
+            ):
+                if (
+                    track.full_song
+                    and track.origin == "online"
+                    and any(
+                        item.generated_clip and library.same_version(item, track)
+                        for item in songs
+                    )
+                ):
+                    self._spawn(self._cleanup_clips(track))
+                return self._play_stored(event, settings, track, include_voice)
+            if reference and not track:
+                return LIBRARY_MISS
+            if command_request and not track:
+                first_word, *extra = song.split(maxsplit=1)
+                if extra and library.is_reference(first_word):
+                    return SING_USAGE
+                if _EFFECT_ARGUMENT.search(song):
+                    return f"指令点歌使用已保存的演唱设置。{SING_USAGE}"
+            if settings.library_only:
+                return LIBRARY_MISS
+            return await self._submit(
+                event,
+                settings,
+                song,
+                voice_name,
+                mix,
+                mix_key,
+                track,
+                command_request=command_request,
+                include_voice=include_voice,
+            )
+
+    async def _submit(
+        self,
+        event,
+        settings,
+        song,
+        voice_name,
+        mix,
+        mix_key,
+        clip,
+        *,
+        command_request,
+        include_voice,
+    ):
+        """Reserve quota and start an online job while holding the library lock."""
+        is_admin = self._is_admin(settings, event)
+        try:
+            voice = settings.singing_voice(voice_name)
+        except SettingsError as exc:
+            return SELECTION_UNAVAILABLE if event.get_group_id() else str(exc)
+        if not voice_name and clip:
+            if settings.generation_provider == "replicate":
+                voice = settings.find_voice(clip.voice) or voice
+            elif clip.provider == "flowbee":
+                voice = clip.voice
+        if not settings.generation_key():
+            refusal = f"管理员还没有配置 {settings.generation_key_label}。"
+        elif voice is None and voice_name:
+            names = "、".join(v.name for v in settings.voice_list()) or "无"
+            refusal = (
+                SELECTION_UNAVAILABLE
+                if event.get_group_id()
+                else f"没有名为「{voice_name}」的音色。可用在线音色：{names}"
+            )
+        elif voice is None:
+            refusal = (
+                "音色库还是空的，请管理员先在配置页添加音色。"
+                if include_voice
+                else "在线翻唱尚未配置完成，请联系管理员。"
+            )
+        elif len(song) > 80 and not clip:
+            refusal = "歌名太长了，请只写歌名和歌手。"
+        elif (
+            not is_admin
+            and self.singer.active + self._queued >= settings.max_concurrent
+        ):
+            refusal = "正在生成的歌曲太多了，请稍后再点。"
+        else:
+            refusal = ""
+        if refusal:
             return (
-                "歌库里没有匹配的成品。可以用 /歌库 查看序号。" if reference else None
+                self._play_stored(event, settings, clip, include_voice)
+                if clip
+                else refusal
             )
-        track = matches[0]
-        self._spawn(self._send_audio(event, track.path))
+
+        notice, ticket = "", None
+        if not is_admin:
+            user, group = self._keys(event)
+            notice, ticket = await self.usage.reserve(
+                settings, user, group, allow_clip=clip is None
+            )
+            if ticket is None:
+                return (
+                    self._play_stored(event, settings, clip, include_voice)
+                    if clip
+                    else notice
+                )
+            settings = replace(settings, full_song=ticket.full_song)
+
+        query = song
+        alias = song
+        if clip:
+            if clip.netease_id:
+                query = f"https://music.163.com/song?id={clip.netease_id}"
+            elif not clip.title_from_query or library.is_reference(song):
+                query = f"{clip.title} {clip.artist}".strip()
+            if library.is_reference(song):
+                alias = clip.query or query
+        voice_label = (
+            voice if settings.generation_provider == "flowbee" else voice.label
+        )
+        key = (
+            library.text_key(query),
+            library.text_key(voice_label),
+            mix_key,
+            settings.full_song,
+        )
+        if key in self._generating:
+            await self.usage.release(ticket)
+            if clip:
+                return self._play_stored(event, settings, clip, include_voice)
+            return "这首歌正在生成，完成后可以从歌库点播。"
+
+        self._queued += 1
+        self._generating[key] = ticket
+        self._spawn(
+            self._generate(
+                event,
+                settings,
+                query,
+                voice,
+                mix,
+                ticket,
+                include_voice,
+                key=key,
+                alias=alias,
+                mix_key=mix_key,
+                clip=clip,
+            )
+        )
+        if command_request:
+            platform = GENERATION_PROVIDERS[settings.generation_provider]
+            pending = settings.sing_pending_reply.format(platform=platform)
+        else:
+            pending = "已开始生成，完成后音频会自动发送到当前会话，请告诉用户稍等。"
+        return f"{notice}\n本次生成片段。\n{pending}" if notice else pending
+
+    def _schedule_playback(self, event, track, *, before=""):
+        async def send():
+            if before:
+                await self._send_text(event, before)
+            await self._send_audio(event, track.path)
+
+        task = self._spawn(send())
+        self._playing[task] = track.id
+        task.add_done_callback(self._playing.pop)
+        return task
+
+    def _play_stored(self, event, settings, track, include_voice):
+        self._schedule_playback(event, track)
         return settings.sing_stored_reply.format(
             track=track.label(include_voice=include_voice),
-            title=track.title,
+            title=track.display_title(include_voice=include_voice),
             artist=track.artist,
         )
 
     async def _generate(
-        self, event, settings, song, voice, mix, ticket, is_admin, command_request
+        self,
+        event,
+        settings,
+        query,
+        voice,
+        mix,
+        ticket,
+        include_voice,
+        *,
+        key,
+        alias,
+        mix_key,
+        clip,
     ):
-        user, group = self._keys(event)
+        self._queued -= 1
+        error = ""
         try:
-            # No await between this and Singer.sing incrementing ``active``.
-            self._queued -= 1
             cover = await self.singer.sing(
-                settings, song, voice, mix, skip_concurrency_limit=is_admin
+                settings, query, voice, mix, skip_concurrency_limit=ticket is None
             )
+            if clip and cover.title_from_query and not clip.title_from_query:
+                cover = replace(
+                    cover,
+                    title=clip.title,
+                    artist=clip.artist or cover.artist,
+                    title_from_query=False,
+                )
+            entry = self.library.online_song(
+                cover,
+                alias,
+                voice if settings.generation_provider == "flowbee" else voice.label,
+                mix_key,
+                full_song=settings.full_song,
+                provider=settings.generation_provider,
+            )
+            whole = await self._save_cover(entry, cover.path)
+            await self.usage.commit(ticket)
         except SingError as exc:
-            await self.usage.release(user, group, ticket)
-            if group or command_request:
+            if not include_voice:
                 logger.warning("[点歌] 生成失败：%s", exc)
-                await self._send_text(event, SING_FAILED)
+                error = SING_FAILED
             else:
-                await self._send_text(event, f"❌ 点歌失败：{exc}")
-            return
+                error = f"❌ 点歌失败：{exc}"
         except Exception as exc:
             logger.warning("[点歌] 生成失败：%s", type(exc).__name__, exc_info=True)
-            await self.usage.release(user, group, ticket)
-            await self._send_text(event, SING_FAILED)
+            error = SING_FAILED
+        finally:
+            await self.usage.release(ticket)
+            self._generating.pop(key, None)
+        if error:
+            playback = None
+            async with self._library_lock:
+                if clip and clip.path.is_file():
+                    playback = self._schedule_playback(
+                        event, clip, before=f"{error}\n先播放已保存的片段。"
+                    )
+            if playback:
+                await playback
+            else:
+                await self._send_text(event, error)
             return
         title = cover.title
         track = f"《{title}》"
-        if group and cover.title_from_query:
+        if event.get_group_id() and cover.title_from_query:
             title = track = "点播歌曲"
         if cover.artist:
             track += f" — {cover.artist}"
-        if not (group or command_request):
+        if not settings.full_song:
+            track += " · 片段"
+        if include_voice:
             track += f"\n音色：{cover.voice}"
         message = settings.sing_ready_reply.format(
             track=track, title=title, artist=cover.artist
@@ -251,6 +446,58 @@ class SongPlugin(Star):
             message += "\n（该歌曲需要 VIP，只用了试听片段）"
         await self._send_text(event, message)
         await self._send_audio(event, cover.path)
+        if whole:
+            await self._cleanup_clips(whole)
+
+    async def _save_cover(self, entry, path):
+        async with self._library_lock:
+            songs = await self.library.songs()
+            for song in songs:
+                if (
+                    song.id == entry.id
+                    or library.same_version(song, entry)
+                    and (song.full_song or not entry.full_song and song.generated_clip)
+                ):
+                    return song if entry.full_song else None
+            stored = await self.library.save_generated(entry, path)
+            self._catalog_revision = uuid.uuid4().hex
+            return stored if stored.full_song else None
+
+    async def _cleanup_clips(self, whole):
+        while True:
+            async with self._library_lock:
+                songs = await self.library.songs()
+                if not any(song.id == whole.id for song in songs):
+                    return
+                active = self._library_job or {}
+                playing = []
+                for clip in songs:
+                    if not clip.generated_clip or not library.same_version(clip, whole):
+                        continue
+                    if (
+                        active.get("reference") == clip.reference
+                        and active.get("status") == "running"
+                    ):
+                        continue
+                    readers = [
+                        task
+                        for task, track_id in self._playing.items()
+                        if track_id == clip.id
+                    ]
+                    if readers:
+                        playing.extend(readers)
+                        continue
+                    try:
+                        await asyncio.to_thread(self.library.delete, clip)
+                    except (OSError, SettingsError) as exc:
+                        logger.warning(
+                            "[点歌] 无法清理已升级的片段 %s：%s", clip.reference, exc
+                        )
+                    else:
+                        self._catalog_revision = uuid.uuid4().hex
+                if not playing:
+                    return
+            await asyncio.gather(*playing, return_exceptions=True)
 
     async def _send_text(self, event, text):
         try:
@@ -294,37 +541,17 @@ class SongPlugin(Star):
         if not song:
             yield event.plain_result(SING_USAGE)
             return
-        songs = await self.library.songs()
-        response = self._play_stored(
-            event, settings, songs, song, "", {}, command_request=True
-        )
-        if response:
-            yield event.plain_result(response)
-            return
-        first_word, *extra = song.split(maxsplit=1)
-        if extra and library.is_reference(first_word):
-            yield event.plain_result(SING_USAGE)
-            return
-        if _EFFECT_ARGUMENT.search(song):
-            yield event.plain_result(f"指令点歌使用已保存的演唱设置。{SING_USAGE}")
-            return
-        voice = settings.singing_voice()
-        refusal = await self._submit(
-            event, settings, song, voice, {}, command_request=True
-        )
-        if refusal:
-            yield event.plain_result(refusal)
-            return
-        platform = GENERATION_PROVIDERS[settings.generation_provider]
-        yield event.plain_result(settings.sing_pending_reply.format(platform=platform))
+        reply = await self._request_song(event, settings, song, command_request=True)
+        yield event.plain_result(reply)
 
     @filter.command("歌库")
     async def command_library(self, event: AstrMessageEvent):
         if self._session_settings(event) is None:
             return
         keyword = command_arg(event, "歌库")
+        include_voice = not event.get_group_id()
         matches = library.search(
-            await self.library.songs(), keyword, include_voice=not event.get_group_id()
+            await self.library.songs(), keyword, include_voice=include_voice
         )
         if not matches:
             yield event.plain_result(
@@ -334,8 +561,12 @@ class SongPlugin(Star):
         matches.sort(key=lambda song: song.number)
         for start in range(0, len(matches), LIBRARY_PAGE_SIZE):
             page = matches[start : start + LIBRARY_PAGE_SIZE]
+            tags = {"full": "（整首）", "clip": "（片段）", "unknown": ""}
             yield event.plain_result(
-                "\n".join(f"{song.command_reference} {song.title}" for song in page)
+                "\n".join(
+                    f"{song.command_reference} {song.display_title(include_voice=include_voice)}{tags[song.scope]}"
+                    for song in page
+                )
             )
 
     # ---- LLM tools ----------------------------------------------------------
@@ -367,7 +598,6 @@ class SongPlugin(Star):
         song = (song or "").strip()
         if not song:
             return "缺少歌曲名。"
-        group = event.get_group_id()
         voice_name = (voice or "").strip()
         mix = {
             key: value
@@ -377,22 +607,7 @@ class SongPlugin(Star):
             )
             if value is not None
         }
-        response = self._play_stored(
-            event, settings, await self.library.songs(), song, voice_name, mix
-        )
-        if response:
-            return response
-        try:
-            chosen = settings.singing_voice(voice_name)
-        except SettingsError as exc:
-            return SELECTION_UNAVAILABLE if group else str(exc)
-        if voice_name and chosen is None and not settings.library_only:
-            if group:
-                return SELECTION_UNAVAILABLE
-            names = "、".join(v.name for v in settings.voice_list()) or "无"
-            return f"没有名为「{voice_name}」的音色。可用在线音色：{names}"
-        refusal = await self._submit(event, settings, song, chosen, mix)
-        return refusal or "已开始生成，完成后音频会自动发送到当前会话，请告诉用户稍等。"
+        return await self._request_song(event, settings, song, voice_name, mix)
 
     @filter.llm_tool(name="confirm_song")
     async def confirm_song_tool(
@@ -569,22 +784,32 @@ class SongPlugin(Star):
             "volume_range": [VOLUME_MIN, VOLUME_MAX],
             "runtime": {**self.singer.status, "ffmpeg": bool(media.ffmpeg_path())},
             "usage": await self.usage.summary(),
+            "catalog_revision": self._catalog_revision,
         }
 
     async def page_state(self):
         revision = self._revision()
         if request.query.get("revision") == revision:
-            return {"revision": revision}
+            result = {"revision": revision}
+            if request.query.get("live") == "1":
+                result.update(
+                    usage=await self.usage.summary(),
+                    catalog_revision=self._catalog_revision,
+                )
+            return result
         return await self._state()
 
     async def page_library_list(self):
+        revision = self._catalog_revision
         return {
             "songs": [song.public() for song in await self.library.songs()],
             "job": self._library_job,
+            "revision": revision,
         }
 
     async def page_library_import(self):
         song = await self.library.import_mp3(await self._body())
+        self._catalog_revision = uuid.uuid4().hex
         return {"song": song.public()}
 
     async def page_library_generate(self):
@@ -593,13 +818,17 @@ class SongPlugin(Star):
         voice = payload.get("voice", "")
         if isinstance(voice, str) and not voice.strip():
             payload = {**payload, "voice": settings.flowbee_voice}
-        song = self.library.new_song(payload, full_song=settings.full_song)
+        song = self.library.new_song(
+            payload, full_song=settings.full_song, origin="preload"
+        )
         return self._start_library_job(song, settings)
 
     async def page_library_regenerate(self):
         reference = (await self._body()).get("reference")
         async with self._library_lock:
             song = await self.library.get(reference)
+            if song.origin == "online":
+                raise SettingsError("在线点歌成品使用点歌时的生成平台与混音设置。")
             settings = replace(self.settings(), full_song=song.full_song)
             return self._start_library_job(song, settings, replacing=True)
 
@@ -611,6 +840,7 @@ class SongPlugin(Star):
                 raise SettingsError("这首歌正在生成，请等任务结束后再删除。", 409)
             song = await self.library.get(reference)
             await asyncio.to_thread(self.library.delete, song)
+            self._catalog_revision = uuid.uuid4().hex
             if job and job is self._library_job and job["reference"] == reference:
                 self._library_job = None
         return {"reference": song.reference}
@@ -654,6 +884,7 @@ class SongPlugin(Star):
             logger.warning("[点歌] FlowBee 入库失败：%s", type(exc).__name__)
             job.update(status="failed", error="FlowBee 入库失败，请查看 AstrBot 日志。")
         else:
+            self._catalog_revision = uuid.uuid4().hex
             job.update(status="succeeded", song=song.public())
 
     async def page_save(self):
@@ -779,4 +1010,8 @@ class SongPlugin(Star):
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        for ticket in self._generating.values():
+            await self.usage.release(ticket)
+        self._generating.clear()
+        self._queued = 0
         await self.singer.close()

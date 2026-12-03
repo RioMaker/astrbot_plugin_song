@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
 import tempfile
 import unicodedata
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from . import media
 from .netease import song_id_from_url
-from .settings import FLOWBEE_VOICE_MAX_LENGTH, SettingsError
+from .settings import FLOWBEE_VOICE_MAX_LENGTH, VOLUME_MAX, VOLUME_MIN, SettingsError
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
@@ -24,9 +25,10 @@ _NUMBER_REFERENCE = re.compile(r"#[0-9]+")
 _NETEASE_ID = re.compile(r"[0-9]{1,20}")
 _SEPARATORS = re.compile(r"[\s\-—–·《》]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_GENERATED_ORIGINS = {"online", "preload"}
 
 
-def _key(text):
+def text_key(text):
     return _SEPARATORS.sub("", unicodedata.normalize("NFKC", text)).casefold()
 
 
@@ -42,7 +44,7 @@ def _metadata(data):
         if not isinstance(raw, str) or len(raw.strip()) > limit or _CONTROL.search(raw):
             raise SettingsError(f"{label}必须是最多 {limit} 字的文本。")
         fields[key] = raw.strip()
-    if not _key(fields["title"]):
+    if not text_key(fields["title"]):
         raise SettingsError("请填写歌名。")
     source = fields["netease_id"]
     if source and not _NETEASE_ID.fullmatch(source):
@@ -63,6 +65,11 @@ class StoredSong:
     netease_id: str
     full_song: bool = False
     number: int | None = None
+    origin: str = ""
+    provider: str = ""
+    query: str = ""
+    mix_key: str = ""
+    title_from_query: bool = False
 
     @property
     def reference(self):
@@ -72,18 +79,43 @@ class StoredSong:
     def command_reference(self):
         return f"#{self.number}" if self.number is not None else self.reference
 
+    @property
+    def scope(self):
+        return "full" if self.full_song else "clip" if self.origin else "unknown"
+
+    @property
+    def generated_clip(self):
+        return not self.full_song and self.origin in _GENERATED_ORIGINS
+
+    def mix(self):
+        if not self.mix_key:
+            return {}
+        try:
+            instrumental, backup = map(int, self.mix_key.split(","))
+        except ValueError:
+            return {}
+        if not all(VOLUME_MIN <= gain <= VOLUME_MAX for gain in (instrumental, backup)):
+            return {}
+        return {"instrumental_volume": instrumental, "backup_vocals_volume": backup}
+
+    def display_title(self, *, include_voice=True):
+        return "点播歌曲" if self.title_from_query and not include_voice else self.title
+
     def label(self, *, include_voice=True):
         artist = f" — {self.artist}" if self.artist else ""
         voice = f" · {self.voice}" if include_voice and self.voice else ""
-        scope = " · 整首" if self.full_song else ""
-        return f"《{self.title}》{artist}{voice}{scope}"
+        scope = {"full": " · 整首", "clip": " · 片段", "unknown": ""}[self.scope]
+        return f"《{self.display_title(include_voice=include_voice)}》{artist}{voice}{scope}"
 
     def public(self, *, include_voice=True):
         data = {
-            "title": self.title,
+            "title": self.display_title(include_voice=include_voice),
             "artist": self.artist,
             "netease_id": self.netease_id,
             "full_song": self.full_song,
+            "scope": self.scope,
+            "online": self.origin == "online",
+            "custom_mix": bool(self.mix_key),
             "reference": self.reference,
             "number": self.number,
         }
@@ -99,53 +131,78 @@ def is_reference(query):
 
 
 def search(songs, keyword, *, include_voice=True):
-    key = _key(keyword)
+    key = text_key(keyword)
     return [
         song
         for song in songs
         if key
-        in _key(
+        in text_key(
             f"{song.title} {song.artist} {song.voice if include_voice else ''} "
             f"{song.reference}"
         )
     ]
 
 
-def matches(songs, query, *, voices=(), default_voices=()):
+def matches(songs, query, *, voices=(), default_voices=(), mix_key=""):
     if is_reference(query):
         candidates = [song for song in songs if song.command_reference == query]
         if not candidates:
             candidates = [song for song in songs if song.reference == query.lower()]
     elif source := song_id_from_url(query):
-        candidates = [song for song in songs if song.netease_id == source]
+        candidates = [
+            song
+            for song in songs
+            if song.netease_id == source and song.mix_key == mix_key
+        ]
     else:
-        key = _key(query)
+        key = text_key(query)
         if not key:
             return []
         candidates = [
             song
             for song in songs
-            if key
+            if song.mix_key == mix_key
+            and key
             in {
-                _key(song.title),
-                _key(f"{song.title} {song.artist}"),
-                _key(f"{song.artist} {song.title}"),
+                text_key(song.title),
+                text_key(f"{song.title} {song.artist}"),
+                text_key(f"{song.artist} {song.title}"),
+                song.query,
             }
         ]
     if voices:
-        requested = {_key(voice) for voice in voices}
-        return [song for song in candidates if _key(song.voice) in requested]
+        requested = {text_key(voice) for voice in voices}
+        candidates = [song for song in candidates if text_key(song.voice) in requested]
+    candidates = [song for song in candidates if song.full_song] or candidates
     if len(candidates) > 1 and default_voices:
         recordings = {
-            (_key(song.title), _key(song.artist), song.netease_id)
+            (text_key(song.title), text_key(song.artist), song.netease_id)
             for song in candidates
         }
-        preferred = {_key(voice) for voice in default_voices}
+        preferred = {text_key(voice) for voice in default_voices}
         if len(recordings) == 1:
             return [
-                song for song in candidates if _key(song.voice) in preferred
+                song for song in candidates if text_key(song.voice) in preferred
             ] or candidates
     return candidates
+
+
+def same_version(first, second):
+    if first.mix_key != second.mix_key or text_key(first.voice) != text_key(
+        second.voice
+    ):
+        return False
+    if first.provider and second.provider and first.provider != second.provider:
+        return False
+    if first.netease_id and second.netease_id:
+        return first.netease_id == second.netease_id
+    first_artist, second_artist = text_key(first.artist), text_key(second.artist)
+    if first_artist and second_artist:
+        if first_artist != second_artist:
+            return False
+        if not (first.title_from_query or second.title_from_query):
+            return text_key(first.title) == text_key(second.title)
+    return bool(first.query and first.query == second.query)
 
 
 class SongLibrary:
@@ -173,6 +230,19 @@ class SongLibrary:
                             entry.name,
                             audio,
                             full_song=data.get("full_song") is True,
+                            origin=data.get("origin")
+                            if data.get("origin") in ("online", "preload", "upload")
+                            else "",
+                            provider=data.get("provider")
+                            if data.get("provider") in ("replicate", "flowbee")
+                            else "",
+                            query=data.get("query")
+                            if isinstance(data.get("query"), str)
+                            else "",
+                            mix_key=data.get("mix_key")
+                            if isinstance(data.get("mix_key"), str)
+                            else "",
+                            title_from_query=data.get("title_from_query") is True,
                             **_metadata(data),
                         )
                     )
@@ -180,9 +250,9 @@ class SongLibrary:
                 continue
         songs.sort(
             key=lambda song: (
-                _key(song.title),
-                _key(song.artist),
-                _key(song.voice),
+                text_key(song.title),
+                text_key(song.artist),
+                text_key(song.voice),
                 song.id,
             ),
         )
@@ -242,19 +312,66 @@ class SongLibrary:
             except FileNotFoundError:
                 raise SettingsError("歌库曲目不存在。", 404) from None
 
-    def new_song(self, payload, *, full_song=False):
+    def new_song(self, payload, *, full_song=False, origin=""):
         fields = _metadata(payload)
-        identity = [_key(field) for field in fields.values()]
+        identity = [text_key(field) for field in fields.values()]
         if full_song:
             identity.append("full_song")
         track_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
         target = self.root / track_id
         if target.exists():
             raise SettingsError("这首歌的同一版本已经入库。", 409)
-        return StoredSong(track_id, target / "audio.mp3", full_song=full_song, **fields)
+        return StoredSong(
+            track_id,
+            target / "audio.mp3",
+            full_song=full_song,
+            origin=origin,
+            provider="flowbee" if origin == "preload" else "",
+            query=text_key(f"{fields['title']} {fields['artist']}")
+            if origin == "preload"
+            else "",
+            **fields,
+        )
+
+    def online_song(self, cover, query, voice, mix_key, *, full_song, provider):
+        title = _CONTROL.sub(" ", cover.title).strip()[:80].strip()
+        if not text_key(title):
+            title = "点播歌曲"
+        artist = _CONTROL.sub(" ", cover.artist).strip()[:80].strip()
+        source = cover.netease_id or song_id_from_url(query) or ""
+        query_key = text_key(query)
+        if source:
+            recording = ["netease", source]
+        elif artist and not cover.title_from_query:
+            recording = ["title", text_key(title), text_key(artist)]
+        else:
+            recording = ["query", query_key]
+        identity = ["online", provider, recording, text_key(voice), mix_key, full_song]
+        track_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        fields = _metadata(
+            {"title": title, "artist": artist, "voice": voice, "netease_id": source}
+        )
+        return StoredSong(
+            track_id,
+            self.root / track_id / "audio.mp3",
+            full_song=full_song,
+            origin="online",
+            provider=provider,
+            query=query_key,
+            mix_key=mix_key,
+            title_from_query=cover.title_from_query,
+            **fields,
+        )
 
     async def import_mp3(self, payload):
-        song = self.new_song(payload)
+        full_song = payload.get("full_song", False)
+        if type(full_song) is not bool:
+            raise SettingsError("请选择上传的是整首歌曲还是片段。")
+        song = self.new_song(
+            payload,
+            full_song=full_song,
+            origin="upload" if "full_song" in payload else "",
+        )
         encoded = payload.get("audio_base64")
         if not isinstance(encoded, str) or not encoded:
             raise SettingsError("请选择要入库的 MP3。")
@@ -273,7 +390,6 @@ class SongLibrary:
     ):
         if len(audio) > MAX_STORED_AUDIO_BYTES:
             raise SettingsError("歌库 MP3 最大为 50 MiB。", 413)
-        target = song.path.parent
         self.root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-") as temp:
             stage = Path(temp)
@@ -284,21 +400,47 @@ class SongLibrary:
                 self._existing_directory(song)
                 mp3.replace(song.path)
                 return song
-            fields = song.public()
-            fields.pop("reference")
-            fields.pop("number")
-            try:
-                (song,) = await asyncio.to_thread(self._assign_numbers, [song])
-            except sqlite3.Error as exc:
-                raise SettingsError("无法保存歌库序号。", 500) from exc
-            (stage / "track.json").write_text(
-                json.dumps(fields, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
+            return await self._publish(song, stage)
+
+    async def save_generated(self, song, audio_path):
+        """Store the validated output from Singer before it can be reused."""
+        if not 0 < audio_path.stat().st_size <= MAX_STORED_AUDIO_BYTES:
+            raise SettingsError("生成音频为空或超过 50 MiB。")
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-") as temp:
+            stage = Path(temp)
+            shutil.copyfile(audio_path, stage / "audio.mp3")
+            return await self._publish(song, stage)
+
+    async def _publish(self, song, stage):
+        fields = {
+            key: getattr(song, key)
+            for key in (
+                "title",
+                "artist",
+                "voice",
+                "netease_id",
+                "full_song",
+                "origin",
+                "provider",
+                "query",
+                "mix_key",
+                "title_from_query",
             )
-            try:
-                stage.rename(target)
-            except OSError as exc:
-                if target.exists():
-                    raise SettingsError("这首歌的同一版本已经入库。", 409) from exc
-                raise
+        }
+        try:
+            (song,) = await asyncio.to_thread(self._assign_numbers, [song])
+        except sqlite3.Error as exc:
+            raise SettingsError("无法保存歌库序号。", 500) from exc
+        (stage / "track.json").write_text(
+            json.dumps(fields, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        target = song.path.parent
+        try:
+            stage.rename(target)
+        except OSError as exc:
+            if target.exists():
+                raise SettingsError("这首歌的同一版本已经入库。", 409) from exc
+            raise
         return song

@@ -99,8 +99,9 @@ async def test_admin_bypasses_quota_and_concurrency_without_charging_quota(
     )
     instance = plugin.instance
     singer = instance.singer
-    refusal, _ = await instance.usage.consume(instance.settings(), "42", "123")
-    assert refusal is None
+    notice, ticket = await instance.usage.reserve(instance.settings(), "42", "123")
+    assert not notice and ticket
+    await instance.usage.commit(ticket)
     regular = Event(sender="43")
     assert "本群" in await instance.sing_song_tool(regular, "晴天")
 
@@ -227,9 +228,9 @@ async def test_burst_is_limited_at_submit(plugin):
 
 async def test_odd_gain_values_do_not_crash(plugin):
     event = Event()
-    for value in (float("inf"), float("nan"), "x", True):
+    for number, value in enumerate((float("inf"), float("nan"), "x", True)):
         assert "已开始" in await plugin.instance.sing_song_tool(
-            event, "晴天", instrumental_volume=value
+            event, f"测试曲 {number}", instrumental_volume=value
         )
         await drain(plugin.instance)
     seen = []
@@ -239,7 +240,7 @@ async def test_odd_gain_values_do_not_crash(plugin):
         return []
 
     plugin.instance.singer.candidates = candidates
-    await plugin.instance.confirm_song_tool(event, "晴天", float("inf"))
+    await plugin.instance.confirm_song_tool(event, "稻香", float("inf"))
     assert seen == [3]
     assert "太长" in await plugin.instance.sing_song_tool(event, "晴" * 81)
 
@@ -440,10 +441,10 @@ async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):
     assert event.sent[0].text == "来听周杰伦的《晴天》\n请收听。"
     assert isinstance(event.sent[-1], Record)
 
-    await add_stored(plugin)
-    assert await collect(instance.command_sing(Event("/点歌 #1"))) == [
-        "歌库播放 《晴天》 — 周杰伦"
-    ]
+    imported = (await add_stored(plugin))["song"]
+    assert await collect(
+        instance.command_sing(Event(f"/点歌 #{imported['number']}"))
+    ) == ["歌库播放 《晴天》 — 周杰伦"]
     await drain(instance)
 
     plugin.request.payload = {
@@ -491,6 +492,10 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     render.assert_not_called()
 
     plugin.config["flowbee_api_key"] = "fake-flowbee"
+    candidates = json.loads(await plugin.instance.confirm_song_tool(event, "晴天"))
+    assert candidates["candidates"] == [choice]
+    search.assert_awaited_once_with(None, "fake-flowbee", "晴天", 3)
+
     replies = await collect(plugin.instance.command_sing(event))
     assert replies == ["🎤 收到，FlowBee 正在生成，请稍等。"]
     await drain(plugin.instance)
@@ -505,8 +510,7 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     )
 
     candidates = json.loads(await plugin.instance.confirm_song_tool(event, "晴天"))
-    assert candidates["candidates"] == [choice]
-    search.assert_awaited_once_with(None, "fake-flowbee", "晴天", 3)
+    assert candidates["candidates"][0]["scope"] == "clip"
     assert "已开始生成" in await plugin.instance.sing_song_tool(
         event, choice["url"], "keine"
     )
@@ -547,8 +551,7 @@ async def test_library_replays_the_import_without_an_online_token(plugin, monkey
     assert song["netease_id"] == "123"
     assert "path" not in song
 
-    plugin.config["replicate_api_token"] = ""
-    plugin.config["voices"] = []
+    plugin.config["full_song"] = True
     event = Event("/点歌 晴天")
     replies = await collect(plugin.instance.command_sing(event))
     assert "歌库" in replies[0] and "冰精" not in replies[0]
@@ -556,6 +559,8 @@ async def test_library_replays_the_import_without_an_online_token(plugin, monkey
     assert isinstance(event.sent[-1], Record)
     assert song["reference"][1:] in event.sent[-1].file
 
+    plugin.config["replicate_api_token"] = ""
+    plugin.config["voices"] = []
     response = await plugin.instance.sing_song_tool(
         event, "https://music.163.com/song?id=123", "冰精"
     )
@@ -774,10 +779,9 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
     assert validate.await_args.kwargs == {"expected_seconds": 240}
 
     assert await plugin.route("library/delete")() == {"reference": original.reference}
-    assert await plugin.route("library/list")() == {
-        "songs": [clip.public()],
-        "job": None,
-    }
+    remaining = await plugin.route("library/list")()
+    assert remaining["songs"] == [clip.public()] and remaining["job"] is None
+    assert remaining["revision"] != state["revision"]
     assert not original.path.parent.exists()
 
 
@@ -879,3 +883,150 @@ async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkey
     await drain(plugin.instance)
     assert len(event.sent) == 1 and isinstance(event.sent[0], Record)
     assert Path(event.sent[0].file).read_bytes() == b"ID3fake"
+
+    named = Event("/点歌 晴天")
+    assert "整首" in (await collect(plugin.instance.command_sing(named)))[0]
+    await drain(plugin.instance)
+    assert whole["reference"][1:] in named.sent[-1].file
+
+
+async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
+    plugin, tmp_path
+):
+    plugin.config.update(
+        full_song=True,
+        per_user_daily=1,
+        per_group_daily=1,
+        total_daily=1,
+        clip_per_user_daily=1,
+        clip_per_group_daily=1,
+        clip_total_daily=1,
+        clip_start=12,
+        clip_duration=18,
+        admin_qq_ids=["99"],
+        sing_full_limit_reply="{scope}的整首额度是 {limit} 首，已用完。",
+        sing_clip_limit_reply="{scope}的片段额度是 {limit} 次，已用完。",
+    )
+    instance = plugin.instance
+    now = 1_000_000
+    instance.usage.clock = lambda: now
+    calls = []
+    source_ids = {"稻香": "11", "晴天": "22", "七里香": "33"}
+
+    async def sing(settings, query, voice, mix, *, skip_concurrency_limit):
+        calls.append(
+            (
+                query,
+                settings.full_song,
+                settings.clip_start,
+                settings.clip_duration,
+                skip_concurrency_limit,
+            )
+        )
+        title = "晴天" if query.endswith("id=22") else query
+        path = tmp_path / f"song-{len(calls)}.mp3"
+        path.write_bytes(b"ID3whole" if settings.full_song else b"ID3clip")
+        return plugin.singer.Cover(
+            path, title, "周杰伦", voice.label, 25, False, netease_id=source_ids[title]
+        )
+
+    instance.singer.sing = sing
+    assert "收到" in (await collect(instance.command_sing(Event("/点歌 稻香"))))[0]
+    await drain(instance)
+    fallback = await instance.sing_song_tool(Event(), "晴天")
+    assert "你的整首额度是 1 首，已用完。" in fallback and "本次生成片段" in fallback
+    await drain(instance)
+    assert calls == [("稻香", True, 12, 18, False), ("晴天", False, 12, 18, False)]
+    songs = await instance.library.songs()
+    clip = next(song for song in songs if song.title == "晴天")
+    assert clip.scope == "clip" and clip.path.read_bytes() == b"ID3clip"
+
+    rejected = await instance.sing_song_tool(Event(), "七里香")
+    assert "整首额度是 1 首" in rejected and "片段额度是 1 次" in rejected
+    assert len(calls) == 2
+    for title, scope in (("稻香", "整首"), ("晴天", "片段")):
+        event = Event(f"/点歌 {title}")
+        reply = (await collect(instance.command_sing(event)))[0]
+        assert "歌库" in reply and scope in reply
+        await drain(instance)
+        assert isinstance(event.sent[-1], Record)
+    assert len(calls) == 2
+
+    assert "已开始" in await instance.sing_song_tool(Event(sender="99"), "七里香")
+    await drain(instance)
+    assert calls[-1] == ("七里香", True, 12, 18, True)
+    state = await plugin.route("state")()
+    plugin.request.query = {"revision": state["revision"], "live": "1"}
+    counts = (await plugin.route("state")())["usage"]
+    assert counts["full_24h"] == counts["clip_24h"] == 1
+    assert counts["groups"] == [
+        {"id": "123", "full_24h": 1, "clip_24h": 1, "full_total": 1, "clip_total": 1}
+    ]
+    assert [row["id"] for row in counts["users"]] == ["42"]
+
+    now += 86400
+    upgrade = Event(f"/点歌 {clip.command_reference}")
+    assert "收到" in (await collect(instance.command_sing(upgrade)))[0]
+    await drain(instance)
+    assert calls[-1] == ("https://music.163.com/song?id=22", True, 12, 18, False)
+    assert not clip.path.exists()
+    replacement = next(
+        song for song in await instance.library.songs() if song.title == "晴天"
+    )
+    assert replacement.full_song and replacement.path.read_bytes() == b"ID3whole"
+    assert "整首" in await instance.sing_song_tool(Event(), "晴天")
+    await drain(instance)
+    assert len(calls) == 4
+    updated = (await plugin.route("state")())["usage"]
+    assert updated["full_total"] == 2 and updated["clip_total"] == 1
+
+
+async def test_failed_full_upgrade_refunds_and_keeps_the_playable_clip(plugin):
+    instance = plugin.instance
+    await collect(instance.command_sing(Event("/点歌 晴天")))
+    await drain(instance)
+    (clip,) = await instance.library.songs()
+    plugin.config["full_song"] = True
+    plugin.fake.failure = plugin.singer.SingError("没有完整音源")
+    upgrade = Event("/点歌 晴天")
+    assert "收到" in (await collect(instance.command_sing(upgrade)))[0]
+    await drain(instance)
+    assert "先播放已保存的片段" in upgrade.sent[0].text
+    assert Path(upgrade.sent[-1].file) == clip.path
+    assert (await instance.library.songs()) == [clip]
+    counts = await instance.usage.summary()
+    assert counts["full_24h"] == 0 and counts["clip_24h"] == 1
+
+
+async def test_clip_cleanup_waits_for_an_active_playback(plugin):
+    instance = plugin.instance
+    await collect(instance.command_sing(Event("/点歌 晴天")))
+    await drain(instance)
+    (clip,) = await instance.library.songs()
+    playing, finish, upgraded = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def replay(chain):
+        playing.set()
+        await finish.wait()
+        assert clip.path.is_file()
+
+    async def send_full(chain):
+        if isinstance(chain.chain[-1], Record):
+            upgraded.set()
+
+    replay_event = Event("/点歌 晴天")
+    replay_event.send = replay
+    await collect(instance.command_sing(replay_event))
+    await asyncio.wait_for(playing.wait(), timeout=3)
+    plugin.config["full_song"] = True
+    upgrade_event = Event("/点歌 晴天")
+    upgrade_event.send = send_full
+    try:
+        await collect(instance.command_sing(upgrade_event))
+        await asyncio.wait_for(upgraded.wait(), timeout=3)
+        assert clip.path.is_file()
+        assert any(song.full_song for song in await instance.library.songs())
+    finally:
+        finish.set()
+        await drain(instance)
+    assert not clip.path.exists()

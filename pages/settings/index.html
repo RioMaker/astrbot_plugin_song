@@ -74,7 +74,12 @@
           <textarea id="sing-ready-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
           <label class="label" for="sing-stored-reply">歌库播放提示</label>
           <textarea id="sing-stored-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
-          <p id="sing-track-help" class="help"><code>{track}</code> 表示曲目信息，也可分别填 <code>{title}</code>（歌名）和 <code>{artist}</code>（原唱）。清空任一字段可恢复该项默认提示。</p>
+          <p id="sing-track-help" class="help"><code>{track}</code> 表示曲目信息，也可分别填 <code>{title}</code>（歌名）和 <code>{artist}</code>（原唱）。</p>
+          <label class="label" for="sing-full-limit-reply">整首额度用完提示</label>
+          <textarea id="sing-full-limit-reply" rows="2" maxlength="300" aria-describedby="sing-quota-help"></textarea>
+          <label class="label" for="sing-clip-limit-reply">片段额度用完提示</label>
+          <textarea id="sing-clip-limit-reply" rows="2" maxlength="300" aria-describedby="sing-quota-help"></textarea>
+          <p id="sing-quota-help" class="help"><code>{scope}</code> 表示你、本群或全局，<code>{limit}</code> 表示该项上限。清空任一提示可恢复默认文案。</p>
         </section>
 
         <section class="panel">
@@ -83,12 +88,12 @@
             <div>
               <label class="label" for="singing-range">生成范围</label>
               <select id="singing-range" aria-describedby="range-help">
-                <option value="clip">自选片段</option>
-                <option value="full">整首歌曲</option>
+                <option value="clip">仅生成片段</option>
+                <option value="full">整首优先</option>
               </select>
             </div>
-            <div id="clip-start-field"><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
-            <div id="clip-duration-field"><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
+            <div><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
+            <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
           </div>
           <p id="range-help" class="help"></p>
           <div class="grid four">
@@ -102,15 +107,39 @@
         </section>
 
         <section class="panel">
-          <div class="section-head"><div><span class="step">04</span><h3>在线生成限制</h3></div><span id="usage" class="small-status"></span></div>
-          <div class="grid five">
+          <div class="section-head quota-heading"><h3>在线生成额度</h3><span id="usage" class="small-status"></span></div>
+          <div class="grid three" role="group" aria-labelledby="full-quota-heading">
+            <h4 id="full-quota-heading" class="quota-tier-heading">整首</h4>
+            <div><label class="label" for="per-user">每人</label><input id="per-user" type="number" required min="0" max="10000" step="1"></div>
+            <div><label class="label" for="per-group">每群</label><input id="per-group" type="number" required min="0" max="10000" step="1"></div>
+            <div><label class="label" for="total">全局</label><input id="total" type="number" required min="0" max="100000" step="1"></div>
+          </div>
+          <div class="grid three" role="group" aria-labelledby="clip-quota-heading">
+            <h4 id="clip-quota-heading" class="quota-tier-heading">片段</h4>
+            <div><label class="label" for="clip-per-user">每人</label><input id="clip-per-user" type="number" required min="-1" max="10000" step="1"></div>
+            <div><label class="label" for="clip-per-group">每群</label><input id="clip-per-group" type="number" required min="-1" max="10000" step="1"></div>
+            <div><label class="label" for="clip-total">全局</label><input id="clip-total" type="number" required min="-1" max="100000" step="1"></div>
+          </div>
+          <p class="help">按最近 24 小时分别计数。0 表示不限，片段填 -1 沿用对应的整首上限数值。管理员免计额度，生成失败会释放已预留的次数。</p>
+          <div class="grid three">
             <div><label class="label" for="cooldown">每人间隔（秒）</label><input id="cooldown" type="number" required min="0" max="86400" step="1"></div>
-            <div><label class="label" for="per-user">每人 / 24h</label><input id="per-user" type="number" required min="0" max="10000" step="1"></div>
-            <div><label class="label" for="per-group">每群 / 24h</label><input id="per-group" type="number" required min="0" max="10000" step="1"></div>
-            <div><label class="label" for="total">全局 / 24h</label><input id="total" type="number" required min="0" max="100000" step="1"></div>
             <div><label class="label" for="concurrent">同时生成</label><input id="concurrent" type="number" required min="1" max="5" step="1"></div>
           </div>
-          <p class="help">0 表示不限制。生成失败会退还额度。</p>
+          <details id="usage-details" class="usage-details" data-nodirty>
+            <summary>群组和用户用量</summary>
+            <div class="usage-period">
+              <label class="label" for="usage-period">统计范围</label>
+              <select id="usage-period"><option value="24h">最近 24 小时</option><option value="total">累计</option></select>
+            </div>
+            <div class="grid usage-tables">
+              <div class="usage-table" tabindex="0" aria-label="群组用量排行">
+                <table><caption>群组</caption><thead><tr><th scope="col">群号</th><th scope="col">整首</th><th scope="col">片段</th><th scope="col">合计</th></tr></thead><tbody id="usage-groups"></tbody></table>
+              </div>
+              <div class="usage-table" tabindex="0" aria-label="用户用量排行">
+                <table><caption>用户</caption><thead><tr><th scope="col">QQ 号</th><th scope="col">整首</th><th scope="col">片段</th><th scope="col">合计</th></tr></thead><tbody id="usage-users"></tbody></table>
+              </div>
+            </div>
+          </details>
         </section>
 
         <section class="panel" id="library" hidden>
@@ -157,7 +186,7 @@
     </form>
 
     <section class="panel stored-panel">
-      <div class="section-head"><h3>预生成歌库</h3><span id="stored-count" class="small-status">正在读取…</span></div>
+      <div class="section-head"><h3>歌库</h3><span id="stored-count" class="small-status">正在读取…</span></div>
       <form id="stored-form">
         <div class="grid three">
           <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
@@ -166,6 +195,7 @@
         </div>
         <div class="grid stored-fields">
           <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
+          <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
           <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
         </div>
         <div class="inline-actions">

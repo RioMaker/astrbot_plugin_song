@@ -46,6 +46,7 @@ class RenderedSong:
     seconds: int
     expected_seconds: int | float | None = None
     title_from_query: bool = False
+    netease_id: str = ""
 
 
 def build_payload(song, settings, mix=None):
@@ -276,4 +277,5 @@ async def generate(session, token, song, settings, mix=None):
         else payload["duration"],
         expected_seconds=expected_seconds,
         title_from_query=not bool(title),
+        netease_id=netease.song_id_from_url(payload.get("url")) or "",
     )

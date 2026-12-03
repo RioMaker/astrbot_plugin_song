@@ -1,124 +1,232 @@
-"""Rolling 24-hour usage ledger with a per-user cooldown.
-
-Volume is tens of rows a day, so a JSON file is enough. Persistence is
-best-effort: a failed write keeps the limits in memory instead of blocking
-singing. A limit of 0 means unlimited.
-"""
+"""Independent 24-hour limits and persistent successful-generation counts."""
 
 import asyncio
 import json
+import logging
 import time
+from bisect import bisect_right, insort
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 WINDOW_SECONDS = 86400
+_logger = logging.getLogger(__name__)
 
 
-def _stamps(value):
-    if not isinstance(value, list):
-        return []
-    return [float(v) for v in value if type(v) in (int, float)]
+@dataclass
+class UsageCount:
+    recent: list[float] = field(default_factory=list)
+    total: int = 0
+
+    @classmethod
+    def read(cls, raw):
+        stamps = raw.get("recent") if isinstance(raw, dict) else raw
+        recent = (
+            sorted(
+                v for v in stamps if type(v) in (int, float) and 0 <= v < float("inf")
+            )
+            if isinstance(stamps, list)
+            else []
+        )
+        total = raw.get("total") if isinstance(raw, dict) else None
+        return cls(
+            recent, max(total, len(recent)) if type(total) is int else len(recent)
+        )
+
+    def prune(self, cutoff):
+        del self.recent[: bisect_right(self.recent, cutoff)]
+
+    def add(self, stamp):
+        insort(self.recent, stamp)
+        self.total += 1
+
+
+@dataclass
+class UsageTier:
+    users: dict[str, UsageCount] = field(default_factory=dict)
+    groups: dict[str, UsageCount] = field(default_factory=dict)
+    total: UsageCount = field(default_factory=UsageCount)
+
+    @classmethod
+    def read(cls, raw):
+        if not isinstance(raw, dict):
+            return cls()
+
+        def read_counts(counts):
+            if not isinstance(counts, dict):
+                return {}
+            return {key: UsageCount.read(value) for key, value in counts.items()}
+
+        return cls(
+            users=read_counts(raw.get("users")),
+            groups=read_counts(raw.get("groups")),
+            total=UsageCount.read(raw.get("total")),
+        )
+
+    def add(self, ticket):
+        self.users.setdefault(ticket.user, UsageCount()).add(ticket.stamp)
+        if ticket.group:
+            self.groups.setdefault(ticket.group, UsageCount()).add(ticket.stamp)
+        self.total.add(ticket.stamp)
+
+    def prune(self, cutoff):
+        for bucket in (*self.users.values(), *self.groups.values(), self.total):
+            bucket.prune(cutoff)
+
+
+@dataclass(frozen=True, eq=False)
+class UsageTicket:
+    user: str
+    group: str
+    full_song: bool
+    stamp: float
 
 
 class UsageLog:
-    def __init__(self, path: Path, clock=time.time):
+    def __init__(self, path: Path, clock=time.time, *, legacy_full_song=False):
         self.path = path
         self.clock = clock
         self.lock = asyncio.Lock()
-        self.users = {}
-        self.groups = {}
-        self.total = []
-        self._load()
+        self.pending: set[UsageTicket] = set()
+        self.full = UsageTier()
+        self.clip = UsageTier()
+        self._load(legacy_full_song)
 
-    def _load(self):
+    def _load(self, legacy_full_song):
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
         if not isinstance(raw, dict):
             return
-        for name in ("users", "groups"):
-            bucket = raw.get(name)
-            if isinstance(bucket, dict):
-                setattr(self, name, {str(k): _stamps(v) for k, v in bucket.items()})
-        self.total = _stamps(raw.get("total"))
+        if "full" in raw or "clip" in raw:
+            self.full = UsageTier.read(raw.get("full"))
+            self.clip = UsageTier.read(raw.get("clip"))
+        elif "total" in raw:
+            if legacy_full_song:
+                self.full = UsageTier.read(raw)
+            else:
+                self.clip = UsageTier.read(raw)
+            self._save()
 
     def _save(self):
-        payload = {"users": self.users, "groups": self.groups, "total": self.total}
+        payload = {"full": asdict(self.full), "clip": asdict(self.clip)}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             tmp.replace(self.path)
-        except OSError:
-            pass
+        except OSError as exc:
+            _logger.warning("[点歌] 无法写入用量记录，当前额度仍在内存中计数：%s", exc)
 
-    def _prune(self, now):
+    def _limit(self, settings, full_song, user, group, now):
+        tier = self.full if full_song else self.clip
+        user_count = tier.users.get(user)
+        group_count = tier.groups.get(group) if group else None
         cutoff = now - WINDOW_SECONDS
-        for bucket in (self.users, self.groups):
-            for key in list(bucket):
-                kept = [ts for ts in bucket[key] if ts > cutoff]
-                if kept:
-                    bucket[key] = kept
-                else:
-                    del bucket[key]
-        self.total = [ts for ts in self.total if ts > cutoff]
-
-    async def consume(self, settings, user_key, group_key=""):
-        """Book one generation; returns ``(refusal_text, ticket)``."""
-        now = self.clock()
-        async with self.lock:
-            self._prune(now)
-            used = self.users.get(user_key, [])
-            cooldown = settings.cooldown_seconds
-            if cooldown and used and now - used[-1] < cooldown:
-                wait = max(1, int(cooldown - (now - used[-1])))
-                return f"⏱️ 点歌太快啦，请 {wait} 秒后再试。", None
-            if settings.per_user_daily and len(used) >= settings.per_user_daily:
-                limit = settings.per_user_daily
-                return f"🚫 你最近 24 小时点歌已达上限（{limit} 首），稍后再来～", None
-            group_used = self.groups.get(group_key, []) if group_key else []
-            if (
-                group_key
-                and settings.per_group_daily
-                and len(group_used) >= settings.per_group_daily
-            ):
-                limit = settings.per_group_daily
-                return (
-                    f"🚫 本群最近 24 小时点歌已达上限（{limit} 首），稍后再来～",
-                    None,
+        pending = [
+            ticket
+            for ticket in self.pending
+            if ticket.full_song == full_song and ticket.stamp > cutoff
+        ]
+        scopes = (
+            ("你", user_count, sum(ticket.user == user for ticket in pending)),
+            ("本群", group_count, sum(ticket.group == group for ticket in pending)),
+            ("全局", tier.total, len(pending)),
+        )
+        for (scope, bucket, reserved), limit in zip(
+            scopes, settings.generation_limits(full_song)
+        ):
+            if not limit or (scope == "本群" and not group):
+                continue
+            if bucket:
+                bucket.prune(cutoff)
+            if reserved + (len(bucket.recent) if bucket else 0) >= limit:
+                template = (
+                    settings.sing_full_limit_reply
+                    if full_song
+                    else settings.sing_clip_limit_reply
                 )
-            if settings.total_daily and len(self.total) >= settings.total_daily:
-                return "🚫 机器人最近 24 小时的点歌额度已用完，稍后再来。", None
-            self.users.setdefault(user_key, []).append(now)
-            if group_key:
-                self.groups.setdefault(group_key, []).append(now)
-            self.total.append(now)
-            self._save()
-        return None, now
+                return template.format(scope=scope, limit=limit)
+        return ""
 
-    async def release(self, user_key, group_key, ticket):
-        """Refund the slot booked by ``consume`` after a failed generation."""
-        if ticket is None:
-            return
+    async def reserve(self, settings, user, group="", *, allow_clip=True):
+        """Reserve a generation, returning a quota notice or refusal with its ticket."""
         async with self.lock:
-            buckets = [(self.users, user_key)]
-            if group_key:
-                buckets.append((self.groups, group_key))
-            for bucket, key in buckets:
-                entries = bucket.get(key)
-                if entries and ticket in entries:
-                    entries.remove(ticket)
-                    if not entries:
-                        del bucket[key]
-            if ticket in self.total:
-                self.total.remove(ticket)
-            self._save()
+            now = self.clock()
+            stamps = [ticket.stamp for ticket in self.pending if ticket.user == user]
+            for tier in (self.full, self.clip):
+                if bucket := tier.users.get(user):
+                    bucket.prune(now - WINDOW_SECONDS)
+                    if bucket.recent:
+                        stamps.append(bucket.recent[-1])
+            cooldown = settings.cooldown_seconds
+            elapsed = now - max(stamps) if stamps else WINDOW_SECONDS
+            if cooldown and elapsed < cooldown:
+                wait = max(1, int(cooldown - elapsed))
+                return f"⏱️ 点歌太快啦，请 {wait} 秒后再试。", None
+
+            full_notice = ""
+            if settings.full_song:
+                full_notice = self._limit(settings, True, user, group, now)
+                if not full_notice:
+                    ticket = UsageTicket(user, group, True, now)
+                    self.pending.add(ticket)
+                    return "", ticket
+            if not allow_clip:
+                return full_notice, None
+            clip_notice = self._limit(settings, False, user, group, now)
+            if clip_notice:
+                return "\n".join(filter(None, (full_notice, clip_notice))), None
+            ticket = UsageTicket(user, group, False, now)
+            self.pending.add(ticket)
+            return full_notice, ticket
+
+    async def commit(self, ticket):
+        async with self.lock:
+            if ticket in self.pending:
+                self.pending.remove(ticket)
+                tier = self.full if ticket.full_song else self.clip
+                tier.add(ticket)
+                cutoff = self.clock() - WINDOW_SECONDS
+                self.full.prune(cutoff)
+                self.clip.prune(cutoff)
+                self._save()
+
+    async def release(self, ticket):
+        async with self.lock:
+            self.pending.discard(ticket)
+
+    @staticmethod
+    def _row(full, clip):
+        return {
+            "full_24h": len(full.recent) if full else 0,
+            "clip_24h": len(clip.recent) if clip else 0,
+            "full_total": full.total if full else 0,
+            "clip_total": clip.total if clip else 0,
+        }
+
+    def _ranking(self, full, clip):
+        rows = [
+            {"id": key, **self._row(full.get(key), clip.get(key))}
+            for key in full.keys() | clip.keys()
+        ]
+        return sorted(
+            rows, key=lambda row: (-(row["full_24h"] + row["clip_24h"]), row["id"])
+        )
 
     async def summary(self):
         async with self.lock:
-            self._prune(self.clock())
+            cutoff = self.clock() - WINDOW_SECONDS
+            self.full.prune(cutoff)
+            self.clip.prune(cutoff)
+            total = self._row(self.full.total, self.clip.total)
+            users = self._ranking(self.full.users, self.clip.users)
             return {
-                "total_24h": len(self.total),
-                "active_users": len(self.users),
-                "groups": {key: len(value) for key, value in self.groups.items()},
+                **total,
+                "total_24h": total["full_24h"] + total["clip_24h"],
+                "active_users": sum(
+                    bool(row["full_24h"] or row["clip_24h"]) for row in users
+                ),
+                "users": users,
+                "groups": self._ranking(self.full.groups, self.clip.groups),
             }

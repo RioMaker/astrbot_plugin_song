@@ -30,6 +30,7 @@ class Cover:
     seconds: int
     preview_only: bool
     title_from_query: bool = False
+    netease_id: str = ""
 
 
 def _clamp(value, minimum, maximum):
@@ -167,6 +168,7 @@ class Singer:
             seconds=result.seconds,
             preview_only=False,
             title_from_query=result.title_from_query,
+            netease_id=result.netease_id,
         )
 
     async def _sing_replicate(
@@ -203,8 +205,9 @@ class Singer:
                 settings.prediction_timeout_seconds,
             )
             await self.replicate.download(output_url, target)
-            if settings.full_song:
-                await media.validate_mp3(target, expected_seconds=pick.duration)
+            await media.validate_mp3(
+                target, expected_seconds=pick.duration if settings.full_song else None
+            )
         finally:
             for path in (source, clip):
                 with suppress(OSError):
@@ -216,6 +219,8 @@ class Singer:
             voice=voice.label,
             seconds=pick.duration,
             preview_only=pick.preview_only,
+            title_from_query=bool(netease.song_id_from_url(query)),
+            netease_id=pick.song.id,
         )
 
     async def close(self):

@@ -7,7 +7,7 @@ from string import Formatter
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
@@ -76,6 +76,10 @@ class Settings:
     sing_pending_reply: str = "🎤 收到，{platform} 正在生成，请稍等。"
     sing_ready_reply: str = "🎤 {track}\n不是这首的话说一声，可以换一版。"
     sing_stored_reply: str = "🎵 正在发送歌库里的{track}。"
+    sing_full_limit_reply: str = "🚫 {scope}的整首生成额度已用完（{limit} 首）。"
+    sing_clip_limit_reply: str = (
+        "🚫 {scope}的片段生成额度已用完（{limit} 次），可以点播歌库或稍后再试。"
+    )
     default_voice: str = ""
     voices: list[dict] = field(default_factory=list)
     full_song: bool = False
@@ -90,6 +94,9 @@ class Settings:
     per_user_daily: int = 10
     per_group_daily: int = 30
     total_daily: int = 100
+    clip_per_user_daily: int = -1
+    clip_per_group_daily: int = -1
+    clip_total_daily: int = -1
     max_concurrent: int = 2
 
     @classmethod
@@ -115,6 +122,19 @@ class Settings:
             self.flowbee_key()
             if self.generation_provider == "flowbee"
             else self.token()
+        )
+
+    def generation_limits(self, full_song):
+        full = (self.per_user_daily, self.per_group_daily, self.total_daily)
+        if full_song:
+            return full
+        clips = (
+            self.clip_per_user_daily,
+            self.clip_per_group_daily,
+            self.clip_total_daily,
+        )
+        return tuple(
+            regular if clip == -1 else clip for regular, clip in zip(full, clips)
         )
 
     @property
@@ -319,6 +339,9 @@ def validate_patch(values, strict_voices=True):
         ("per_user_daily", 0, 10000),
         ("per_group_daily", 0, 10000),
         ("total_daily", 0, 100000),
+        ("clip_per_user_daily", -1, 10000),
+        ("clip_per_group_daily", -1, 10000),
+        ("clip_total_daily", -1, 100000),
         ("max_concurrent", 1, 5),
     ):
         if key in result:
@@ -356,10 +379,13 @@ def validate_patch(values, strict_voices=True):
     if "default_voice" in result:
         result["default_voice"] = _text(result["default_voice"], "默认音色", 32)
     song_fields = ("track", "title", "artist")
+    quota_fields = ("scope", "limit")
     for key, label, fields in (
         ("sing_pending_reply", "生成中提示", ("platform",)),
         ("sing_ready_reply", "生成完成提示", song_fields),
         ("sing_stored_reply", "歌库播放提示", song_fields),
+        ("sing_full_limit_reply", "整首额度用完提示", quota_fields),
+        ("sing_clip_limit_reply", "片段额度用完提示", quota_fields),
     ):
         if key in result:
             result[key] = _sing_reply(result[key], label, fields) or allowed[key]

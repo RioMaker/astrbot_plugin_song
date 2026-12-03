@@ -3,10 +3,20 @@ const $ = (id) => document.getElementById(id);
 const GENDER = { female: "女声", male: "男声", other: "其他" };
 const NAME_RE = /^[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}$/;
 const EDITOR = [["v-name", "name"], ["v-label", "label"], ["v-url", "model_url"], ["v-gender", "gender"], ["v-desc", "description"], ["v-preview", "preview_url"], ["v-pitch", "pitch"], ["v-index", "index_rate"], ["v-protect", "protect"]];
-const NUMBERS = [["timeout", "prediction_timeout_seconds"], ["clip-start", "clip_start"], ["clip-duration", "clip_duration"], ["pitch", "pitch"], ["instrumental", "instrumental_volume"], ["backup", "backup_vocals_volume"], ["cooldown", "cooldown_seconds"], ["per-user", "per_user_daily"], ["per-group", "per_group_daily"], ["total", "total_daily"], ["concurrent", "max_concurrent"]];
+const NUMBERS = [
+  ["timeout", "prediction_timeout_seconds"], ["clip-start", "clip_start"],
+  ["clip-duration", "clip_duration"], ["pitch", "pitch"], ["instrumental", "instrumental_volume"],
+  ["backup", "backup_vocals_volume"], ["cooldown", "cooldown_seconds"],
+  ["per-user", "per_user_daily"], ["per-group", "per_group_daily"], ["total", "total_daily"],
+  ["clip-per-user", "clip_per_user_daily"], ["clip-per-group", "clip_per_group_daily"],
+  ["clip-total", "clip_total_daily"], ["concurrent", "max_concurrent"],
+];
+const STORED_SCOPE = { full: "整首", clip: "片段", unknown: "未标注" };
 let state = null;
 let voices = [];
 let storedSongs = [];
+let catalogRevision = "";
+let usageSnapshot = null;
 let busy = false;
 let storedBusy = false;
 let testBusy = false;
@@ -213,13 +223,9 @@ function renderWarnings() {
 }
 function renderSingingRange() {
   const full = $("singing-range").value === "full";
-  for (const id of ["clip-start", "clip-duration"]) {
-    $(id).disabled = full;
-    $(`${id}-field`).hidden = full;
-  }
   $("range-help").textContent = full
-    ? "从原曲开头生成到结束。需要完整音源，FlowBee 单首上限为 10 分钟。"
-    : "默认从第 60 秒开始生成 25 秒，起点和时长可调整。";
+    ? "在线点歌优先生成整首。整首额度用完时，按这里设置的起点和时长生成片段。"
+    : "在线翻唱、面板试唱和预生成使用这里设置的片段起点与时长。";
 }
 function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
@@ -230,6 +236,37 @@ function renderProviderFields() {
 function credentialStatus(source) {
   if (source === "environment") return "来自环境变量";
   return source === "config" ? "已保存" : "尚未配置";
+}
+function renderUsage(usage = usageSnapshot) {
+  if (!usage) return;
+  usageSnapshot = usage;
+  $("usage").textContent = `近 24 小时 · 整首 ${usage.full_24h} 首 · 片段 ${usage.clip_24h} 次`;
+  if (!$("usage-details").open) return;
+  const period = $("usage-period").value;
+  for (const scope of ["groups", "users"]) {
+    const body = $(`usage-${scope}`);
+    const rows = usage[scope].map((item) => {
+      const full = item[`full_${period}`];
+      const clip = item[`clip_${period}`];
+      return { id: item.id, full, clip, total: full + clip };
+    }).filter((row) => row.total).sort((a, b) => b.total - a.total || a.id.localeCompare(b.id));
+    const contents = document.createDocumentFragment();
+    for (const { id, full, clip, total } of rows) {
+      const row = el("tr");
+      const header = el("th", "", id);
+      header.scope = "row";
+      row.append(header, ...[full, clip, total].map((count) => el("td", "", count)));
+      contents.append(row);
+    }
+    if (!rows.length) {
+      const row = el("tr");
+      const cell = el("td", "muted", "暂无用量。");
+      cell.colSpan = 4;
+      row.append(cell);
+      contents.append(row);
+    }
+    body.replaceChildren(contents);
+  }
 }
 function render(next) {
   state = next;
@@ -245,6 +282,8 @@ function render(next) {
   $("sing-pending-reply").value = s.sing_pending_reply;
   $("sing-ready-reply").value = s.sing_ready_reply;
   $("sing-stored-reply").value = s.sing_stored_reply;
+  $("sing-full-limit-reply").value = s.sing_full_limit_reply;
+  $("sing-clip-limit-reply").value = s.sing_clip_limit_reply;
   $("generation-provider").value = s.generation_provider;
   $("flowbee-key").value = "";
   $("clear-flowbee-key").checked = false;
@@ -275,8 +314,7 @@ function render(next) {
   closeEditor();
   renderLibrary(s.default_voice);
   renderTestVoices();
-  const u = state.usage;
-  $("usage").textContent = `近 24 小时计入额度 ${u.total_24h} 首 · ${u.active_users} 人`;
+  renderUsage(state.usage);
   renderConnection();
   renderWarnings();
   updateGroupCount();
@@ -293,14 +331,19 @@ async function refreshSettings(discardDraft = false) {
       notice("");
       return;
     }
-    const next = await bridge.apiGet("state", { revision: previous.revision });
+    const next = await bridge.apiGet("state", { revision: previous.revision, live: "1" });
     if (busy || state !== previous) return;
     const changed = next.revision !== previous.revision;
-    if (changed && !hasSettingsDraft()) render(next);
-    else if (stale !== changed) {
-      stale = changed;
-      updateSaveState();
+    if (changed && !hasSettingsDraft()) {
+      render(next);
+    } else {
+      renderUsage(next.usage);
+      if (stale !== changed) {
+        stale = changed;
+        updateSaveState();
+      }
     }
+    if (next.catalog_revision !== catalogRevision && !storedBusy) await loadStoredSongs();
   } catch (error) {
     // AstrBot briefly removes the routes when it reloads a plugin.
     if (discardDraft) notice(error.message || "无法重新读取设置，请重试。", true);
@@ -340,6 +383,8 @@ function changes() {
     sing_pending_reply: $("sing-pending-reply").value.trim(),
     sing_ready_reply: $("sing-ready-reply").value.trim(),
     sing_stored_reply: $("sing-stored-reply").value.trim(),
+    sing_full_limit_reply: $("sing-full-limit-reply").value.trim(),
+    sing_clip_limit_reply: $("sing-clip-limit-reply").value.trim(),
     generation_provider: $("generation-provider").value,
     flowbee_api_key: $("flowbee-key").value.trim(),
     flowbee_voice: $("flowbee-voice").value.trim(),
@@ -353,10 +398,7 @@ function changes() {
     result.default_voice = $("default-voice").value;
     result.voices = voices.map((v) => ({ ...v }));
   }
-  for (const [id, key] of NUMBERS) {
-    if (result.full_song && (key === "clip_start" || key === "clip_duration")) continue;
-    result[key] = Number($(id).value);
-  }
+  for (const [id, key] of NUMBERS) result[key] = Number($(id).value);
   return result;
 }
 
@@ -369,6 +411,8 @@ $("settings-form").addEventListener("input", (event) => {
   if (event.target.id === "generation-provider") renderProviderFields();
 });
 $("voice-search").addEventListener("input", renderVoices);
+$("usage-details").addEventListener("toggle", () => renderUsage());
+$("usage-period").addEventListener("change", () => renderUsage());
 $("voice-gender").addEventListener("change", renderVoices);
 $("voice-add").addEventListener("click", () => openEditor(-1));
 $("editor-cancel").addEventListener("click", closeEditor);
@@ -447,22 +491,26 @@ function renderStoredSongs() {
     const entry = el("li");
     const label = el("div");
     label.append(el("strong", "", song.title));
-    const info = [details, song.full_song ? "整首" : ""].filter(Boolean).join(" · ");
+    const info = [details, STORED_SCOPE[song.scope], song.custom_mix ? "自定义混音" : ""].filter(Boolean).join(" · ");
     if (info) label.append(el("small", "muted", info));
-    const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
-    regenerate.setAttribute("data-flowbee", "");
-    regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
     const remove = button("删除", () => confirmStoredDelete(song, reference), "secondary danger");
     remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
     const actions = el("div", "stored-actions");
-    actions.append(el("code", "", `/点歌 ${reference}`), regenerate, remove);
+    actions.append(el("code", "", `/点歌 ${reference}`));
+    if (!song.online) {
+      const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
+      regenerate.setAttribute("data-flowbee", "");
+      regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
+      actions.append(regenerate);
+    }
+    actions.append(remove);
     entry.append(label, actions);
     list.append(entry);
   }
   if (!list.children.length) {
     list.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
   }
-  $("stored-count").textContent = `${storedSongs.length} 首`;
+  $("stored-count").textContent = `${storedSongs.length} 条`;
   setStoredBusy(storedBusy);
 }
 
@@ -543,6 +591,7 @@ $("stored-form").addEventListener("submit", async (event) => {
   try {
     const result = await bridge.apiPost("library/import", {
       ...fields,
+      full_song: $("stored-scope").value === "full",
       audio_base64: await readAudioBase64(file),
     });
     $("stored-form").reset();
@@ -657,6 +706,16 @@ $("test-start").addEventListener("click", async () => {
 });
 window.addEventListener("beforeunload", () => { if (testURL) URL.revokeObjectURL(testURL); });
 
+async function loadStoredSongs(initial = false) {
+  const catalog = await bridge.apiGet("library/list");
+  if (storedBusy && !initial) return;
+  catalogRevision = catalog.revision;
+  storedSongs = catalog.songs;
+  renderStoredSongs();
+  renderConnection();
+  if (initial) showStoredJob(catalog.job);
+}
+
 async function initialize() {
   if (!bridge) throw new Error("请从 AstrBot 管理面板的插件详情中打开本页面。");
   await bridge.ready();
@@ -665,11 +724,7 @@ async function initialize() {
   document.addEventListener("visibilitychange", () => refreshSettings());
   setInterval(refreshSettings, 5000);
   try {
-    const catalog = await bridge.apiGet("library/list");
-    storedSongs = catalog.songs;
-    renderStoredSongs();
-    renderConnection();
-    showStoredJob(catalog.job);
+    await loadStoredSongs(true);
   } catch (error) {
     $("stored-count").textContent = "读取失败";
     storedStatus(error.message || "无法读取歌库，请刷新页面。", true);
