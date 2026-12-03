@@ -219,7 +219,7 @@ class SongPlugin(Star):
         if not matches:
             return "歌库里没有与该编号和音色匹配的成品。" if reference else None
         track = matches[0]
-        self._spawn(self._send_audio(event, track.path, full_song=track.full_song))
+        self._spawn(self._send_audio(event, track.path))
         return f"🎵 正在发送歌库里的{track.label}。"
 
     async def _generate(self, event, settings, song, voice, mix, ticket, is_admin):
@@ -244,7 +244,7 @@ class SongPlugin(Star):
         if cover.preview_only:
             label += "（该歌曲需要 VIP，只用了试听片段）"
         await self._send_text(event, label + "\n不是这首的话说一声，可以换一版。")
-        await self._send_audio(event, cover.path, full_song=settings.full_song)
+        await self._send_audio(event, cover.path)
 
     async def _send_text(self, event, text):
         try:
@@ -252,21 +252,30 @@ class SongPlugin(Star):
         except Exception as exc:
             logger.warning("[点歌] 文字发送失败：%s", type(exc).__name__)
 
-    async def _send_audio(self, event, path, *, full_song=False):
-        def file_attachment():
-            return Comp.File(name=f"song_{int(time.time())}.mp3", file=str(path))
-
-        def voice_message():
-            return Comp.Record(file=str(path), url=str(path))
-
-        builders = (file_attachment,) if full_song else (voice_message, file_attachment)
-        for build in builders:
-            try:
-                await event.send(MessageChain([build()]))
-                return
-            except Exception as exc:
-                logger.warning("[点歌] 音频发送失败：%s", type(exc).__name__)
-        await self._send_text(event, "⚠️ 音频发送失败。")
+    async def _send_audio(self, event, path):
+        try:
+            record = Comp.Record(file=str(path), url=str(path))
+            await event.send(MessageChain([record]))
+        except Exception as exc:
+            result = getattr(exc, "result", None)
+            result = result if isinstance(result, dict) else {}
+            retcode = result.get("retcode")
+            wording = result.get("wording") or result.get("message") or ""
+            if (
+                not isinstance(wording, str)
+                or len(wording) > 200
+                or "base64" in wording.casefold()
+            ):
+                wording = ""
+            logger.warning(
+                "[点歌] 语音发送失败 %s retcode=%s %s",
+                type(exc).__name__,
+                retcode if type(retcode) is int else "-",
+                " ".join(wording.split()),
+            )
+            await self._send_text(
+                event, "⚠️ 语音发送失败，可在 AstrBot 日志查看协议端返回信息。"
+            )
 
     def _voice_lines(self, settings):
         lines = []

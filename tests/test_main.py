@@ -1,9 +1,10 @@
 import asyncio
 import base64
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
-from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, File, Plain, Record
+from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, Plain, Record
 
 
 async def collect(generator):
@@ -150,12 +151,33 @@ async def test_listed_group_sings_and_sends_audio(plugin):
     assert isinstance(event.sent[1], Record)
 
 
-async def test_audio_falls_back_to_file(plugin):
+async def test_voice_failure_reports_onebot_error_without_resending(plugin, caplog):
     event = Event("/点歌 晴天")
-    event.fail_record = True
+    attempted = []
+
+    async def send(chain):
+        attempted.extend(chain.chain)
+        if any(isinstance(item, Record) for item in chain.chain):
+            error = RuntimeError("OneBot rejected the voice message")
+            error.result = {"retcode": 1200, "wording": "语音转换失败"}
+            raise error
+        event.sent.extend(chain.chain)
+
+    event.send = send
     await collect(plugin.instance.command_sing(event))
     await drain(plugin.instance)
-    assert isinstance(event.sent[-1], File)
+    assert [type(item) for item in attempted] == [Plain, Record, Plain]
+    assert "语音发送失败" in event.sent[-1].text
+    assert "retcode=1200 语音转换失败" in caplog.text
+
+
+async def test_online_full_song_sends_as_private_voice(plugin):
+    plugin.config.update(full_song=True, allow_private=True)
+    event = Event("/点歌 晴天", group="")
+    await collect(plugin.instance.command_sing(event))
+    await drain(plugin.instance)
+    assert isinstance(event.sent[-1], Record)
+    assert Path(event.sent[-1].file).read_bytes() == b"ID3fake"
 
 
 async def test_failure_refunds_usage(plugin):
@@ -572,7 +594,7 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     assert (await plugin.route("library/generate")())["status"] == 409
 
 
-async def test_full_song_is_a_separate_version_and_sends_as_a_file(plugin, monkeypatch):
+async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkeypatch):
     checked = []
 
     async def validate(path, *, expected_seconds=None):
@@ -620,4 +642,5 @@ async def test_full_song_is_a_separate_version_and_sends_as_a_file(plugin, monke
     event = Event()
     assert "整首" in await plugin.instance.sing_song_tool(event, whole["reference"])
     await drain(plugin.instance)
-    assert isinstance(event.sent[-1], File)
+    assert len(event.sent) == 1 and isinstance(event.sent[0], Record)
+    assert Path(event.sent[0].file).read_bytes() == b"ID3fake"

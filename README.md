@@ -14,7 +14,7 @@
 
 在插件页面打开「演唱参数」，将「生成范围」设为「整首歌曲」并保存。插件会自动按原曲时长从头生成，无需填写起点和时长。切回「自选片段」时可继续使用之前保存的时间设置。
 
-生成范围应用于 FlowBee 预生成、在线翻唱和面板试唱。FlowBee 单首上限为 10 分钟，整首模式需要完整音源。预生成的片段和整首可同时保留，整首在歌库里有标记，并在聊天中以 MP3 文件发送。 [FlowBee 网关的时长限制](https://github.com/leicanxi/sing-gateway/blob/main/src/sing_gateway/server/sing.py#L278-L283)
+生成范围应用于 FlowBee 预生成、在线翻唱和面板试唱。FlowBee 单首上限为 10 分钟，整首模式需要完整音源。预生成的片段和整首可同时保留，整首在歌库里有标记，点播时通过 QQ 语音发送。 [FlowBee 网关的时长限制](https://github.com/leicanxi/sing-gateway/blob/main/src/sing_gateway/server/sing.py#L278-L283)
 
 ## 预生成歌库
 
@@ -34,7 +34,7 @@
 
 **Replicate** 由插件搜索网易云、下载原曲并按设置截取。片段优先选免费且截取区间内有歌词的版本。插件将音频上传到 Replicate Files，再用 `zsxkib/realistic-voice-cloning` 完成人声分离、RVC 换声和混音。
 
-生成在后台进行。完成后在原会话发送音频，整首以 MP3 文件发送，片段优先以语音发送。
+生成在后台进行。完成后，片段和整首都会在原会话作为 QQ 语音发送。
 
 ## 权限
 
