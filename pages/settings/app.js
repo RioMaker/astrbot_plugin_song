@@ -23,7 +23,10 @@ let state = null;
 let groupNames = null;
 let voices = [];
 let storedSongs = [];
+let storedJobs = [];
+let storedJobLimit = 1;
 let catalogRevision = "";
+let catalogRequest = 0;
 let usageSnapshot = null;
 let busy = false;
 let storedBusy = false;
@@ -315,7 +318,7 @@ function render(next) {
   $("singing-range").value = s.full_song ? "full" : "clip";
   renderSingingRange();
   renderProviderFields();
-  setStoredBusy(storedBusy);
+  updateStoredControls();
   voices = s.voices.map((v) => ({ ...v }));
   dirty = false;
   stale = false;
@@ -484,15 +487,30 @@ function providerHasKey(provider) {
   return provider === "flowbee" ? state.settings.flowbee_key_configured : state.settings.key_configured;
 }
 
+function isStoredJobRunning(reference) {
+  return storedJobs.some((job) => job.status === "running" && job.reference === reference);
+}
+
+function storedJobsAtLimit() {
+  return storedJobs.filter((job) => job.status === "running").length >= storedJobLimit;
+}
+
 function setStoredBusy(value) {
   storedBusy = value;
-  const disabled = value || !state;
+  if (value) catalogRequest++;
+  updateStoredControls();
+}
+
+function updateStoredControls() {
+  const disabled = storedBusy || !state;
   $("stored-import").disabled = disabled;
   $("stored-generate").disabled = disabled;
+  const atLimit = storedJobsAtLimit();
   for (const action of $("stored-list").querySelectorAll("button")) {
     if (action.hasAttribute("data-preview")) continue;
     const provider = action.dataset.provider;
-    action.disabled = disabled || Boolean(provider && (!state.runtime.ffmpeg || !providerHasKey(provider)));
+    action.disabled = disabled || isStoredJobRunning(action.dataset.jobReference)
+      || Boolean(provider && (atLimit || !state.runtime.ffmpeg || !providerHasKey(provider)));
   }
   if ($("version-dialog").open) renderVersionFields();
 }
@@ -551,9 +569,11 @@ function storedVersionRow(song) {
   edit.setAttribute("aria-label", `调整参数《${song.title}》 ${reference}`);
   const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
   regenerate.dataset.provider = song.provider || "flowbee";
+  regenerate.dataset.jobReference = song.reference;
   regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
   actions.append(play, chooseDefault, edit, regenerate);
   const remove = button("删除", () => confirmStoredDelete(song), "secondary danger");
+  remove.dataset.jobReference = song.reference;
   remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
   actions.append(remove);
   entry.append(label, actions);
@@ -588,7 +608,7 @@ function renderStoredSongs() {
   }
   list.replaceChildren(content);
   $("stored-count").textContent = `${recordings.size} 首 · ${storedSongs.length} 个版本`;
-  setStoredBusy(storedBusy);
+  updateStoredControls();
 }
 
 function renderCatalog() {
@@ -615,13 +635,12 @@ function storedFields() {
   };
 }
 
-function storedAdded(song, replacing = false) {
+function storedAdded(song) {
   storedSongs = storedSongs.filter((entry) => entry.reference !== song.reference);
   storedSongs.push(song);
-  if (replacing && $("preview-version").value === song.reference) resetPreview();
   renderCatalog();
   const detail = song.version_name ? ` · ${song.version_name}` : "";
-  storedStatus(`《${song.title}》${detail} ${storedNumber(song)} ${replacing ? "已重新生成。" : "已入库。"}`);
+  storedStatus(`《${song.title}》${detail} ${storedNumber(song)} 已入库。`);
 }
 
 function confirmStoredDelete(song) {
@@ -704,27 +723,21 @@ $("stored-form").addEventListener("submit", async (event) => {
   }
 });
 
-function showStoredJob(job) {
-  if (job?.status === "running") {
-    setStoredBusy(true);
+function renderStoredJobs() {
+  const running = storedJobs.filter((job) => job.status === "running");
+  const finished = storedJobs.filter((job) => job.status !== "running");
+  $("stored-generation").hidden = !storedJobs.length;
+  $("stored-job-count").textContent = `正在生成 ${running.length} / ${storedJobLimit} 首`;
+  $("stored-jobs").replaceChildren(...[...running, ...finished].map((job) => {
     const action = job.replacing ? "重新生成" : "生成";
-    const version = job.version_name ? ` · ${job.version_name}` : "";
-    storedStatus(`${job.provider} 正在${action}《${job.title}》${version}…`);
-    setTimeout(async () => {
-      try {
-        showStoredJob((await bridge.apiGet("library/progress")).job);
-      } catch (error) {
-        setStoredBusy(false);
-        storedStatus(error.message || "查询失败，刷新页面可继续查看。", true);
-      }
-    }, 3000);
-    return;
-  }
-  setStoredBusy(false);
-  if (job?.status === "succeeded") storedAdded(job.song, job.replacing);
-  if (job?.status === "failed") {
-    storedStatus(job.replacing ? `重新生成失败，已保留原音频。${job.error}` : job.error, true);
-  }
+    const number = job.song?.number ?? job.number;
+    const details = [`《${job.title}》`, job.version_name, number == null ? "" : `#${number}`, job.provider];
+    let status = `正在${action}…`;
+    if (job.status === "succeeded") status = job.replacing ? "已重新生成" : "已入库";
+    const failed = job.status === "failed";
+    if (failed) status = `${action}失败。${job.replacing ? "已保留原音频。" : ""}${job.error}`;
+    return el("li", failed ? "error" : "", [...details, status].filter(Boolean).join(" · "));
+  }));
 }
 
 async function startStoredGeneration(endpoint, fields) {
@@ -734,16 +747,20 @@ async function startStoredGeneration(endpoint, fields) {
   setStoredBusy(true);
   storedStatus("正在提交生成任务…");
   if (fromDialog) versionHelp("正在提交生成任务…");
+  let message = "";
   try {
     const { job } = await bridge.apiPost(endpoint, fields);
     if (fromDialog && dialog.open) dialog.close();
-    showStoredJob(job);
+    storedJobs = [job, ...storedJobs.filter((entry) => entry.reference !== job.reference)];
+    renderStoredJobs();
+    storedStatus("");
   } catch (error) {
-    setStoredBusy(false);
-    const message = error.message || "提交失败。";
+    message = error.message || "提交失败。";
     storedStatus(message, true);
-    if (fromDialog && dialog.open) versionHelp(message, true);
+  } finally {
+    setStoredBusy(false);
   }
+  if (message && fromDialog && dialog.open) versionHelp(message, true);
 }
 
 function versionHelp(message, error = false) {
@@ -764,16 +781,20 @@ function renderVersionFields() {
   const missing = !state.runtime.ffmpeg ? "服务器需要安装 ffmpeg 才能生成并入库。"
     : !providerHasKey(provider) ? `请先保存 ${useFlowBee ? "FlowBee API Key" : "Replicate API Token"}。`
     : !useFlowBee && $("version-replicate-voice").options.length === 1 ? "请先在音色库添加并保存 Replicate 音色。" : "";
-  const disabled = storedBusy || Boolean(missing);
-  $("version-generate").disabled = disabled;
+  const atLimit = storedJobsAtLimit();
+  const replacingRunning = versionDraft.replacing && isStoredJobRunning(versionDraft.source.reference);
+  const disabled = storedBusy || atLimit || Boolean(missing);
+  $("version-generate").disabled = disabled || replacingRunning;
   $("version-save-copy").disabled = disabled;
   const details = [];
-  if (versionDraft.replacing) details.push("重新生成会更新当前编号，另存会新增一个编号。");
+  if (versionDraft.replacing) details.push(replacingRunning
+    ? "此版本正在重新生成。另存会新增一个编号。" : "重新生成会更新当前编号，另存会新增一个编号。");
   if (versionDraft.source?.online && !versionDraft.source.parameters) {
     details.push("已用当前配置补齐该版本缺少的参数。");
   }
   details.push(`生成费用计入 ${PROVIDER_NAMES[provider]} 账户。`);
-  versionHelp(missing || details.join(""), Boolean(missing));
+  const wait = atLimit ? `已同时生成 ${storedJobLimit} 首，请等其中一首完成。` : "";
+  versionHelp(missing || wait || details.join(""), Boolean(missing));
 }
 
 function openVersionDialog(fields, source = null, replacing = false) {
@@ -830,7 +851,7 @@ $("version-scope").addEventListener("change", renderVersionFields);
 $("version-cancel").addEventListener("click", () => $("version-dialog").close());
 $("version-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  if ($("version-generate").disabled) return;
+  if ((event.submitter || $("version-generate")).disabled) return;
   const provider = $("version-provider").value;
   const voice = provider === "flowbee" ? $("version-flowbee-voice").value.trim() : $("version-replicate-voice").value;
   const { fields, source, replacing } = versionDraft;
@@ -947,13 +968,19 @@ $("preview-player").addEventListener("error", () => {
 });
 window.addEventListener("beforeunload", () => { if (previewURL) URL.revokeObjectURL(previewURL); });
 
-async function loadStoredSongs(initial = false) {
+async function loadStoredSongs() {
+  const request = ++catalogRequest;
   const catalog = await bridge.apiGet("library/list");
-  if (storedBusy && !initial) return;
+  if (storedBusy || request !== catalogRequest) return;
+  const selection = $("preview-version").value;
+  const replaced = catalog.jobs.find((job) => job.reference === selection && job.replacing && job.status === "succeeded");
+  if (replaced && !storedJobs.some((job) => job.id === replaced.id && job.status === "succeeded")) resetPreview();
   catalogRevision = catalog.revision;
   storedSongs = catalog.songs;
+  storedJobs = catalog.jobs;
+  storedJobLimit = catalog.job_limit;
   renderCatalog();
-  if (initial && catalog.job?.status !== "succeeded") showStoredJob(catalog.job);
+  renderStoredJobs();
 }
 
 async function initialize() {
@@ -964,7 +991,7 @@ async function initialize() {
   document.addEventListener("visibilitychange", () => refreshSettings());
   setInterval(refreshSettings, 5000);
   try {
-    await loadStoredSongs(true);
+    await loadStoredSongs();
   } catch (error) {
     $("stored-count").textContent = "读取失败";
     $("preview-song").replaceChildren(new Option("读取失败", ""));

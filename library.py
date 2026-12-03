@@ -137,6 +137,16 @@ class StoredSong:
         return _recording_key(self.title, self.artist, self.netease_id)
 
     @property
+    def version_signature(self):
+        return (
+            self.recording_key,
+            self.provider,
+            self.voice,
+            self.replicate_voice,
+            self.parameters,
+        )
+
+    @property
     def reference(self):
         return f"#{self.id}"
 

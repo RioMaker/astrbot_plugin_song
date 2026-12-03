@@ -40,6 +40,8 @@ from .usage import UsageLog
 
 _EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
 LIBRARY_PAGE_SIZE = 12
+LIBRARY_JOB_LIMIT = 2
+LIBRARY_JOB_HISTORY = 5
 GROUP_LIST_TIMEOUT = 3
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
@@ -101,7 +103,8 @@ class SongPlugin(Star):
         self._queued = 0
         self._generating = {}
         self._playing = {}
-        self._library_job = None
+        self._library_jobs = {}
+        self._library_pending = {}
         self._catalog_revision = uuid.uuid4().hex
         self._library_lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
@@ -508,7 +511,6 @@ class SongPlugin(Star):
                 current = next((song for song in songs if song.id == whole.id), None)
                 if not current or not current.full_song or current.managed:
                     return
-                active = self._library_job or {}
                 playing = []
                 for clip in songs:
                     if (
@@ -517,10 +519,7 @@ class SongPlugin(Star):
                         or not library.same_version(clip, current)
                     ):
                         continue
-                    if (
-                        active.get("reference") == clip.reference
-                        and active.get("status") == "running"
-                    ):
+                    if clip.reference in self._library_pending:
                         continue
                     readers = [
                         task
@@ -872,7 +871,7 @@ class SongPlugin(Star):
             revision = self._catalog_revision
             return {
                 "songs": [song.dashboard() for song in await self.library.songs()],
-                "job": self._library_job,
+                **self._library_progress(),
                 "revision": revision,
             }
 
@@ -960,13 +959,9 @@ class SongPlugin(Star):
                 replicate_voice=replicate_voice,
                 source=source,
             )
+            signature = song.version_signature
             if any(
-                item.managed
-                and item.recording_key == song.recording_key
-                and item.provider == song.provider
-                and item.voice == song.voice
-                and item.replicate_voice == song.replicate_voice
-                and item.parameters == song.parameters
+                item.managed and item.version_signature == signature
                 for item in await self.library.songs()
             ):
                 raise SettingsError("同一组参数已经入库，可直接重新生成该版本。", 409)
@@ -1012,16 +1007,14 @@ class SongPlugin(Star):
     async def page_library_delete(self):
         reference = (await self._body()).get("reference")
         async with self._library_lock:
-            job = self._library_job
-            if job and job["reference"] == reference and job["status"] == "running":
+            if isinstance(reference, str) and reference in self._library_pending:
                 raise SettingsError("这首歌正在生成，请等任务结束后再删除。", 409)
             song = await self.library.get(reference)
             if song.id in self._playing.values():
                 raise SettingsError("版本正在发送，请稍后再删除。", 409)
             await asyncio.to_thread(self.library.delete, song)
+            self._library_jobs.pop(reference, None)
             self._catalog_revision = uuid.uuid4().hex
-            if job and job is self._library_job and job["reference"] == reference:
-                self._library_job = None
         return {"reference": song.reference}
 
     def _start_library_job(self, song, settings, *, previous=None):
@@ -1032,27 +1025,68 @@ class SongPlugin(Star):
             )
         if settings.generation_provider == "replicate" and not song.replicate_voice:
             raise SettingsError("该版本的 Replicate 音色配置不可用。")
-        if self._library_job and self._library_job["status"] == "running":
-            raise SettingsError("已有一首歌正在生成，请等任务结束。", 409)
+        reference = song.reference
+        if reference in self._library_pending:
+            raise SettingsError("该版本正在生成，请等任务结束。", 409)
+        signature = song.version_signature
+        replacing = previous is not None
+        if any(
+            pending == signature and not (replacing and also_replacing)
+            for pending, also_replacing in self._library_pending.values()
+        ):
+            raise SettingsError("同一组参数正在生成，请等任务结束。", 409)
+        if len(self._library_pending) >= LIBRARY_JOB_LIMIT:
+            raise SettingsError(
+                f"面板最多同时生成 {LIBRARY_JOB_LIMIT} 首，请等其中一首完成。", 409
+            )
         if not media.ffmpeg_path():
             raise SettingsError("服务器未安装 ffmpeg，无法校验并保存音频。")
         job = {
+            "id": uuid.uuid4().hex,
             "status": "running",
             "title": song.title,
             "provider": GENERATION_PROVIDERS[settings.generation_provider],
             "version_name": song.version_name,
             "full_song": song.full_song,
-            "reference": song.reference,
-            "replacing": previous is not None,
+            "reference": reference,
+            "number": song.number,
+            "replacing": replacing,
         }
-        self._library_job = job
+        self._library_jobs.pop(reference, None)
+        self._library_jobs[reference] = job
+        self._library_pending[reference] = (signature, replacing)
+        self._catalog_revision = uuid.uuid4().hex
         self._spawn(self._generate_library(job, song, key, settings, previous))
         return {"job": job}
 
+    def _library_progress(self):
+        jobs = list(reversed(self._library_jobs.values()))
+        return {
+            "job": jobs[0] if jobs else None,
+            "jobs": jobs,
+            "job_limit": LIBRARY_JOB_LIMIT,
+        }
+
     async def page_library_progress(self):
-        return {"job": self._library_job}
+        return self._library_progress()
+
+    def _finish_library_job(self, job, **result):
+        job.update(result)
+        reference = job["reference"]
+        self._library_pending.pop(reference, None)
+        self._library_jobs.pop(reference)
+        self._library_jobs[reference] = job
+        finished = [
+            reference
+            for reference in self._library_jobs
+            if reference not in self._library_pending
+        ]
+        for reference in finished[:-LIBRARY_JOB_HISTORY]:
+            del self._library_jobs[reference]
+        self._catalog_revision = uuid.uuid4().hex
 
     async def _generate_library(self, job, song, key, settings, previous):
+        published = False
         try:
             if settings.generation_provider == "flowbee":
                 session = await self.singer.session()
@@ -1078,6 +1112,7 @@ class SongPlugin(Star):
                 song = await self.library.save_generated(
                     song, cover.path, previous=previous
                 )
+            published = True
             readers = []
             async with self._library_lock:
                 if previous and song.path != previous.path:
@@ -1086,18 +1121,25 @@ class SongPlugin(Star):
                         for task, track_id in self._playing.items()
                         if track_id == song.id
                     ]
-                self._catalog_revision = uuid.uuid4().hex
-                job.update(status="succeeded", song=song.dashboard())
+                self._finish_library_job(job, status="succeeded", song=song.dashboard())
+        except asyncio.CancelledError:
+            if published:
+                self._finish_library_job(job, status="succeeded", song=song.dashboard())
+            else:
+                self._finish_library_job(job, status="failed", error="生成任务已中止。")
+            raise
         except (
             flowbee.FlowBeeError,
             SingError,
             media.MediaError,
             SettingsError,
         ) as exc:
-            job.update(status="failed", error=str(exc))
+            self._finish_library_job(job, status="failed", error=str(exc))
         except Exception as exc:
             logger.warning("[点歌] 生成入库失败：%s", type(exc).__name__, exc_info=True)
-            job.update(status="failed", error="生成入库失败，请查看 AstrBot 日志。")
+            self._finish_library_job(
+                job, status="failed", error="生成入库失败，请查看 AstrBot 日志。"
+            )
         else:
             if previous and song.path != previous.path:
                 if readers:

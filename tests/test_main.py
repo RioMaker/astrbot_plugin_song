@@ -1086,6 +1086,92 @@ async def test_library_regeneration_keeps_old_audio_if_new_mp3_is_invalid(
     assert track.path.read_bytes() == b"ID3fake"
 
 
+async def test_library_generations_overlap_and_release_the_failed_slot(
+    plugin, monkeypatch
+):
+    first_id, second_id, third_id = "123", "234", "345"
+    releases = {song_id: asyncio.Event() for song_id in (first_id, second_id, third_id)}
+    started = asyncio.Queue()
+
+    async def generate(session, key, track, settings):
+        song_id = track.netease_id
+        await started.put((song_id, settings.pitch, asyncio.current_task()))
+        await releases[song_id].wait()
+        if song_id == second_id:
+            raise plugin.main.flowbee.FlowBeeError("测试生成失败")
+        return plugin.main.flowbee.RenderedSong(b"ID3new", track.title, "", 25)
+
+    async def submit(endpoint, song, pitch):
+        plugin.request.payload = {
+            "reference": song["reference"],
+            "parameters": {"pitch": pitch},
+        }
+        return await plugin.route(endpoint)()
+
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    monkeypatch.setattr(plugin.instance.singer, "session", AsyncMock())
+    monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
+
+    first = (await add_stored(plugin, title="晴天", netease_id=first_id))["song"]
+    second = (await add_stored(plugin, title="雨天", netease_id=second_id))["song"]
+    third = (await add_stored(plugin, title="阴天", netease_id=third_id))["song"]
+    before = await plugin.route("library/list")()
+
+    try:
+        first_job = (await submit("library/regenerate", first, 2))["job"]
+        first_source, first_pitch, _ = await asyncio.wait_for(started.get(), timeout=2)
+        assert (first_source, first_pitch) == (first_id, 2)
+
+        second_job = (await submit("library/regenerate", second, -3))["job"]
+        second_source, second_pitch, second_task = await asyncio.wait_for(
+            started.get(), timeout=2
+        )
+        assert (second_source, second_pitch) == (second_id, -3)
+        progress = await plugin.route("library/progress")()
+        assert progress["job_limit"] == 2
+        assert [job["id"] for job in progress["jobs"]] == [
+            second_job["id"],
+            first_job["id"],
+        ]
+        assert all(job["status"] == "running" for job in progress["jobs"])
+        running = await plugin.route("library/list")()
+        assert running["revision"] != before["revision"]
+        assert running["songs"] == before["songs"]
+
+        duplicate = await submit("library/regenerate", first, 9)
+        assert duplicate["status"] == 409 and "该版本正在生成" in duplicate["error"]
+        assert (await plugin.route("library/delete")())["status"] == 409
+        full = await submit("library/generate", third, 5)
+        assert full["status"] == 409 and "最多同时生成 2 首" in full["error"]
+
+        releases[second_id].set()
+        await asyncio.wait_for(second_task, timeout=2)
+        failed = await plugin.route("library/list")()
+        assert failed["revision"] != running["revision"]
+        assert first_job["status"] == "running" and second_job["status"] == "failed"
+        assert second_job["error"] == "测试生成失败"
+
+        copy = (await submit("library/generate", third, 5))["job"]
+        third_source, third_pitch, _ = await asyncio.wait_for(started.get(), timeout=2)
+        assert (third_source, third_pitch) == (third_id, 5)
+        assert not copy["replacing"] and copy["reference"] != third["reference"]
+        assert first_job["status"] == copy["status"] == "running"
+    finally:
+        for release in releases.values():
+            release.set()
+        await drain(plugin.instance)
+
+    assert first_job["status"] == copy["status"] == "succeeded"
+    assert first_job["song"]["number"] == first["number"]
+    assert copy["song"]["number"] != third["number"]
+    for song, audio in ((first, b"ID3new"), (second, b"ID3fake"), (third, b"ID3fake")):
+        track = await plugin.instance.library.get(song["reference"])
+        assert track.path.read_bytes() == audio
+    assert len((await plugin.route("library/list")())["songs"]) == 4
+
+
 async def test_library_delete_validates_reference_and_reserves_numbers(
     plugin, monkeypatch
 ):
