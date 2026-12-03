@@ -271,6 +271,8 @@ async def test_page_requires_login(plugin):
     assert (await plugin.route("library/import")())["status"] == 401
     assert (await plugin.route("library/generate")())["status"] == 401
     assert (await plugin.route("library/regenerate")())["status"] == 401
+    assert (await plugin.route("library/audio")())["status"] == 401
+    assert (await plugin.route("library/default")())["status"] == 401
     assert (await plugin.route("library/delete")())["status"] == 401
 
 
@@ -460,16 +462,29 @@ async def test_failed_save_rolls_back(plugin):
     assert "clip_duration" not in plugin.config
 
 
-async def test_test_singing_job(plugin):
-    plugin.request.payload = {"voice": "xue", "song": "晴天"}
-    job = await plugin.route("test/start")()
-    await drain(plugin.instance)
-    status = await plugin.route("test/<job_id>")(job_id=job["id"])
-    assert status["status"] == "succeeded" and "path" not in status
-    audio = await plugin.route("test/<job_id>/audio")(job_id=job["id"])
-    assert base64.b64decode(audio["audio_base64"]) == b"ID3fake"
-    missing = await plugin.route("test/<job_id>")(job_id="../etc")
-    assert missing["status"] == 404
+async def test_preview_reads_the_selected_version_without_generating(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
+    plugin.config.update(library_only=True, replicate_api_token="", voices=[])
+    for contents, scope in ((b"ID3whole", True), (b"ID3clip", False)):
+        song = (
+            await add_stored(
+                plugin,
+                full_song=scope,
+                audio_base64=base64.b64encode(contents).decode("ascii"),
+            )
+        )["song"]
+        plugin.request.query = {"reference": song["reference"]}
+        audio = await plugin.route("library/audio")()
+        assert audio["content_type"] == "audio/mpeg"
+        assert base64.b64decode(audio["audio_base64"]) == contents
+    monkeypatch.setattr(plugin.main.library, "MAX_STORED_AUDIO_BYTES", 3)
+    assert (await plugin.route("library/audio")())["status"] == 413
+    plugin.request.query = {"reference": "#../song_numbers.sqlite3"}
+    assert (await plugin.route("library/audio")())["status"] == 404
+    assert not plugin.fake.calls
+    assert (await plugin.instance.usage.summary())["total_24h"] == 0
 
 
 async def add_stored(plugin, **fields):
@@ -526,7 +541,7 @@ async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):
     )
 
 
-async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
+async def test_flowbee_handles_chat_confirmation_and_dashboard_generation(
     plugin, monkeypatch
 ):
     music = plugin.main.flowbee
@@ -589,18 +604,18 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     assert "keine" not in event.sent[-2].text
 
     plugin.config["flowbee_voice"] = ""
-    plugin.request.payload = {"song": "晴天"}
-    job = await plugin.route("test/start")()
-    assert job["provider"] == "FlowBee" and job["voice"] == "FlowBee 默认音色"
+    plugin.request.payload = {"title": "晴天", "artist": "周杰伦"}
+    job = (await plugin.route("library/generate")())["job"]
+    assert job["provider"] == "FlowBee"
     await drain(plugin.instance)
     assert "voice" not in render.await_args.args[-1]
-    audio = await plugin.route("test/<job_id>/audio")(job_id=job["id"])
+    plugin.request.query = {"reference": job["reference"]}
+    audio = await plugin.route("library/audio")()
     assert base64.b64decode(audio["audio_base64"]) == b"ID3fake"
 
     alternate = f"{LONG_FLOWBEE_VOICE}-2"
-    plugin.request.payload = {"song": "晴天", "voice": alternate}
-    job = await plugin.route("test/start")()
-    assert job["voice"] == alternate
+    plugin.request.payload = {"reference": job["reference"], "voice": alternate}
+    assert (await plugin.route("library/generate")())["job"]["status"] == "running"
     await drain(plugin.instance)
     assert render.await_args.args[-1]["voice"] == alternate
 
@@ -722,8 +737,6 @@ async def test_library_only_blocks_online_generation_on_a_miss(plugin):
     response = await plugin.instance.sing_song_tool(Event(), "晴天")
     assert "歌库里没有匹配" in response
     assert not plugin.fake.calls
-    plugin.request.payload = {"voice": "xue", "song": "晴天"}
-    assert (await plugin.route("test/start")())["status"] == 400
 
 
 async def test_all_groups_can_play_the_library_without_upgrading_clips(
@@ -842,6 +855,139 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     assert "test-flowbee-key" not in json.dumps(await plugin.route("state")())
     assert (await plugin.route("library/generate")())["status"] == 409
 
+    first = catalog["songs"][0]
+    plugin.request.payload = {
+        "reference": first["reference"],
+        "title": "尝试覆盖歌名",
+        "netease_id": "987",
+        "version_name": "带伴奏版",
+        "parameters": {
+            "clip_start": 6,
+            "clip_duration": 30,
+            "pitch": -4,
+            "pitch_mode": "female-to-male",
+            "instrumental_volume": -8,
+            "backup_vocals_volume": -18,
+        },
+    }
+    alternative = (await plugin.route("library/generate")())["job"]
+    await drain(plugin.instance)
+    second = alternative["song"]
+    assert second["reference"] != first["reference"]
+    assert second["recording"] == first["recording"]
+    assert second["title"] == "晴天" and second["netease_id"] == "123"
+    assert second["version_name"] == "带伴奏版"
+    assert second["parameters"] == {
+        "full_song": False,
+        **plugin.request.payload["parameters"],
+    }
+    assert (
+        received[-1][1]["start"] == 6 and received[-1][1]["instrumental_volume"] == -8
+    )
+    assert len((await plugin.route("library/list")())["songs"]) == 2
+    plugin.request.payload["version_name"] = "同一组参数的另一个名字"
+    assert (await plugin.route("library/generate")())["status"] == 409
+
+    plugin.config.update(
+        full_song=True, flowbee_voice="其他音色", pitch=12, instrumental_volume=-40
+    )
+    plugin.request.payload = {"reference": second["reference"]}
+    assert (await plugin.route("library/regenerate")())["job"]["replacing"]
+    await drain(plugin.instance)
+    assert received[1][1] == received[2][1]
+    assert (await plugin.route("library/progress")())["job"]["song"] == second
+
+
+async def test_replicate_library_version_reuses_saved_parameters(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    instance = plugin.instance
+    sing = AsyncMock(wraps=instance.singer.sing)
+    monkeypatch.setattr(instance.singer, "sing", sing)
+    original = (await add_stored(plugin, netease_id="123"))["song"]
+    plugin.config.update(
+        generation_provider="flowbee", replicate_model_version="0" * 64
+    )
+    plugin.request.payload = {
+        "reference": original["reference"],
+        "provider": "replicate",
+        "voice": "xue",
+        "parameters": {"pitch": -7, "clip_duration": 22, "instrumental_volume": -12},
+    }
+    job = (await plugin.route("library/generate")())["job"]
+    await drain(instance)
+    song = job["song"]
+    assert song["provider"] == "replicate" and song["voice_name"] == "xue"
+    assert song["recording"] == original["recording"]
+    assert "model_url" not in json.dumps(song)
+    used, query, voice = sing.await_args.args
+    assert query == "https://music.163.com/song?id=123"
+    assert (
+        used.generation_provider == "replicate"
+        and used.replicate_model_version == "0" * 64
+    )
+    assert (used.pitch, used.clip_duration, used.instrumental_volume) == (-7, 22, -12)
+    assert voice.name == "xue"
+
+    plugin.config.update(replicate_model_version="1" * 64, voices=[], pitch=10)
+    plugin.request.payload = {"reference": song["reference"]}
+    assert (await plugin.route("library/regenerate")())["job"]["replacing"]
+    await drain(instance)
+    assert (await plugin.route("library/progress")())["job"]["status"] == "succeeded"
+    reused, repeated_query, repeated_voice = sing.await_args.args
+    assert song["parameters"] == plugin.main.library.version_parameters(reused)
+    assert (repeated_query, repeated_voice) == (query, voice)
+
+
+async def test_library_default_persists_and_keeps_explicit_version_playback(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
+    instance = plugin.instance
+    clip = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
+    whole = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
+    plugin.config["full_song"] = True
+    plugin.request.payload = {"reference": clip["reference"], "enabled": "true"}
+    assert (await plugin.route("library/default")())["status"] == 400
+    plugin.request.payload["enabled"] = True
+    assert (await plugin.route("library/default")())["is_default"]
+    instance.library = type(instance.library)(instance.library.root)
+    catalog = await plugin.route("library/list")()
+    assert [song["reference"] for song in catalog["songs"] if song["is_default"]] == [
+        clip["reference"]
+    ]
+
+    for query, version in (
+        ("晴天", clip),
+        ("晴天 周杰伦", clip),
+        ("https://music.163.com/song?id=123", clip),
+        (f"#{whole['number']}", whole),
+    ):
+        event = Event(f"/点歌 {query}")
+        assert "歌库" in (await collect(instance.command_sing(event)))[0]
+        await drain(instance)
+        assert version["reference"][1:] in event.sent[-1].file
+    assert not plugin.fake.calls
+
+    unrelated = (await add_stored(plugin, netease_id="987", full_song=True))["song"]
+    assert unrelated["recording"] != clip["recording"]
+    reply = (await collect(instance.command_sing(Event("/点歌 晴天"))))[0]
+    assert "多个版本" in reply and f"#{unrelated['number']}" in reply
+
+    plugin.request.payload = {"reference": whole["reference"]}
+    assert (await plugin.route("library/default")())["is_default"]
+    plugin.request.payload = {"reference": clip["reference"], "enabled": False}
+    assert not (await plugin.route("library/default")())["is_default"]
+    catalog = await plugin.route("library/list")()
+    assert [song["reference"] for song in catalog["songs"] if song["is_default"]] == [
+        whole["reference"]
+    ]
+
+    plugin.request.payload = {"reference": whole["reference"]}
+    assert (await plugin.route("library/delete")())["reference"] == whole["reference"]
+    readded = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
+    assert readded["reference"] == whole["reference"] and not readded["is_default"]
+
 
 async def test_library_regeneration_replaces_only_the_selected_audio(
     plugin, monkeypatch
@@ -894,15 +1040,15 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
 
     state = await plugin.route("library/list")()
     assert state["job"]["status"] == "succeeded"
-    assert state["job"]["song"] == original.public()
-    assert len(state["songs"]) == 2 and original.public() in state["songs"]
+    assert state["job"]["song"] == original.dashboard()
+    assert len(state["songs"]) == 2 and original.dashboard() in state["songs"]
     assert original.path.read_bytes() == b"ID3new"
     assert clip.path.read_bytes() == b"ID3clip"
     assert validate.await_args.kwargs == {"expected_seconds": 240}
 
     assert await plugin.route("library/delete")() == {"reference": original.reference}
     remaining = await plugin.route("library/list")()
-    assert remaining["songs"] == [clip.public()] and remaining["job"] is None
+    assert remaining["songs"] == [clip.dashboard()] and remaining["job"] is None
     assert remaining["revision"] != state["revision"]
     assert not original.path.parent.exists()
 

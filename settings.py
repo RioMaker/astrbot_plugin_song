@@ -7,7 +7,7 @@ from string import Formatter
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
@@ -348,8 +348,10 @@ def validate_patch(values, strict_voices=True):
     ):
         if key in result:
             _number(result[key], key, minimum, maximum)
-    if "pitch_mode" in result and result["pitch_mode"] not in PITCH_MODES:
-        raise SettingsError("pitch_mode 的选项无效。")
+    if "pitch_mode" in result:
+        mode = result["pitch_mode"]
+        if not isinstance(mode, str) or mode not in PITCH_MODES:
+            raise SettingsError("pitch_mode 的选项无效。")
     if "generation_provider" in result:
         provider = _text(result["generation_provider"], "在线生成平台", 16, True)
         if provider not in GENERATION_PROVIDERS:

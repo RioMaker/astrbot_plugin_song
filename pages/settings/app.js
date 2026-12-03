@@ -12,6 +12,12 @@ const NUMBERS = [
   ["clip-total", "clip_total_daily"], ["concurrent", "max_concurrent"],
 ];
 const STORED_SCOPE = { full: "整首", clip: "片段", unknown: "未标注" };
+const PROVIDER_NAMES = { flowbee: "FlowBee", replicate: "Replicate" };
+const VERSION_NUMBERS = [
+  ["version-start", "clip_start"], ["version-duration", "clip_duration"],
+  ["version-pitch", "pitch"], ["version-instrumental", "instrumental_volume"],
+  ["version-backup", "backup_vocals_volume"],
+];
 let state = null;
 let groupNames = null;
 let voices = [];
@@ -20,12 +26,13 @@ let catalogRevision = "";
 let usageSnapshot = null;
 let busy = false;
 let storedBusy = false;
-let testBusy = false;
 let dirty = false;
 let stale = false;
 let refreshPending = false;
 let editing = -1;
-let testURL = null;
+let versionSource = null;
+let previewURL = null;
+let previewRequest = 0;
 
 function notice(message, error = false) {
   $("notice").textContent = message;
@@ -108,28 +115,6 @@ function renderDefaultOptions(selected) {
   for (const v of voices) select.add(new Option(`${v.label}（${v.name}）${v.enabled ? "" : " · 已停用"}`, v.name));
   select.value = voices.some((v) => v.name === selected) ? selected : "";
 }
-function renderTestVoices() {
-  const settings = state.settings;
-  const useFlowBee = settings.generation_provider === "flowbee";
-  const select = $("test-voice");
-  const current = select.value;
-  select.replaceChildren();
-  for (const v of settings.voices) select.add(new Option(`${v.label}（${v.name}）`, v.name));
-  if (settings.voices.some((v) => v.name === current)) select.value = current;
-  $("test-replicate-field").hidden = useFlowBee;
-  $("test-flowbee-field").hidden = !useFlowBee;
-  $("test-flowbee-voice").placeholder = settings.flowbee_voice || "留空使用平台默认音色";
-  const platform = useFlowBee ? "FlowBee" : "Replicate";
-  $("test-platform").textContent = `${platform} · 使用已保存的设置，生成会计费`;
-  setTestBusy(testBusy);
-}
-function setTestBusy(value) {
-  testBusy = value;
-  const settings = state.settings;
-  const noVoice = settings.generation_provider === "replicate" && !settings.voices.length;
-  $("test-start").disabled = value || settings.library_only || noVoice;
-}
-
 function voiceCard(v, index, defaultName) {
   const card = el("article", `voice-card${v.enabled ? "" : " off"}`);
   const head = el("div", "voice-head");
@@ -150,8 +135,6 @@ function voiceCard(v, index, defaultName) {
     audio.addEventListener("play", () => document.querySelectorAll("audio").forEach((other) => { if (other !== audio) other.pause(); }));
     audio.addEventListener("error", () => { if (audio.src) notice(`「${v.label}」的试听音频无法播放，请检查链接是否为公开直链。`, true); });
     card.append(audio);
-  } else {
-    card.append(el("p", "voice-empty", "未设置试听音频，可在「试唱」中生成一段。"));
   }
   card.append(el("p", "voice-meta", `升降调 ${v.pitch} · index_rate ${v.index_rate} · protect ${v.protect}`));
   const actions = el("div", "voice-actions");
@@ -252,7 +235,7 @@ function renderSingingRange() {
   const full = $("singing-range").value === "full";
   $("range-help").textContent = full
     ? "在线点歌优先生成整首。整首额度用完时，按这里设置的起点和时长生成片段。"
-    : "在线翻唱、面板试唱和预生成使用这里设置的片段起点与时长。";
+    : "在线翻唱使用这里设置的片段起点与时长。";
 }
 function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
@@ -331,17 +314,12 @@ function render(next) {
   $("singing-range").value = s.full_song ? "full" : "clip";
   renderSingingRange();
   renderProviderFields();
-  $("stored-flowbee-help").textContent = state.flowbee_key_configured
-    ? `按已保存的设置生成${s.full_song ? "整首歌曲" : "自选片段"}。重新生成保留曲目的整首或片段类型，并应用已保存的演唱参数。费用计入你的 FlowBee 账户。`
-    : "配置 FlowBee API Key 后，可生成新曲目或重新生成已入库歌曲。";
-  $("stored-voice").placeholder = s.flowbee_voice ? `预生成默认使用 ${s.flowbee_voice}` : "";
   setStoredBusy(storedBusy);
   voices = s.voices.map((v) => ({ ...v }));
   dirty = false;
   stale = false;
   closeEditor();
   renderLibrary(s.default_voice);
-  renderTestVoices();
   renderUsage(state.usage);
   renderConnection();
   renderWarnings();
@@ -501,49 +479,125 @@ function storedStatus(message, error = false) {
   $("stored-status").classList.toggle("error", error);
 }
 
+function providerHasKey(provider) {
+  return provider === "flowbee" ? state.settings.flowbee_key_configured : state.settings.key_configured;
+}
+
 function setStoredBusy(value) {
   storedBusy = value;
   const disabled = value || !state;
-  const generationDisabled = disabled || !state.flowbee_key_configured;
   $("stored-import").disabled = disabled;
-  $("stored-generate").disabled = generationDisabled;
+  $("stored-generate").disabled = disabled;
   for (const action of $("stored-list").querySelectorAll("button")) {
-    action.disabled = action.hasAttribute("data-flowbee") ? generationDisabled : disabled;
+    if (action.hasAttribute("data-preview")) continue;
+    const provider = action.dataset.provider;
+    action.disabled = disabled || Boolean(provider && (!state.runtime.ffmpeg || !providerHasKey(provider)));
   }
+  if ($("version-dialog").open) renderVersionFields();
+}
+
+function storedNumber(song) {
+  return song.number == null ? song.reference : `#${song.number}`;
+}
+
+function recordingTitle(song) {
+  return song.artist ? `${song.title} — ${song.artist}` : song.title;
+}
+
+function storedRecordings() {
+  const recordings = new Map();
+  for (const song of [...storedSongs].sort((a, b) =>
+    recordingTitle(a).localeCompare(recordingTitle(b), "zh-CN") || a.number - b.number
+  )) {
+    if (!recordings.has(song.recording)) recordings.set(song.recording, []);
+    recordings.get(song.recording).push(song);
+  }
+  return recordings;
+}
+
+function versionDetails(song) {
+  const voice = song.voice || (song.provider === "flowbee" ? "平台默认音色" : "");
+  const details = [PROVIDER_NAMES[song.provider], voice];
+  const params = song.parameters;
+  if (params) {
+    if (!song.full_song) details.push(`第 ${params.clip_start} 秒起 · ${params.clip_duration} 秒`);
+    details.push(`升降调 ${params.pitch}`, state.pitch_modes[params.pitch_mode]);
+    details.push(`伴奏 ${params.instrumental_volume} dB`, `和声 ${params.backup_vocals_volume} dB`);
+  } else if (song.custom_mix) {
+    details.push("自定义混音");
+  }
+  return details.filter(Boolean).join(" · ");
+}
+
+function storedVersionRow(song) {
+  const entry = el("li", "stored-version");
+  const label = el("div");
+  const reference = storedNumber(song);
+  const version = [song.version_name, STORED_SCOPE[song.scope]].filter(Boolean).join(" · ");
+  label.append(el("strong", "", version), el("code", "", `/点歌 ${reference}`));
+  if (song.is_default) label.append(el("span", "stored-default", "默认"));
+  const details = versionDetails(song);
+  if (details) label.append(el("small", "muted", details));
+  const play = button("试听", () => {
+    $("library-preview").scrollIntoView({ block: "nearest" });
+    previewAudio(song);
+    $("preview-play").focus({ preventScroll: true });
+  });
+  play.dataset.preview = "";
+  play.setAttribute("aria-label", `试听《${song.title}》 ${reference}`);
+  const defaultAction = song.is_default ? "取消默认" : "设为默认";
+  const chooseDefault = button(defaultAction, () => setDefaultVersion(song));
+  chooseDefault.setAttribute("aria-label", `${defaultAction}《${song.title}》 ${reference}`);
+  const actions = el("div", "stored-actions");
+  actions.append(play, chooseDefault);
+  if (!song.online) {
+    const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
+    regenerate.dataset.provider = song.provider || "flowbee";
+    regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
+    actions.append(regenerate);
+  }
+  const remove = button("删除", () => confirmStoredDelete(song), "secondary danger");
+  remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
+  actions.append(remove);
+  entry.append(label, actions);
+  return entry;
 }
 
 function renderStoredSongs() {
   const query = $("stored-search").value.trim().toLowerCase();
   const list = $("stored-list");
-  list.replaceChildren();
-  for (const song of storedSongs) {
-    const details = [song.artist, song.voice].filter(Boolean).join(" · ");
-    const reference = song.number == null ? song.reference : `#${song.number}`;
-    if (query && !`${song.title} ${details} ${reference} ${song.reference}`.toLowerCase().includes(query)) continue;
-    const entry = el("li");
-    const label = el("div");
-    label.append(el("strong", "", song.title));
-    const info = [details, STORED_SCOPE[song.scope], song.custom_mix ? "自定义混音" : ""].filter(Boolean).join(" · ");
-    if (info) label.append(el("small", "muted", info));
-    const remove = button("删除", () => confirmStoredDelete(song, reference), "secondary danger");
-    remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
-    const actions = el("div", "stored-actions");
-    actions.append(el("code", "", `/点歌 ${reference}`));
-    if (!song.online) {
-      const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
-      regenerate.setAttribute("data-flowbee", "");
-      regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
-      actions.append(regenerate);
-    }
-    actions.append(remove);
-    entry.append(label, actions);
-    list.append(entry);
+  const recordings = storedRecordings();
+  const content = document.createDocumentFragment();
+  for (const versions of recordings.values()) {
+    if (query && !versions.some((song) => [
+      song.title, song.artist, song.netease_id, song.voice, song.version_name, storedNumber(song), song.reference,
+    ].join(" ").toLowerCase().includes(query))) continue;
+    const seed = versions.find((song) => song.is_default) || versions[0];
+    const recording = el("li", "stored-recording");
+    const header = el("div", "stored-heading");
+    const identity = el("div");
+    identity.append(el("h4", "", recordingTitle(seed)));
+    if (seed.netease_id) identity.append(el("span", "muted", `网易云 ${seed.netease_id}`));
+    const add = button("生成新版本", () => openVersionDialog({ reference: seed.reference }, seed));
+    add.setAttribute("aria-label", `为《${seed.title}》生成新版本`);
+    header.append(identity, add);
+    const listVersions = el("ul", "stored-versions");
+    listVersions.append(...versions.map(storedVersionRow));
+    recording.append(header, listVersions);
+    content.append(recording);
   }
-  if (!list.children.length) {
-    list.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
+  if (!content.childNodes.length) {
+    content.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
   }
-  $("stored-count").textContent = `${storedSongs.length} 条`;
+  list.replaceChildren(content);
+  $("stored-count").textContent = `${recordings.size} 首 · ${storedSongs.length} 个版本`;
   setStoredBusy(storedBusy);
+}
+
+function renderCatalog() {
+  renderStoredSongs();
+  renderPreview();
+  renderConnection();
 }
 
 function readAudioBase64(file) {
@@ -567,16 +621,16 @@ function storedFields() {
 function storedAdded(song, replacing = false) {
   storedSongs = storedSongs.filter((entry) => entry.reference !== song.reference);
   storedSongs.push(song);
-  storedSongs.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
-  if (!replacing) $("stored-search").value = "";
-  renderStoredSongs();
-  renderConnection();
-  storedStatus(`《${song.title}》${replacing ? "已重新生成并替换歌库成品。" : "已入库。"}`);
+  if (replacing && $("preview-version").value === song.reference) resetPreview();
+  renderCatalog();
+  const detail = song.version_name ? ` · ${song.version_name}` : "";
+  storedStatus(`《${song.title}》${detail} ${storedNumber(song)} ${replacing ? "已重新生成。" : "已入库。"}`);
 }
 
-function confirmStoredDelete(song, reference) {
+function confirmStoredDelete(song) {
   const dialog = $("stored-delete-dialog");
-  $("stored-delete-message").textContent = `删除 ${reference}《${song.title}》及其音频文件？`;
+  const name = song.version_name ? ` · ${song.version_name}` : "";
+  $("stored-delete-message").textContent = `删除《${song.title}》${name} ${storedNumber(song)} 及其音频文件？`;
   dialog.returnValue = "cancel";
   dialog.addEventListener("close", () => {
     if (dialog.returnValue === "delete") deleteStoredSong(song);
@@ -591,11 +645,29 @@ async function deleteStoredSong(song) {
   try {
     const result = await bridge.apiPost("library/delete", { reference: song.reference });
     storedSongs = storedSongs.filter((entry) => entry.reference !== result.reference);
-    renderStoredSongs();
-    renderConnection();
-    storedStatus(`《${song.title}》已删除。`);
+    renderCatalog();
+    storedStatus(`《${song.title}》 ${storedNumber(song)} 已删除。`);
   } catch (error) {
     storedStatus(error.message || "删除失败。", true);
+  } finally {
+    setStoredBusy(false);
+  }
+}
+
+async function setDefaultVersion(song) {
+  if (storedBusy) return;
+  setStoredBusy(true);
+  try {
+    const result = await bridge.apiPost("library/default", { reference: song.reference, enabled: !song.is_default });
+    storedSongs = storedSongs.map((entry) => {
+      if (entry.reference === result.reference) return { ...entry, is_default: result.is_default };
+      if (result.is_default && entry.recording === song.recording) return { ...entry, is_default: false };
+      return entry;
+    });
+    renderCatalog();
+    storedStatus(`《${song.title}》 ${storedNumber(song)} ${result.is_default ? "已设为默认点播版本。" : "已取消默认。"}`);
+  } catch (error) {
+    storedStatus(error.message || "保存默认版本失败。", true);
   } finally {
     setStoredBusy(false);
   }
@@ -639,7 +711,8 @@ function showStoredJob(job) {
   if (job?.status === "running") {
     setStoredBusy(true);
     const action = job.replacing ? "重新生成" : "生成";
-    storedStatus(`FlowBee 正在${action}${job.full_song ? "整首" : ""}《${job.title}》…`);
+    const version = job.version_name ? ` · ${job.version_name}` : "";
+    storedStatus(`${job.provider} 正在${action}《${job.title}》${version}…`);
     setTimeout(async () => {
       try {
         showStoredJob((await bridge.apiGet("library/progress")).job);
@@ -659,93 +732,211 @@ function showStoredJob(job) {
 
 async function startStoredGeneration(endpoint, fields) {
   if (storedBusy) return;
+  const dialog = $("version-dialog");
+  const fromDialog = dialog.open;
   setStoredBusy(true);
-  storedStatus("正在提交 FlowBee 任务…");
+  storedStatus("正在提交生成任务…");
+  if (fromDialog) versionHelp("正在提交生成任务…");
   try {
-    showStoredJob((await bridge.apiPost(endpoint, fields)).job);
+    const { job } = await bridge.apiPost(endpoint, fields);
+    if (fromDialog && dialog.open) dialog.close();
+    showStoredJob(job);
   } catch (error) {
     setStoredBusy(false);
-    storedStatus(error.message || "提交失败。", true);
+    const message = error.message || "提交失败。";
+    storedStatus(message, true);
+    if (fromDialog && dialog.open) versionHelp(message, true);
   }
+}
+
+function versionHelp(message, error = false) {
+  $("version-help").textContent = message;
+  $("version-help").classList.toggle("error", error);
+}
+
+function renderVersionFields() {
+  const provider = $("version-provider").value;
+  const useFlowBee = provider === "flowbee";
+  $("version-flowbee-field").hidden = !useFlowBee;
+  $("version-replicate-field").hidden = useFlowBee;
+  $("version-replicate-voice").disabled = useFlowBee;
+  const full = $("version-scope").value === "full";
+  $("version-clip-fields").hidden = full;
+  $("version-start").disabled = full;
+  $("version-duration").disabled = full;
+  const missing = !state.runtime.ffmpeg ? "服务器需要安装 ffmpeg 才能生成并入库。"
+    : !providerHasKey(provider) ? `请先保存 ${useFlowBee ? "FlowBee API Key" : "Replicate API Token"}。`
+    : !useFlowBee && !state.settings.voices.length ? "请先在音色库添加并保存 Replicate 音色。" : "";
+  $("version-generate").disabled = storedBusy || Boolean(missing);
+  versionHelp(missing || `生成费用计入 ${PROVIDER_NAMES[provider]} 账户。`, Boolean(missing));
+}
+
+function openVersionDialog(fields, source = null) {
+  if (storedBusy || !state) return;
+  const settings = state.settings;
+  const params = { ...settings, ...source?.parameters };
+  versionSource = fields;
+  $("version-song").textContent = recordingTitle(source || fields);
+  $("version-name").value = "";
+  const provider = settings.generation_provider;
+  const otherProvider = provider === "flowbee" ? "replicate" : "flowbee";
+  $("version-provider").value = source?.provider || (providerHasKey(provider) || !providerHasKey(otherProvider) ? provider : otherProvider);
+  const full = source && source.scope !== "unknown" ? source.full_song : params.full_song;
+  $("version-scope").value = full ? "full" : "clip";
+  for (const [id, field] of VERSION_NUMBERS) $(id).value = params[field];
+  const pitchMode = $("version-pitch-mode");
+  pitchMode.replaceChildren(...Object.entries(state.pitch_modes).map(([value, label]) => new Option(label, value)));
+  pitchMode.value = params.pitch_mode;
+  const inputVoice = source?.voice || fields.voice || "";
+  $("version-flowbee-voice").value = source?.provider === "replicate" ? "" : inputVoice;
+  $("version-flowbee-voice").placeholder = settings.flowbee_voice || "留空使用平台默认音色";
+  const select = $("version-replicate-voice");
+  select.replaceChildren(new Option("请选择音色", ""));
+  for (const voice of settings.voices) {
+    select.add(new Option(`${voice.label}（${voice.name}）${voice.enabled ? "" : " · 已停用"}`, voice.name));
+  }
+  const wanted = (source?.voice_name || inputVoice).toLowerCase();
+  const selected = settings.voices.find((voice) => [voice.name.toLowerCase(), voice.label.toLowerCase()].includes(wanted));
+  const defaultVoice = settings.voices.find((voice) => voice.enabled && voice.name === settings.default_voice)
+    || settings.voices.find((voice) => voice.enabled);
+  select.value = selected?.name || defaultVoice?.name || "";
+  renderVersionFields();
+  $("version-dialog").showModal();
 }
 
 $("stored-generate").addEventListener("click", () => {
   const fields = storedFields();
-  if (!fields.title) { $("stored-title").reportValidity(); return; }
-  startStoredGeneration("library/generate", fields);
+  if (!fields.title) {
+    $("stored-title").focus();
+    storedStatus("请填写歌名。", true);
+    return;
+  }
+  openVersionDialog(fields);
+});
+$("version-provider").addEventListener("change", renderVersionFields);
+$("version-scope").addEventListener("change", renderVersionFields);
+$("version-cancel").addEventListener("click", () => $("version-dialog").close());
+$("version-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if ($("version-generate").disabled) return;
+  const provider = $("version-provider").value;
+  const voice = provider === "flowbee" ? $("version-flowbee-voice").value.trim() : $("version-replicate-voice").value;
+  const parameters = { full_song: $("version-scope").value === "full", pitch_mode: $("version-pitch-mode").value };
+  for (const [id, field] of VERSION_NUMBERS) {
+    if (!$(id).disabled) parameters[field] = $(id).valueAsNumber;
+  }
+  startStoredGeneration("library/generate", {
+    ...versionSource, provider, voice, parameters, version_name: $("version-name").value.trim(),
+  });
 });
 
-function testStatus(message, error = false) {
-  $("test-status").textContent = message;
-  $("test-status").classList.toggle("error", error);
+function previewStatus(message, error = false) {
+  $("preview-status").textContent = message;
+  $("preview-status").classList.toggle("error", error);
 }
-async function showTestAudio(job) {
-  const result = await bridge.apiGet(`test/${job.id}/audio`);
-  if (result.content_type !== "audio/mpeg" || typeof result.audio_base64 !== "string") throw new Error("试唱音频格式无效。");
-  const bytes = Uint8Array.from(atob(result.audio_base64), (c) => c.charCodeAt(0));
-  if (testURL) URL.revokeObjectURL(testURL);
-  testURL = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }));
-  $("test-player").src = testURL;
-  $("test-download").href = testURL;
-  $("test-player-area").hidden = false;
-  const artist = job.artist ? ` — ${job.artist}` : "";
-  testStatus(`《${job.title}》${artist} · ${job.provider} · ${job.voice} · ${job.seconds} 秒${job.preview_only ? "（VIP 歌曲，仅试听片段）" : ""}`);
-  try { await $("test-player").play(); } catch { /* autoplay may need another gesture */ }
-}
-function pollTest(id) {
-  const started = Date.now();
-  const tick = async () => {
-    try {
-      const job = await bridge.apiGet(`test/${id}`);
-      if (job.status === "running") {
-        testStatus(`${job.provider} 正在生成，已等待 ${Math.round((Date.now() - started) / 1000)} 秒。`);
-        setTimeout(tick, 3000);
-        return;
-      }
-      if (job.status === "failed") testStatus(job.error || "试唱失败。", true);
-      else await showTestAudio(job);
-    } catch (error) {
-      testStatus(error.message || "查询试唱状态失败。", true);
-    }
-    setTestBusy(false);
-  };
-  setTimeout(tick, 2000);
-}
-$("test-start").addEventListener("click", async () => {
-  const settings = state.settings;
-  const useFlowBee = settings.generation_provider === "flowbee";
-  const voice = useFlowBee ? $("test-flowbee-voice").value.trim() : $("test-voice").value;
-  const song = $("test-song").value.trim();
-  if (!song) { testStatus("请输入歌名。", true); return; }
-  if (useFlowBee && !settings.flowbee_key_configured) {
-    testStatus("请先配置并保存 FlowBee API Key。", true);
-    return;
+
+function resetPreview() {
+  previewRequest++;
+  if (previewURL) {
+    const player = $("preview-player");
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+    URL.revokeObjectURL(previewURL);
+    previewURL = null;
   }
-  if (!useFlowBee && !settings.key_configured) {
-    testStatus("请先配置并保存 Replicate Token。", true);
-    return;
-  }
-  setTestBusy(true);
-  $("test-player").pause();
-  testStatus("正在提交试唱任务…");
+  $("preview-download").removeAttribute("href");
+  $("preview-player-area").hidden = true;
+  previewStatus("");
+}
+
+function previewVersionLabel(song) {
+  return [storedNumber(song), song.version_name || song.voice, STORED_SCOPE[song.scope], song.is_default ? "默认" : ""].filter(Boolean).join(" · ");
+}
+
+function renderPreviewVersions(reference = $("preview-version").value) {
+  const select = $("preview-version");
+  const previous = select.value;
+  const versions = storedSongs.filter((song) => song.recording === $("preview-song").value)
+    .sort((a, b) => a.number - b.number);
+  const chosen = versions.find((song) => song.reference === reference)
+    || versions.find((song) => song.is_default) || versions[0];
+  select.replaceChildren(...versions.map((song) => new Option(previewVersionLabel(song), song.reference)));
+  select.value = chosen?.reference || "";
+  if (previous !== select.value) resetPreview();
+  select.disabled = !chosen;
+  $("preview-play").disabled = !chosen;
+}
+
+function renderPreview() {
+  const select = $("preview-song");
+  const previous = select.value;
+  const recordings = storedRecordings();
+  const options = [...recordings].map(([key, versions]) => {
+    const song = versions.find((entry) => entry.is_default) || versions[0];
+    const id = song.netease_id ? ` · 网易云 ${song.netease_id}` : "";
+    return new Option(`${recordingTitle(song)}${id}`, key);
+  });
+  select.replaceChildren(...(options.length ? options : [new Option("歌库暂无歌曲", "")]));
+  if (recordings.has(previous)) select.value = previous;
+  select.disabled = !options.length;
+  renderPreviewVersions();
+}
+
+function decodePreview(value) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(value);
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function previewAudio(song) {
+  if (!song) return;
+  $("preview-song").value = song.recording;
+  renderPreviewVersions(song.reference);
+  resetPreview();
+  const request = previewRequest;
+  previewStatus("正在读取歌库音频…");
   try {
-    const job = await bridge.apiPost("test/start", { voice, song });
-    pollTest(job.id);
+    const result = await bridge.apiGet("library/audio", { reference: song.reference });
+    if (request !== previewRequest) return;
+    if (result.content_type !== "audio/mpeg" || !result.audio_base64 || typeof result.audio_base64 !== "string") {
+      throw new Error("歌库音频格式无效。");
+    }
+    const player = $("preview-player");
+    previewURL = URL.createObjectURL(new Blob([decodePreview(result.audio_base64)], { type: "audio/mpeg" }));
+    player.src = previewURL;
+    $("preview-download").href = previewURL;
+    $("preview-download").download = `${song.title}-${storedNumber(song)}.mp3`;
+    $("preview-player-area").hidden = false;
+    previewStatus(versionDetails(song));
+    player.play().catch(() => {});
   } catch (error) {
-    setTestBusy(false);
-    testStatus(error.message || "提交失败。", true);
+    if (request === previewRequest) previewStatus(error.message || "无法试听该版本。", true);
   }
+}
+
+$("preview-song").addEventListener("change", () => renderPreviewVersions(""));
+$("preview-version").addEventListener("change", resetPreview);
+$("preview-play").addEventListener("click", () => {
+  previewAudio(storedSongs.find((song) => song.reference === $("preview-version").value));
 });
-window.addEventListener("beforeunload", () => { if (testURL) URL.revokeObjectURL(testURL); });
+$("preview-player").addEventListener("play", () => {
+  document.querySelectorAll("audio").forEach((audio) => { if (audio.id !== "preview-player") audio.pause(); });
+});
+$("preview-player").addEventListener("error", () => {
+  if (previewURL) previewStatus("该版本的音频无法播放。", true);
+});
+window.addEventListener("beforeunload", () => { if (previewURL) URL.revokeObjectURL(previewURL); });
 
 async function loadStoredSongs(initial = false) {
   const catalog = await bridge.apiGet("library/list");
   if (storedBusy && !initial) return;
   catalogRevision = catalog.revision;
   storedSongs = catalog.songs;
-  renderStoredSongs();
-  renderConnection();
-  if (initial) showStoredJob(catalog.job);
+  renderCatalog();
+  if (initial && catalog.job?.status !== "succeeded") showStoredJob(catalog.job);
 }
 
 async function initialize() {
@@ -759,6 +950,7 @@ async function initialize() {
     await loadStoredSongs(true);
   } catch (error) {
     $("stored-count").textContent = "读取失败";
+    $("preview-song").replaceChildren(new Option("读取失败", ""));
     storedStatus(error.message || "无法读取歌库，请刷新页面。", true);
   }
 }

@@ -45,7 +45,7 @@
             </div>
             <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
           </div>
-          <p id="provider-help" class="help">歌库未命中时的在线翻唱和面板试唱使用已保存的平台。</p>
+          <p id="provider-help" class="help">歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
           <div>
             <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
             <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
@@ -194,7 +194,7 @@
         <div class="grid three">
           <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
           <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
-          <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text"></div>
+          <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
         </div>
         <div class="grid stored-fields">
           <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
@@ -203,18 +203,51 @@
         </div>
         <div class="inline-actions">
           <button id="stored-import" class="primary" type="submit" disabled>导入歌库</button>
-          <button id="stored-generate" class="secondary" type="button" disabled>FlowBee 生成并入库</button>
+          <button id="stored-generate" class="secondary" type="button" disabled>生成并入库</button>
           <span id="stored-status" class="small-status" role="status" aria-live="polite"></span>
         </div>
-        <p id="stored-flowbee-help" class="help"></p>
       </form>
       <div class="toolbar stored-toolbar">
-        <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、原唱或音色">
+        <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、原唱、版本或音色">
       </div>
       <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"></ul>
+      <dialog id="version-dialog" class="stored-dialog version-dialog" aria-labelledby="version-heading">
+        <form id="version-form">
+          <h3 id="version-heading">生成新版本</h3>
+          <p id="version-song" class="help"></p>
+          <div class="grid three">
+            <div><label class="label" for="version-name">版本名称（可选）</label><input id="version-name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
+            <div><label class="label" for="version-provider">生成平台</label><select id="version-provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
+            <div><label class="label" for="version-scope">生成范围</label><select id="version-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
+          </div>
+          <div id="version-flowbee-field">
+            <label class="label" for="version-flowbee-voice">FlowBee 音色名（可选）</label>
+            <input id="version-flowbee-voice" type="text" maxlength="128" spellcheck="false">
+          </div>
+          <div id="version-replicate-field" hidden>
+            <label class="label" for="version-replicate-voice">Replicate 音色</label>
+            <select id="version-replicate-voice" required></select>
+          </div>
+          <div class="grid version-pair" id="version-clip-fields">
+            <div><label class="label" for="version-start">片段开始（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
+            <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
+          </div>
+          <div class="grid version-pair">
+            <div><label class="label" for="version-pitch">升降调（半音）</label><input id="version-pitch" type="number" required min="-24" max="24" step="1"></div>
+            <div><label class="label" for="version-pitch-mode">跨性别变调</label><select id="version-pitch-mode"></select></div>
+            <div><label class="label" for="version-instrumental">伴奏音量（dB）</label><input id="version-instrumental" type="number" required min="-60" max="12" step="1"></div>
+            <div><label class="label" for="version-backup">和声音量（dB）</label><input id="version-backup" type="number" required min="-60" max="12" step="1"></div>
+          </div>
+          <p id="version-help" class="help" role="status"></p>
+          <div class="inline-actions end">
+            <button id="version-cancel" class="secondary" type="button">取消</button>
+            <button id="version-generate" class="primary" type="submit">生成并入库</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="stored-delete-dialog" class="stored-dialog" aria-labelledby="stored-delete-title" aria-describedby="stored-delete-message">
         <form method="dialog">
-          <h3 id="stored-delete-title">删除歌库歌曲</h3>
+          <h3 id="stored-delete-title">删除版本</h3>
           <p id="stored-delete-message"></p>
           <div class="inline-actions end">
             <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
@@ -224,16 +257,15 @@
       </dialog>
     </section>
 
-    <section class="panel test-panel">
-      <div class="section-head"><div><span class="step">06</span><h3>试唱</h3></div><span id="test-platform" class="small-status"></span></div>
-      <div class="grid test-grid">
-        <div id="test-replicate-field" hidden><label class="label" for="test-voice">音色</label><select id="test-voice"></select></div>
-        <div id="test-flowbee-field" hidden><label class="label" for="test-flowbee-voice">FlowBee 音色名（可选）</label><input id="test-flowbee-voice" type="text" spellcheck="false"></div>
-        <div><label class="label" for="test-song">歌名</label><input id="test-song" type="text" maxlength="80" placeholder="如 晴天 周杰伦"></div>
-        <div class="test-button"><button id="test-start" class="primary" type="button" disabled>▶ 生成试唱</button></div>
+    <section class="panel preview-panel" id="library-preview">
+      <div class="section-head"><h3>歌库预览</h3></div>
+      <div class="grid preview-grid">
+        <div><label class="label" for="preview-song">歌曲</label><select id="preview-song" disabled><option>正在读取…</option></select></div>
+        <div><label class="label" for="preview-version">版本</label><select id="preview-version" disabled></select></div>
+        <div><button id="preview-play" class="primary" type="button" disabled>试听</button></div>
       </div>
-      <p id="test-status" class="help"></p>
-      <div id="test-player-area" hidden><audio id="test-player" controls></audio><a id="test-download" download="song-test.mp3">下载音频</a></div>
+      <p id="preview-status" class="help" role="status" aria-live="polite"></p>
+      <div id="preview-player-area" hidden><audio id="preview-player" controls></audio><a id="preview-download" download>下载 MP3</a></div>
     </section>
   </main>
   <script type="module" src="./app.js"></script>
