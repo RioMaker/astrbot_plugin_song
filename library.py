@@ -5,9 +5,11 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 import tempfile
 import unicodedata
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import media
@@ -18,6 +20,7 @@ MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
 _MAX_BASE64_CHARS = ((MAX_AUDIO_BYTES + 2) // 3) * 4
 _ID = re.compile(r"[0-9a-f]{16}")
+_NUMBER_REFERENCE = re.compile(r"#[0-9]+")
 _NETEASE_ID = re.compile(r"[0-9]{1,20}")
 _SEPARATORS = re.compile(r"[\s\-—–·《》]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -59,10 +62,15 @@ class StoredSong:
     voice: str
     netease_id: str
     full_song: bool = False
+    number: int | None = None
 
     @property
     def reference(self):
         return f"#{self.id}"
+
+    @property
+    def command_reference(self):
+        return f"#{self.number}" if self.number is not None else self.reference
 
     @property
     def label(self):
@@ -79,11 +87,14 @@ class StoredSong:
             "netease_id": self.netease_id,
             "full_song": self.full_song,
             "reference": self.reference,
+            "number": self.number,
         }
 
 
 def is_reference(query):
-    return query.startswith("#") and bool(_ID.fullmatch(query[1:].lower()))
+    return query.startswith("#") and bool(
+        _NUMBER_REFERENCE.fullmatch(query) or _ID.fullmatch(query[1:].lower())
+    )
 
 
 def search(songs, keyword):
@@ -97,7 +108,9 @@ def search(songs, keyword):
 
 def matches(songs, query, *, voices=(), default_voices=()):
     if is_reference(query):
-        candidates = [song for song in songs if song.reference == query.lower()]
+        candidates = [song for song in songs if song.command_reference == query]
+        if not candidates:
+            candidates = [song for song in songs if song.reference == query.lower()]
     elif source := song_id_from_url(query):
         candidates = [song for song in songs if song.netease_id == source]
     else:
@@ -160,8 +173,7 @@ class SongLibrary:
                     )
             except (OSError, ValueError):
                 continue
-        return sorted(
-            songs,
+        songs.sort(
             key=lambda song: (
                 _key(song.title),
                 _key(song.artist),
@@ -169,6 +181,27 @@ class SongLibrary:
                 song.id,
             ),
         )
+        return self._assign_numbers(songs)
+
+    def _assign_numbers(self, songs):
+        """Keep old numbers reserved even when a track is unavailable."""
+        if not songs:
+            return []
+        with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS song_numbers ("
+                "number INTEGER PRIMARY KEY, song_id TEXT NOT NULL UNIQUE)"
+            )
+            numbers = dict(db.execute("SELECT song_id, number FROM song_numbers"))
+            missing = [song.id for song in songs if song.id not in numbers]
+            if missing:
+                db.executemany(
+                    "INSERT INTO song_numbers (song_id) VALUES (?) "
+                    "ON CONFLICT(song_id) DO NOTHING",
+                    ((song_id,) for song_id in missing),
+                )
+                numbers = dict(db.execute("SELECT song_id, number FROM song_numbers"))
+        return [replace(song, number=numbers[song.id]) for song in songs]
 
     async def songs(self):
         if not self.root.is_dir():
@@ -199,8 +232,7 @@ class SongLibrary:
             raise SettingsError("上传的音频数据格式无效。") from exc
         if len(audio) > MAX_AUDIO_BYTES:
             raise SettingsError("上传的 MP3 最大为 10 MiB。", 413)
-        await self.save_mp3(song, audio)
-        return song
+        return await self.save_mp3(song, audio)
 
     async def save_mp3(self, song, audio, *, expected_seconds=None):
         if len(audio) > MAX_STORED_AUDIO_BYTES:
@@ -208,12 +240,17 @@ class SongLibrary:
         target = song.path.parent
         fields = song.public()
         fields.pop("reference")
+        fields.pop("number")
         self.root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-") as temp:
             stage = Path(temp)
             mp3 = stage / "audio.mp3"
             mp3.write_bytes(audio)
             await media.validate_mp3(mp3, expected_seconds=expected_seconds)
+            try:
+                (song,) = await asyncio.to_thread(self._assign_numbers, [song])
+            except sqlite3.Error as exc:
+                raise SettingsError("无法保存歌库序号。", 500) from exc
             (stage / "track.json").write_text(
                 json.dumps(fields, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -224,3 +261,4 @@ class SongLibrary:
                 if target.exists():
                     raise SettingsError("这首歌的同一版本已经入库。", 409) from exc
                 raise
+        return song

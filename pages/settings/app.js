@@ -431,13 +431,14 @@ function renderStoredSongs() {
   list.replaceChildren();
   for (const song of storedSongs) {
     const details = [song.artist, song.voice].filter(Boolean).join(" · ");
-    if (query && !`${song.title} ${details} ${song.reference}`.toLowerCase().includes(query)) continue;
+    const reference = song.number == null ? song.reference : `#${song.number}`;
+    if (query && !`${song.title} ${details} ${reference} ${song.reference}`.toLowerCase().includes(query)) continue;
     const entry = el("li");
     const label = el("div");
     label.append(el("strong", "", song.title));
     const info = [details, song.full_song ? "整首" : ""].filter(Boolean).join(" · ");
     if (info) label.append(el("small", "muted", info));
-    entry.append(label, el("code", "", `/点歌 ${song.reference}`));
+    entry.append(label, el("code", "", `/点歌 ${reference}`));
     list.append(entry);
   }
   if (!list.children.length) {

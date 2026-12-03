@@ -38,50 +38,18 @@ from .settings import (
 from .singer import Singer, SingError
 from .usage import UsageLog
 
-_MIX_TOKEN = re.compile(r"\s+((?:带)?伴奏([+-]?\d{1,3})?)\s*$")
+_EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
 MAX_TEST_JOBS = 20
 MAX_TEST_AUDIO_BYTES = 12 * 1024 * 1024
 LIBRARY_PAGE_SIZE = 12
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
-USAGE = (
-    "🎤 AI 点歌\n"
-    "/点歌 歌名 [音色名]　播放歌库成品或在线翻唱（音色可省略）\n"
-    "/歌库 [关键词]　查看已入库的成品，可用编号直接点歌\n"
-    "/点歌 歌名 [音色名] 伴奏[±dB]　带伴奏，如 伴奏、伴奏-6、伴奏+3\n"
-    "FlowBee 音色可用 /点歌 歌名 | 音色名 指定\n"
-    "/音色　查看可用音色\n"
-    "也可以直接对我说「用某某的声音唱一首《歌名》」。"
-)
+SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
 
 
 def command_arg(event, name):
     text = (getattr(event, "message_str", "") or "").strip().lstrip("/／").strip()
     return text[len(name) :].strip() if text.startswith(name) else text
-
-
-def parse_request(settings, text, stored_voices=()):
-    """Split ``歌名 [音色] [伴奏±dB]``; an unknown last word stays in the title."""
-    mix = {}
-    match = _MIX_TOKEN.search(text)
-    if match:
-        gain = int(match.group(2) or 0)
-        mix["instrumental_volume"] = max(VOLUME_MIN, min(VOLUME_MAX, gain))
-        text = text[: match.start()].strip()
-    flowbee_voice = ""
-    if settings.generation_provider == "flowbee":
-        song, separator, voice = text.replace("｜", "|").rpartition("|")
-        if separator and song.strip() and voice.strip():
-            return song.strip(), voice.strip(), mix
-        flowbee_voice = settings.flowbee_voice.casefold()
-    parts = text.rsplit(maxsplit=1)
-    if len(parts) == 2 and (
-        settings.find_voice(parts[1])
-        or parts[1].casefold() in stored_voices
-        or parts[1].casefold() == flowbee_voice
-    ):
-        return parts[0], parts[1], mix
-    return text, "", mix
 
 
 def _gain(value):
@@ -213,11 +181,13 @@ class SongPlugin(Star):
         )
         if len(matches) > 1:
             listed = "\n".join(
-                f"{item.label}　{item.reference}" for item in matches[:5]
+                f"{item.command_reference} {item.label}" for item in matches[:5]
             )
-            return f"歌库匹配到多个版本，可用 /点歌 编号 选中一首。\n{listed}"
+            return f"歌库匹配到多个版本，可用 /点歌 #编号 选中一首。\n{listed}"
         if not matches:
-            return "歌库里没有与该编号和音色匹配的成品。" if reference else None
+            return (
+                "歌库里没有匹配的成品。可以用 /歌库 查看序号。" if reference else None
+            )
         track = matches[0]
         self._spawn(self._send_audio(event, track.path))
         return f"🎵 正在发送歌库里的{track.label}。"
@@ -277,15 +247,6 @@ class SongPlugin(Star):
                 event, "⚠️ 语音发送失败，可在 AstrBot 日志查看协议端返回信息。"
             )
 
-    def _voice_lines(self, settings):
-        lines = []
-        default = settings.resolve_voice()
-        for voice in settings.voice_list():
-            mark = "⭐" if voice == default else "•"
-            text = f"{mark} {voice.name}（{voice.label} · {GENDERS[voice.gender]}）"
-            lines.append(text + (f"：{voice.description}" if voice.description else ""))
-        return lines
-
     # ---- commands -----------------------------------------------------------
 
     @filter.command("点歌")
@@ -293,26 +254,26 @@ class SongPlugin(Star):
         settings = self._session_settings(event)
         if settings is None:
             return
-        text = command_arg(event, "点歌")
-        if not text:
-            yield event.plain_result(USAGE)
+        song = command_arg(event, "点歌")
+        if not song:
+            yield event.plain_result(SING_USAGE)
             return
         songs = await self.library.songs()
-        stored_voices = {song.voice.casefold() for song in songs if song.voice}
-        song, voice_name, mix = parse_request(settings, text, stored_voices)
-        response = self._play_stored(event, settings, songs, song, voice_name, mix)
+        response = self._play_stored(event, settings, songs, song, "", {})
         if response:
             yield event.plain_result(response)
             return
-        try:
-            voice = settings.singing_voice(voice_name)
-        except SettingsError as exc:
-            yield event.plain_result(str(exc))
+        first_word, *extra = song.split(maxsplit=1)
+        if extra and library.is_reference(first_word):
+            yield event.plain_result(SING_USAGE)
             return
-        if voice_name and voice is None and not settings.library_only:
-            yield event.plain_result(f"歌库没有「{voice_name}」的这个版本。")
+        if _EFFECT_ARGUMENT.search(song):
+            yield event.plain_result(
+                f"聊天点歌使用已保存的音色和混音设置。{SING_USAGE}"
+            )
             return
-        refusal = await self._submit(event, settings, song, voice, mix)
+        voice = settings.singing_voice()
+        refusal = await self._submit(event, settings, song, voice, {})
         if refusal:
             yield event.plain_result(refusal)
             return
@@ -333,44 +294,12 @@ class SongPlugin(Star):
                 "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
             )
             return
-        lines = [
-            f"{song.label}　{song.reference}" for song in matches[:LIBRARY_PAGE_SIZE]
-        ]
-        tail = "\n可用 /点歌 编号 播放。"
-        if len(matches) > LIBRARY_PAGE_SIZE:
-            tail += "用 /歌库 关键词 缩小范围。"
-        yield event.plain_result(
-            f"🎵 歌库 · {len(matches)} 首\n" + "\n".join(lines) + tail
-        )
-
-    @filter.command("音色")
-    async def command_voices(self, event: AstrMessageEvent):
-        settings = self._session_settings(event)
-        if settings is None:
-            return
-        if settings.generation_provider == "flowbee":
-            default = settings.flowbee_voice or "平台默认音色"
+        matches.sort(key=lambda song: song.number)
+        for start in range(0, len(matches), LIBRARY_PAGE_SIZE):
+            page = matches[start : start + LIBRARY_PAGE_SIZE]
             yield event.plain_result(
-                f"FlowBee 音色广场 {FLOWBEE_VOICE_PLAZA}\n"
-                f"默认音色为「{default}」。\n"
-                "在广场复制音色名，用 /点歌 歌名 | 音色名 指定。"
+                "\n".join(f"{song.command_reference} {song.title}" for song in page)
             )
-            return
-        lines = self._voice_lines(settings)
-        if not lines:
-            yield event.plain_result("音色库还是空的，请管理员先在配置页添加音色。")
-            return
-        yield event.plain_result(
-            "🎵 可用音色（⭐ 为默认）\n"
-            + "\n".join(lines)
-            + "\n用法：/点歌 歌名 音色名"
-        )
-
-    @filter.command("点歌帮助")
-    async def command_help(self, event: AstrMessageEvent):
-        if self._session_settings(event) is None:
-            return
-        yield event.plain_result(USAGE)
 
     # ---- LLM tools ----------------------------------------------------------
 
@@ -631,7 +560,7 @@ class SongPlugin(Star):
         try:
             session = await self.singer.session()
             result = await flowbee.generate(session, key, song, settings)
-            await self.library.save_mp3(
+            song = await self.library.save_mp3(
                 song, result.audio, expected_seconds=result.expected_seconds
             )
         except (flowbee.FlowBeeError, media.MediaError, SettingsError) as exc:

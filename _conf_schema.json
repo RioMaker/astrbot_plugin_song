@@ -43,7 +43,7 @@
   "pitch_mode": {"type": "string", "description": "跨性别变调", "options": ["no-change", "male-to-female", "female-to-male"], "labels": ["保持原调", "男声歌→女声音色（+12）", "女声歌→男声音色（-12）"], "default": "no-change"},
   "instrumental_volume": {"type": "int", "description": "默认伴奏音量（dB）", "default": -60, "hint": "-60 为静音（纯人声），0 为原始音量，最大 12。"},
   "backup_vocals_volume": {"type": "int", "description": "默认和声音量（dB）", "default": -60, "hint": "-60 为静音。"},
-  "allow_user_mix": {"type": "bool", "description": "允许用户点歌时指定伴奏/和声", "default": true},
+  "allow_user_mix": {"type": "bool", "description": "允许通过 AI 对话指定伴奏 / 和声", "default": true},
   "cooldown_seconds": {"type": "int", "description": "同一用户点歌间隔（秒）", "default": 60, "hint": "0 为不限制。"},
   "per_user_daily": {"type": "int", "description": "每人 24 小时上限", "default": 10, "hint": "0 为不限制；失败会退还额度。"},
   "per_group_daily": {"type": "int", "description": "每群 24 小时上限", "default": 30, "hint": "0 为不限制。"},
