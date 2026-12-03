@@ -18,7 +18,8 @@ JOBS_URL = "https://flowbee.top/sing/v1/jobs"
 CHAT_URL = "https://flowbee.top/v1/chat/completions"
 POLL_SECONDS = 3
 MAX_SONG_SECONDS = 600
-_JOB_ID = re.compile(r"job_[a-zA-Z0-9_-]{1,124}")
+# The direct gateway uses job_ IDs and FlowBee's relay exposes task_ IDs.
+_JOB_ID = re.compile(r"(?:job|task)_[a-zA-Z0-9_-]{1,124}")
 _REQUEST_ID = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=15)
 _AUDIO_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=15)
@@ -70,7 +71,18 @@ def build_payload(song, settings, mix=None):
     return payload
 
 
+def _job_response_error(response, message):
+    request_id = response.headers.get("X-OneAPI-Request-Id") or response.headers.get(
+        "X-Request-Id", ""
+    )
+    if _REQUEST_ID.fullmatch(request_id):
+        message += f"请求 ID {request_id}。"
+    _logger.warning("%s %s %s", response.method, response.url, message)
+    return FlowBeeError(message)
+
+
 async def _json_request(session, method, url, headers, **kwargs):
+    submitting_job = method == "POST" and url == JOBS_URL
     async with session.request(
         method,
         url,
@@ -81,21 +93,16 @@ async def _json_request(session, method, url, headers, **kwargs):
     ) as response:
         if response.status in (401, 403):
             raise FlowBeeError("FlowBee API Key 无效或没有唱歌权限。")
-        if response.status in (404, 405, 501) and url == JOBS_URL:
+        if response.status in (404, 405, 501) and submitting_job:
             raise FlowBeeError("FlowBee 的唱歌任务接口暂不可用。")
-        if response.status == 400 and url == JOBS_URL:
+        if response.status == 400 and submitting_job:
             detail = await response.content.read(4096)
             if b"unknown voice" in detail.lower():
                 voice = kwargs.get("json", {}).get("voice")
                 requested = f"「{voice}」" if voice else ""
-                message = f"FlowBee 唱歌接口返回 HTTP 400，找不到音色{requested}。"
-                request_id = response.headers.get(
-                    "X-OneAPI-Request-Id", response.headers.get("X-Request-Id", "")
+                raise _job_response_error(
+                    response, f"FlowBee 唱歌接口返回 HTTP 400，找不到音色{requested}。"
                 )
-                if _REQUEST_ID.fullmatch(request_id):
-                    message += f"请求 ID {request_id}。"
-                _logger.warning("%s %s %s", method, url, message)
-                raise FlowBeeError(message)
         if not 200 <= response.status < 300:
             operation = "提交" if method == "POST" else "查询"
             raise FlowBeeError(f"FlowBee {operation}返回 HTTP {response.status}。")
@@ -105,6 +112,14 @@ async def _json_request(session, method, url, headers, **kwargs):
             raise FlowBeeError("FlowBee 返回了无法识别的数据。") from exc
         if not isinstance(data, dict):
             raise FlowBeeError("FlowBee 返回了无法识别的数据。")
+        if submitting_job:
+            job_id = data.get("id")
+            if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+                raise _job_response_error(
+                    response,
+                    f"FlowBee 没有返回有效的任务编号（HTTP {response.status}）。"
+                    "请先查看 FlowBee 的任务记录。",
+                )
         return data
 
 
@@ -195,9 +210,7 @@ async def build_full_payload(session, token, song, settings, mix=None):
 
 async def _wait_for_result(session, headers, payload):
     job = await _json_request(session, "POST", JOBS_URL, headers, json=payload)
-    job_id = job.get("id")
-    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
-        raise FlowBeeError("FlowBee 没有返回有效的任务编号。")
+    job_id = job["id"]
     while True:
         status = job.get("status")
         if status == "succeeded":

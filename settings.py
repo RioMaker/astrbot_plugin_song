@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"

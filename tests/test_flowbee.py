@@ -10,7 +10,8 @@ from astrbot_plugin_song.settings import Settings
 from conftest import LONG_FLOWBEE_VOICE
 
 
-async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
+@pytest.mark.parametrize("job_id", ["job_1", "task_aB3D5fG7hJ9kL2mN4pQ6rS8tU0vW1xYz"])
+async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch, job_id):
     methods = []
     result_url = "https://flowbee.top/example.mp3"
 
@@ -24,12 +25,12 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
             LONG_FLOWBEE_VOICE,
         )
         assert body["instrumental_volume"] == -6
-        return web.json_response({"id": "job_1", "status": "queued"})
+        return web.json_response({"id": job_id, "status": "queued"})
 
     async def poll(request):
         methods.append(request.method)
         assert request.headers["Authorization"] == "Bearer fake-key"
-        assert request.match_info["job"] == "job_1"
+        assert request.match_info["job"] == job_id
         return web.json_response(
             {
                 "status": "succeeded",
@@ -61,6 +62,39 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
     assert methods == ["POST", "GET"]
     assert cover.audio == b"MP3"
     assert (cover.title, cover.artist, cover.seconds) == ("晴天", "周杰伦", 24)
+
+
+@pytest.mark.parametrize("job_fields", [{}, {"id": "task_unsafe/path"}])
+async def test_flowbee_invalid_job_id_reports_trace_without_resubmitting(
+    monkeypatch, caplog, job_fields
+):
+    methods = []
+
+    async def respond(request):
+        methods.append(request.method)
+        if request.method != "POST":
+            return web.Response(status=404)
+        return web.json_response(
+            {**job_fields, "status": "queued", "extra": "raw gateway body"},
+            status=202,
+            headers={"X-OneAPI-Request-Id": "relay-request-id"},
+        )
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", respond)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        monkeypatch.setattr(flowbee, "JOBS_URL", str(server.make_url("/jobs")))
+        monkeypatch.setattr(flowbee, "POLL_SECONDS", 0)
+        with pytest.raises(flowbee.FlowBeeError, match="有效的任务编号") as raised:
+            await flowbee.generate(
+                session, "fake-key", flowbee.SongQuery("晴天", ""), Settings()
+            )
+    assert methods == ["POST"]
+    message = str(raised.value)
+    assert "HTTP 202" in message and "请求 ID relay-request-id" in message
+    assert message in caplog.text
+    for unexpected in ("task_unsafe/path", "fake-key", "raw gateway body"):
+        assert unexpected not in caplog.text
 
 
 @pytest.mark.parametrize(
