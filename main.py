@@ -81,6 +81,7 @@ class SongPlugin(Star):
         self._queued = 0
         self._tests = {}
         self._library_job = None
+        self._library_lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
         for path, handler, method in (
             ("state", self.page_state, "GET"),
@@ -88,6 +89,8 @@ class SongPlugin(Star):
             ("library/list", self.page_library_list, "GET"),
             ("library/import", self.page_library_import, "POST"),
             ("library/generate", self.page_library_generate, "POST"),
+            ("library/regenerate", self.page_library_regenerate, "POST"),
+            ("library/delete", self.page_library_delete, "POST"),
             ("library/progress", self.page_library_progress, "GET"),
             ("replicate/check", self.page_check, "POST"),
             ("test/start", self.page_test_start, "POST"),
@@ -591,17 +594,41 @@ class SongPlugin(Star):
         if isinstance(voice, str) and not voice.strip():
             payload = {**payload, "voice": settings.flowbee_voice}
         song = self.library.new_song(payload, full_song=settings.full_song)
+        return self._start_library_job(song, settings)
+
+    async def page_library_regenerate(self):
+        reference = (await self._body()).get("reference")
+        async with self._library_lock:
+            song = await self.library.get(reference)
+            settings = replace(self.settings(), full_song=song.full_song)
+            return self._start_library_job(song, settings, replacing=True)
+
+    async def page_library_delete(self):
+        reference = (await self._body()).get("reference")
+        async with self._library_lock:
+            job = self._library_job
+            if job and job["reference"] == reference and job["status"] == "running":
+                raise SettingsError("这首歌正在生成，请等任务结束后再删除。", 409)
+            song = await self.library.get(reference)
+            await asyncio.to_thread(self.library.delete, song)
+            if job and job is self._library_job and job["reference"] == reference:
+                self._library_job = None
+        return {"reference": song.reference}
+
+    def _start_library_job(self, song, settings, *, replacing=False):
         key = settings.flowbee_key()
         if not key:
             raise SettingsError("请先在插件设置中填写 FlowBee API Key。")
         if self._library_job and self._library_job["status"] == "running":
-            raise SettingsError("已有一首歌在预生成，请等待入库。", 409)
+            raise SettingsError("已有一首歌正在生成，请等任务结束。", 409)
         if not media.ffmpeg_path():
             raise SettingsError("服务器未安装 ffmpeg，无法校验并保存音频。")
         job = {
             "status": "running",
             "title": song.title,
             "full_song": song.full_song,
+            "reference": song.reference,
+            "replacing": replacing,
         }
         self._library_job = job
         self._spawn(self._generate_library(job, song, key, settings))
@@ -613,9 +640,13 @@ class SongPlugin(Star):
     async def _generate_library(self, job, song, key, settings):
         try:
             session = await self.singer.session()
-            result = await flowbee.generate(session, key, song, settings)
+            source = song if song.voice else replace(song, voice=settings.flowbee_voice)
+            result = await flowbee.generate(session, key, source, settings)
             song = await self.library.save_mp3(
-                song, result.audio, expected_seconds=result.expected_seconds
+                song,
+                result.audio,
+                expected_seconds=result.expected_seconds,
+                replace_existing=job["replacing"],
             )
         except (flowbee.FlowBeeError, media.MediaError, SettingsError) as exc:
             job.update(status="failed", error=str(exc))

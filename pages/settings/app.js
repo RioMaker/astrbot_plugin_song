@@ -265,8 +265,8 @@ function render(next) {
   renderSingingRange();
   renderProviderFields();
   $("stored-flowbee-help").textContent = state.flowbee_key_configured
-    ? `按已保存的设置生成${s.full_song ? "整首歌曲" : "自选片段"}，费用计入你的 FlowBee 账户。`
-    : "配置 FlowBee API Key 后，可从这里预生成并直接入库。";
+    ? `按已保存的设置生成${s.full_song ? "整首歌曲" : "自选片段"}。重新生成保留曲目的整首或片段类型，并应用已保存的演唱参数。费用计入你的 FlowBee 账户。`
+    : "配置 FlowBee API Key 后，可生成新曲目或重新生成已入库歌曲。";
   $("stored-voice").placeholder = s.flowbee_voice ? `预生成默认使用 ${s.flowbee_voice}` : "";
   setStoredBusy(storedBusy);
   voices = s.voices.map((v) => ({ ...v }));
@@ -427,8 +427,13 @@ function storedStatus(message, error = false) {
 
 function setStoredBusy(value) {
   storedBusy = value;
-  $("stored-import").disabled = value;
-  $("stored-generate").disabled = value || !state.flowbee_key_configured;
+  const disabled = value || !state;
+  const generationDisabled = disabled || !state.flowbee_key_configured;
+  $("stored-import").disabled = disabled;
+  $("stored-generate").disabled = generationDisabled;
+  for (const action of $("stored-list").querySelectorAll("button")) {
+    action.disabled = action.hasAttribute("data-flowbee") ? generationDisabled : disabled;
+  }
 }
 
 function renderStoredSongs() {
@@ -444,13 +449,21 @@ function renderStoredSongs() {
     label.append(el("strong", "", song.title));
     const info = [details, song.full_song ? "整首" : ""].filter(Boolean).join(" · ");
     if (info) label.append(el("small", "muted", info));
-    entry.append(label, el("code", "", `/点歌 ${reference}`));
+    const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
+    regenerate.setAttribute("data-flowbee", "");
+    regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
+    const remove = button("删除", () => confirmStoredDelete(song, reference), "secondary danger");
+    remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
+    const actions = el("div", "stored-actions");
+    actions.append(el("code", "", `/点歌 ${reference}`), regenerate, remove);
+    entry.append(label, actions);
     list.append(entry);
   }
   if (!list.children.length) {
     list.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
   }
   $("stored-count").textContent = `${storedSongs.length} 首`;
+  setStoredBusy(storedBusy);
 }
 
 function readAudioBase64(file) {
@@ -471,14 +484,41 @@ function storedFields() {
   };
 }
 
-function storedAdded(song) {
+function storedAdded(song, replacing = false) {
   storedSongs = storedSongs.filter((entry) => entry.reference !== song.reference);
   storedSongs.push(song);
   storedSongs.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
-  $("stored-search").value = "";
+  if (!replacing) $("stored-search").value = "";
   renderStoredSongs();
   renderConnection();
-  storedStatus(`《${song.title}》已入库。`);
+  storedStatus(`《${song.title}》${replacing ? "已重新生成并替换歌库成品。" : "已入库。"}`);
+}
+
+function confirmStoredDelete(song, reference) {
+  const dialog = $("stored-delete-dialog");
+  $("stored-delete-message").textContent = `删除 ${reference}《${song.title}》及其音频文件？`;
+  dialog.returnValue = "cancel";
+  dialog.addEventListener("close", () => {
+    if (dialog.returnValue === "delete") deleteStoredSong(song);
+  }, { once: true });
+  dialog.showModal();
+}
+
+async function deleteStoredSong(song) {
+  if (storedBusy) return;
+  setStoredBusy(true);
+  storedStatus(`正在删除《${song.title}》…`);
+  try {
+    const result = await bridge.apiPost("library/delete", { reference: song.reference });
+    storedSongs = storedSongs.filter((entry) => entry.reference !== result.reference);
+    renderStoredSongs();
+    renderConnection();
+    storedStatus(`《${song.title}》已删除。`);
+  } catch (error) {
+    storedStatus(error.message || "删除失败。", true);
+  } finally {
+    setStoredBusy(false);
+  }
 }
 
 $("stored-search").addEventListener("input", renderStoredSongs);
@@ -517,7 +557,8 @@ $("stored-form").addEventListener("submit", async (event) => {
 function showStoredJob(job) {
   if (job?.status === "running") {
     setStoredBusy(true);
-    storedStatus(`FlowBee 正在生成${job.full_song ? "整首" : ""}《${job.title}》…`);
+    const action = job.replacing ? "重新生成" : "生成";
+    storedStatus(`FlowBee 正在${action}${job.full_song ? "整首" : ""}《${job.title}》…`);
     setTimeout(async () => {
       try {
         showStoredJob((await bridge.apiGet("library/progress")).job);
@@ -529,21 +570,28 @@ function showStoredJob(job) {
     return;
   }
   setStoredBusy(false);
-  if (job?.status === "succeeded") storedAdded(job.song);
-  if (job?.status === "failed") storedStatus(job.error, true);
+  if (job?.status === "succeeded") storedAdded(job.song, job.replacing);
+  if (job?.status === "failed") {
+    storedStatus(job.replacing ? `重新生成失败，已保留原音频。${job.error}` : job.error, true);
+  }
 }
 
-$("stored-generate").addEventListener("click", async () => {
-  const fields = storedFields();
-  if (!fields.title) { $("stored-title").reportValidity(); return; }
+async function startStoredGeneration(endpoint, fields) {
+  if (storedBusy) return;
   setStoredBusy(true);
   storedStatus("正在提交 FlowBee 任务…");
   try {
-    showStoredJob((await bridge.apiPost("library/generate", fields)).job);
+    showStoredJob((await bridge.apiPost(endpoint, fields)).job);
   } catch (error) {
     setStoredBusy(false);
     storedStatus(error.message || "提交失败。", true);
   }
+}
+
+$("stored-generate").addEventListener("click", () => {
+  const fields = storedFields();
+  if (!fields.title) { $("stored-title").reportValidity(); return; }
+  startStoredGeneration("library/generate", fields);
 });
 
 function testStatus(message, error = false) {

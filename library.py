@@ -1,4 +1,4 @@
-"""Persistent catalog of finished audio imported from outside AstrBot."""
+"""Persistent catalog of finished audio."""
 
 import asyncio
 import base64
@@ -213,6 +213,35 @@ class SongLibrary:
             return []
         return await asyncio.to_thread(self._read)
 
+    async def get(self, reference):
+        if isinstance(reference, str) and reference.startswith("#"):
+            if _ID.fullmatch(reference[1:]):
+                for song in await self.songs():
+                    if song.reference == reference:
+                        return song
+        raise SettingsError("歌库曲目不存在。", 404)
+
+    def _existing_directory(self, song):
+        target = song.path.parent
+        if (
+            target.resolve() != self.root.resolve() / song.id
+            or song.path.is_symlink()
+            or not song.path.is_file()
+        ):
+            raise SettingsError("歌库曲目不存在。", 404)
+        return target
+
+    def delete(self, song):
+        target = self._existing_directory(song)
+        # Remove the entry from the catalog in one move before cleaning up its files.
+        with tempfile.TemporaryDirectory(
+            dir=self.root, prefix=".delete-", ignore_cleanup_errors=True
+        ) as temp:
+            try:
+                target.rename(Path(temp) / song.id)
+            except FileNotFoundError:
+                raise SettingsError("歌库曲目不存在。", 404) from None
+
     def new_song(self, payload, *, full_song=False):
         fields = _metadata(payload)
         identity = [_key(field) for field in fields.values()]
@@ -239,19 +268,25 @@ class SongLibrary:
             raise SettingsError("上传的 MP3 最大为 10 MiB。", 413)
         return await self.save_mp3(song, audio)
 
-    async def save_mp3(self, song, audio, *, expected_seconds=None):
+    async def save_mp3(
+        self, song, audio, *, expected_seconds=None, replace_existing=False
+    ):
         if len(audio) > MAX_STORED_AUDIO_BYTES:
             raise SettingsError("歌库 MP3 最大为 50 MiB。", 413)
         target = song.path.parent
-        fields = song.public()
-        fields.pop("reference")
-        fields.pop("number")
         self.root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-") as temp:
             stage = Path(temp)
             mp3 = stage / "audio.mp3"
             mp3.write_bytes(audio)
             await media.validate_mp3(mp3, expected_seconds=expected_seconds)
+            if replace_existing:
+                self._existing_directory(song)
+                mp3.replace(song.path)
+                return song
+            fields = song.public()
+            fields.pop("reference")
+            fields.pop("number")
             try:
                 (song,) = await asyncio.to_thread(self._assign_numbers, [song])
             except sqlite3.Error as exc:

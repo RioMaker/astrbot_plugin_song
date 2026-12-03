@@ -264,6 +264,8 @@ async def test_page_requires_login(plugin):
     assert (await plugin.route("library/list")())["status"] == 401
     assert (await plugin.route("library/import")())["status"] == 401
     assert (await plugin.route("library/generate")())["status"] == 401
+    assert (await plugin.route("library/regenerate")())["status"] == 401
+    assert (await plugin.route("library/delete")())["status"] == 401
 
 
 async def test_state_hides_token(plugin):
@@ -712,6 +714,119 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     assert received[0][1]["url"] == "https://music.163.com/song?id=123"
     assert "test-flowbee-key" not in json.dumps(await plugin.route("state")())
     assert (await plugin.route("library/generate")())["status"] == 409
+
+
+async def test_library_regeneration_replaces_only_the_selected_audio(
+    plugin, monkeypatch
+):
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def generate(session, key, track, settings):
+        started.set()
+        await finish.wait()
+        assert (track.netease_id, track.voice) == ("123", "冰精")
+        assert settings.full_song and settings.instrumental_volume == -6
+        assert settings.backup_vocals_volume == -60
+        return plugin.main.flowbee.RenderedSong(
+            b"ID3new", track.title, track.artist, 240, 240
+        )
+
+    validate = AsyncMock()
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", validate)
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    monkeypatch.setattr(plugin.instance.singer, "session", AsyncMock())
+    monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
+    plugin.config.update(
+        full_song=False, flowbee_voice="其他音色", instrumental_volume=-6
+    )
+    catalog = plugin.instance.library
+    metadata = {
+        "title": "晴天",
+        "artist": "周杰伦",
+        "voice": "冰精",
+        "netease_id": "123",
+    }
+    clip = await catalog.save_mp3(catalog.new_song(metadata), b"ID3clip")
+    original = await catalog.save_mp3(
+        catalog.new_song(metadata, full_song=True), b"ID3old"
+    )
+
+    plugin.request.payload = {"reference": original.reference}
+    job = (await plugin.route("library/regenerate")())["job"]
+    assert job["status"] == "running" and job["replacing"] and job["full_song"]
+    await asyncio.wait_for(started.wait(), timeout=2)
+    try:
+        assert original.path.read_bytes() == b"ID3old"
+        assert (await plugin.route("library/regenerate")())["status"] == 409
+        assert (await plugin.route("library/delete")())["status"] == 409
+    finally:
+        finish.set()
+        await drain(plugin.instance)
+
+    state = await plugin.route("library/list")()
+    assert state["job"]["status"] == "succeeded"
+    assert state["job"]["song"] == original.public()
+    assert len(state["songs"]) == 2 and original.public() in state["songs"]
+    assert original.path.read_bytes() == b"ID3new"
+    assert clip.path.read_bytes() == b"ID3clip"
+    assert validate.await_args.kwargs == {"expected_seconds": 240}
+
+    assert await plugin.route("library/delete")() == {"reference": original.reference}
+    assert await plugin.route("library/list")() == {
+        "songs": [clip.public()],
+        "job": None,
+    }
+    assert not original.path.parent.exists()
+
+
+async def test_library_regeneration_keeps_old_audio_if_new_mp3_is_invalid(
+    plugin, monkeypatch
+):
+    async def validate(path, *, expected_seconds=None):
+        if path.read_bytes() != b"ID3fake":
+            raise plugin.main.media.MediaError("无法读取该 MP3")
+
+    async def generate(session, key, track, settings):
+        assert track.voice == "默认音色" and not settings.full_song
+        return plugin.main.flowbee.RenderedSong(b"invalid", track.title, "", 25)
+
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", validate)
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    monkeypatch.setattr(plugin.instance.singer, "session", AsyncMock())
+    monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
+    plugin.config.update(full_song=True, flowbee_voice="默认音色")
+    original = (await add_stored(plugin, voice=""))["song"]
+    track = await plugin.instance.library.get(original["reference"])
+
+    plugin.request.payload = {"reference": original["reference"]}
+    assert (await plugin.route("library/regenerate")())["job"]["status"] == "running"
+    await drain(plugin.instance)
+
+    state = await plugin.route("library/list")()
+    assert state["songs"] == [original]
+    assert state["job"]["status"] == "failed"
+    assert state["job"]["error"] == "无法读取该 MP3"
+    assert track.path.read_bytes() == b"ID3fake"
+
+
+async def test_library_delete_validates_reference_and_reserves_numbers(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    first = (await add_stored(plugin))["song"]
+    second = (await add_stored(plugin, title="另一首歌"))["song"]
+    plugin.request.payload = {"reference": "#../song_numbers.sqlite3"}
+    assert (await plugin.route("library/delete")())["status"] == 404
+    assert (await plugin.route("library/regenerate")())["status"] == 404
+
+    plugin.request.payload = {"reference": first["reference"]}
+    assert await plugin.route("library/delete")() == {"reference": first["reference"]}
+    assert (await plugin.route("library/delete")())["status"] == 404
+    assert (await plugin.route("library/list")())["songs"] == [second]
+    assert (await add_stored(plugin, title="新歌"))["song"]["number"] == 3
 
 
 async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkeypatch):

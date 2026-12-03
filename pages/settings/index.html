@@ -179,6 +179,16 @@
         <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、原唱或音色">
       </div>
       <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"></ul>
+      <dialog id="stored-delete-dialog" class="stored-dialog" aria-labelledby="stored-delete-title" aria-describedby="stored-delete-message">
+        <form method="dialog">
+          <h3 id="stored-delete-title">删除歌库歌曲</h3>
+          <p id="stored-delete-message"></p>
+          <div class="inline-actions end">
+            <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
+            <button class="secondary danger" type="submit" value="delete">确认删除</button>
+          </div>
+        </form>
+      </dialog>
     </section>
 
     <section class="panel test-panel">
