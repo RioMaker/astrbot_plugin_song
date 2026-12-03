@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock
 
+import pytest
 from astrbot_plugin_song import media, netease
 from astrbot_plugin_song.replicate_api import ascii_url, describe_failure
 from astrbot_plugin_song.settings import Settings, Voice
@@ -59,11 +60,14 @@ def test_failure_messages():
     assert "HTTP 404" in describe_failure("boom", logs)
 
 
+@pytest.mark.parametrize("by_link", [False, True])
 async def test_full_song_uploads_the_original_audio_without_trimming(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, by_link
 ):
     song = netease.Song("123", "晴天", "周杰伦", 270)
-    pick = AsyncMock(return_value=netease.Pick(song, 0, 270, False))
+    source = netease.Song(song.id, "网易云歌曲 123", "", 0) if by_link else song
+    pick = AsyncMock(return_value=netease.Pick(source, 0, 270, False))
+    detail = AsyncMock(return_value=song)
     trim = AsyncMock()
     validate_mp3 = AsyncMock()
 
@@ -80,6 +84,7 @@ async def test_full_song_uploads_the_original_audio_without_trimming(
 
     monkeypatch.setattr(netease, "pick", pick)
     monkeypatch.setattr(netease, "download", download_source)
+    monkeypatch.setattr(netease, "detail", detail)
     monkeypatch.setattr(media, "trim", trim)
     monkeypatch.setattr(media, "validate_mp3", validate_mp3)
     singer = Singer(tmp_path)
@@ -89,10 +94,20 @@ async def test_full_song_uploads_the_original_audio_without_trimming(
     singer.replicate.upload = upload
     singer.replicate.download = download_cover
 
+    query = song.url if by_link else song.title
     cover = await singer.sing(
-        Settings(full_song=True, replicate_api_token="fake"), song.title, VOICE
+        Settings(full_song=True, replicate_api_token="fake"), query, VOICE
     )
     assert cover.seconds == 270 and cover.path.read_bytes() == b"cover MP3"
+    assert (cover.title, cover.artist, cover.title_from_query) == (
+        "晴天",
+        "周杰伦",
+        False,
+    )
+    if by_link:
+        detail.assert_awaited_once_with(None, song.id)
+    else:
+        detail.assert_not_awaited()
     assert pick.await_args.kwargs["full_song"]
     trim.assert_not_awaited()
     assert [

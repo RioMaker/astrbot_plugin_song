@@ -14,6 +14,7 @@ from pathlib import Path
 import aiohttp
 
 SEARCH_URL = "https://music.163.com/api/search/get"
+DETAIL_URL = "https://music.163.com/api/song/detail/"
 PLAYER_URL = "https://music.163.com/api/song/enhance/player/url"
 LYRIC_URL = "https://music.163.com/api/song/lyric"
 HEADERS = {
@@ -122,23 +123,44 @@ async def search(session, query, limit=5):
     except (aiohttp.ClientError, ValueError, asyncio.TimeoutError) as exc:
         raise MusicError("网易云搜索暂时不可用，请稍后再试。") from exc
     result = payload.get("result") if isinstance(payload, dict) else None
-    songs = result.get("songs") if isinstance(result, dict) else None
+    return _parse_songs(result.get("songs") if isinstance(result, dict) else None)
+
+
+async def detail(session, song_id: str) -> Song | None:
+    """Look up the exact recording without failing a completed cover."""
+    try:
+        number = int(song_id)
+        song_id = str(number)
+        params = {"id": song_id, "ids": json.dumps([number])}
+        payload = await asyncio.wait_for(_json(session, DETAIL_URL, params), timeout=5)
+    except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
+        return None
+    rows = payload.get("songs") if isinstance(payload, dict) else None
+    return next((song for song in _parse_songs(rows) if song.id == song_id), None)
+
+
+def _parse_songs(rows):
     found = []
-    for item in songs if isinstance(songs, list) else []:
-        if not isinstance(item, dict) or not item.get("id") or not item.get("name"):
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict) or not item.get("id"):
             continue
-        artists = item.get("artists") or item.get("ar") or []
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        artists = item.get("artists") or item.get("ar")
         artist = "/".join(
-            str(a["name"]) for a in artists if isinstance(a, dict) and a.get("name")
+            str(a["name"])
+            for a in (artists if isinstance(artists, list) else [])
+            if isinstance(a, dict) and a.get("name")
         )
         duration = item.get("duration") or item.get("dt") or 0
         found.append(
             Song(
                 id=str(item["id"]),
-                title=str(item["name"]).strip(),
+                title=name.strip(),
                 artist=artist,
                 duration=int(duration) // 1000
-                if isinstance(duration, (int, float))
+                if isinstance(duration, (int, float)) and math.isfinite(duration)
                 else 0,
             )
         )

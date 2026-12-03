@@ -4,7 +4,7 @@ import asyncio
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import aiohttp
@@ -133,6 +133,15 @@ class Singer:
                 cover = await self._sing_replicate(
                     session, token, settings, query, voice, mix, target
                 )
+            if cover.title_from_query and cover.netease_id:
+                song = await netease.detail(session, cover.netease_id)
+                if song:
+                    cover = replace(
+                        cover,
+                        title=song.title,
+                        artist=cover.artist or song.artist,
+                        title_from_query=False,
+                    )
         except (
             netease.MusicError,
             media.MediaError,

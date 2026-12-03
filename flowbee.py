@@ -267,10 +267,11 @@ async def generate(session, token, song, settings, mix=None):
     except aiohttp.ClientError as exc:
         raise FlowBeeError("与 FlowBee 的连接中断，请先确认任务状态。") from exc
     title = result.get("title")
+    title = title.strip() if isinstance(title, str) else ""
     seconds = result.get("duration_seconds")
     return RenderedSong(
         audio=audio,
-        title=str(title or song.title),
+        title=title or song.title,
         artist=str(result.get("artist") or song.artist),
         seconds=seconds
         if type(seconds) is int and seconds > 0
