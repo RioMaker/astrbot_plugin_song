@@ -7,6 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from astrbot_plugin_song import flowbee
 from astrbot_plugin_song.settings import Settings
+from conftest import LONG_FLOWBEE_VOICE
 
 
 async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
@@ -20,7 +21,7 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
         assert (body["model"], body["song"], body["voice"]) == (
             "sing-song",
             "晴天",
-            "cirno",
+            LONG_FLOWBEE_VOICE,
         )
         assert body["instrumental_volume"] == -6
         return web.json_response({"id": "job_1", "status": "queued"})
@@ -53,7 +54,7 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
         cover = await flowbee.generate(
             session,
             "fake-key",
-            flowbee.SongQuery("晴天", "cirno"),
+            flowbee.SongQuery("晴天", LONG_FLOWBEE_VOICE),
             Settings(),
             {"instrumental_volume": -6},
         )
@@ -62,21 +63,29 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
     assert (cover.title, cover.artist, cover.seconds) == ("晴天", "周杰伦", 24)
 
 
-async def test_flowbee_reports_failure_without_resubmitting(monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "error_text"),
+    [(503, "HTTP 503"), (400, LONG_FLOWBEE_VOICE[:40])],
+)
+async def test_flowbee_reports_failure_without_resubmitting(
+    monkeypatch, status, error_text
+):
     calls = 0
+    truncated_voice = LONG_FLOWBEE_VOICE[:40]
 
     async def submit(request):
         nonlocal calls
         calls += 1
-        return web.json_response({}, status=503)
+        assert (await request.json())["voice"] == truncated_voice
+        return web.json_response({"detail": "unknown voice"}, status=status)
 
     app = web.Application()
     app.router.add_post("/jobs", submit)
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         monkeypatch.setattr(flowbee, "JOBS_URL", str(server.make_url("/jobs")))
-        with pytest.raises(flowbee.FlowBeeError, match="HTTP 503"):
+        with pytest.raises(flowbee.FlowBeeError, match=error_text):
             await flowbee.generate(
-                session, "fake-key", flowbee.SongQuery("晴天", ""), Settings()
+                session, "fake-key", flowbee.SongQuery("晴天", truncated_voice), Settings()
             )
     assert calls == 1
 

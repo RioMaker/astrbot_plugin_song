@@ -6,11 +6,12 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
 FLOWBEE_VOICE_PLAZA = "https://voice-models.flowbee.top"
+FLOWBEE_VOICE_MAX_LENGTH = 128
 GENERATION_PROVIDERS = {"flowbee": "FlowBee", "replicate": "Replicate"}
 VOICE_TEMPLATE = "voice"
 MAX_VOICES = 100
@@ -183,7 +184,7 @@ def _https(value, label, required=False):
 
 
 def validate_flowbee_voice(value):
-    return _text(value, "FlowBee 音色名", 40)
+    return _text(value, "FlowBee 音色名", FLOWBEE_VOICE_MAX_LENGTH)
 
 
 def _number(value, label, minimum, maximum, integer=True):

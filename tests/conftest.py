@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import pytest
 
 TOKEN = "r8_test-not-a-real-token"
+LONG_FLOWBEE_VOICE = "misaki-suzuhara-angelic-layer-500epochs-japanese"
 
 
 def voice_item(name="xue", **overrides):
@@ -94,6 +95,7 @@ class Context:
 class Request:
     username = "admin"
     payload = None
+    query = {}
 
     async def json(self, default=None):
         return self.payload

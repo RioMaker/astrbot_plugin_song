@@ -40,14 +40,14 @@
             <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
           </div>
           <p id="provider-help" class="help">歌库未命中时的在线翻唱和面板试唱使用已保存的平台。</p>
-          <div id="flowbee-fields" hidden>
+          <div>
             <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
             <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
-            <p class="help">在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
+            <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
             <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
             <label class="label" for="flowbee-voice">FlowBee 默认音色名（可选）</label>
-            <input id="flowbee-voice" type="text" maxlength="40" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
-            <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制音色名。</p>
+            <input id="flowbee-voice" type="text" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
+            <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制完整音色名，点歌和歌库预生成都可按次覆盖。</p>
           </div>
           <div id="replicate-fields" hidden>
             <label class="label" for="token">Replicate API Token <span id="key-state" class="small-status"></span></label>
@@ -132,7 +132,13 @@
           <div id="voice-list" class="voice-list"></div>
         </section>
       </fieldset>
-      <div class="save-bar"><span id="save-state" class="small-status">正在读取设置…</span><button id="save" class="primary" type="submit" disabled>保存全部设置</button></div>
+      <div class="save-bar">
+        <span id="save-state" class="small-status" role="status">正在读取设置…</span>
+        <div class="save-actions">
+          <button id="reload-settings" class="secondary" type="button" disabled>重新读取</button>
+          <button id="save" class="primary" type="submit" disabled>保存全部设置</button>
+        </div>
+      </div>
     </form>
 
     <section class="panel stored-panel">
@@ -141,7 +147,7 @@
         <div class="grid three">
           <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
           <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
-          <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text" maxlength="40"></div>
+          <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text"></div>
         </div>
         <div class="grid stored-fields">
           <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
@@ -164,7 +170,7 @@
       <div class="section-head"><div><span class="step">06</span><h3>试唱</h3></div><span id="test-platform" class="small-status"></span></div>
       <div class="grid test-grid">
         <div id="test-replicate-field" hidden><label class="label" for="test-voice">音色</label><select id="test-voice"></select></div>
-        <div id="test-flowbee-field" hidden><label class="label" for="test-flowbee-voice">FlowBee 音色名（可选）</label><input id="test-flowbee-voice" type="text" maxlength="40" spellcheck="false"></div>
+        <div id="test-flowbee-field" hidden><label class="label" for="test-flowbee-voice">FlowBee 音色名（可选）</label><input id="test-flowbee-voice" type="text" spellcheck="false"></div>
         <div><label class="label" for="test-song">歌名</label><input id="test-song" type="text" maxlength="80" placeholder="如 晴天 周杰伦"></div>
         <div class="test-button"><button id="test-start" class="primary" type="button" disabled>▶ 生成试唱</button></div>
       </div>

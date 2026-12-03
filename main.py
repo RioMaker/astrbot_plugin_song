@@ -556,6 +556,9 @@ class SongPlugin(Star):
         }
 
     async def page_state(self):
+        revision = self._revision()
+        if request.query.get("revision") == revision:
+            return {"revision": revision}
         return await self._state()
 
     async def page_library_list(self):

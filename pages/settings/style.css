@@ -59,7 +59,8 @@ textarea{resize:vertical;font-family:ui-monospace,Consolas,monospace}
 .voice-desc{margin:0;font-size:12px;overflow-wrap:anywhere}
 .voice-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:auto}
 audio{width:100%;height:36px}
-.save-bar{position:sticky;bottom:0;display:flex;align-items:center;justify-content:space-between;gap:12px;margin:18px 0;padding:14px 18px;border:1px solid var(--line);border-radius:14px;background:color-mix(in srgb,var(--panel) 92%,transparent);backdrop-filter:blur(6px)}
+.save-bar{position:sticky;bottom:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:18px 0;padding:14px 18px;border:1px solid var(--line);border-radius:14px;background:color-mix(in srgb,var(--panel) 92%,transparent);backdrop-filter:blur(6px)}
+.save-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
 .test-grid{grid-template-columns:200px 1fr auto;align-items:end}
 #test-player-area{display:flex;align-items:center;gap:12px;margin-top:12px}
 #test-download{font-size:12px;white-space:nowrap}

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import media
 from .netease import song_id_from_url
-from .settings import SettingsError
+from .settings import FLOWBEE_VOICE_MAX_LENGTH, SettingsError
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
@@ -32,7 +32,7 @@ def _metadata(data):
     for key, label, limit in (
         ("title", "歌名", 80),
         ("artist", "原唱", 80),
-        ("voice", "音色", 40),
+        ("voice", "音色", FLOWBEE_VOICE_MAX_LENGTH),
         ("netease_id", "网易云歌曲链接或 ID", 300),
     ):
         raw = data.get(key, "")

@@ -3,7 +3,7 @@ import base64
 import json
 from unittest.mock import AsyncMock
 
-from conftest import TOKEN, Event, File, Plain, Record
+from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, File, Plain, Record
 
 
 async def collect(generator):
@@ -135,20 +135,30 @@ async def test_state_hides_token(plugin):
 
 async def test_save_round_trip_and_stale_revision(plugin):
     state = await plugin.route("state")()
+    plugin.request.query = {"revision": state["revision"]}
+    assert await plugin.route("state")() == {"revision": state["revision"]}
+
+    # AstrBot's gear form saves to the same config the Page reads.
+    plugin.config.update(flowbee_voice=LONG_FLOWBEE_VOICE, clip_duration=40)
+    plugin.config.save_config()
+    external = await plugin.route("state")()
+    assert external["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
+    assert external["settings"]["clip_duration"] == 40
     changes = {
         "allowed_group_ids": ["123", 456],
         "clip_duration": 30,
         "replicate_api_token": "",
     }
     plugin.request.payload = {"revision": state["revision"], "changes": changes}
+    assert (await plugin.route("settings/save")())["status"] == 409
+    assert plugin.config["clip_duration"] == 40
+
+    plugin.request.payload["revision"] = external["revision"]
     saved = await plugin.route("settings/save")()
     assert saved["settings"]["allowed_group_ids"] == ["123", "456"]
+    assert saved["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
+    assert plugin.config.saved["clip_duration"] == 30
     assert plugin.config.saved["replicate_api_token"] == TOKEN
-    plugin.request.payload = {
-        "revision": state["revision"],
-        "changes": {"clip_duration": 40},
-    }
-    assert (await plugin.route("settings/save")())["status"] == 409
 
 
 async def test_save_rejects_bad_input_and_clears_token(plugin):
@@ -282,20 +292,20 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     patch(music, "search", search)
 
     plugin.config.update(generation_provider="flowbee", voices=[])
-    event = Event("/点歌 晴天 周杰伦 | cirno 伴奏-6")
+    event = Event(f"/点歌 晴天 周杰伦 | {LONG_FLOWBEE_VOICE} 伴奏-6")
     assert "FlowBee API Key" in (await collect(plugin.instance.command_sing(event)))[0]
     render.assert_not_called()
 
     plugin.config["flowbee_api_key"] = "fake-flowbee"
     replies = await collect(plugin.instance.command_sing(event))
-    assert "FlowBee" in replies[0] and "cirno" in replies[0]
+    assert "FlowBee" in replies[0] and LONG_FLOWBEE_VOICE in replies[0]
     await drain(plugin.instance)
     assert isinstance(event.sent[-1], Record)
     _, headers, payload = render.await_args.args
     assert headers["Authorization"] == "Bearer fake-flowbee"
     assert (payload["song"], payload["voice"], payload["instrumental_volume"]) == (
         "晴天 周杰伦",
-        "cirno",
+        LONG_FLOWBEE_VOICE,
         -6,
     )
 
@@ -316,6 +326,13 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     assert "voice" not in render.await_args.args[-1]
     audio = await plugin.route("test/<job_id>/audio")(job_id=job["id"])
     assert base64.b64decode(audio["audio_base64"]) == b"ID3fake"
+
+    alternate = f"{LONG_FLOWBEE_VOICE}-2"
+    plugin.request.payload = {"song": "晴天", "voice": alternate}
+    job = await plugin.route("test/start")()
+    assert job["voice"] == alternate
+    await drain(plugin.instance)
+    assert render.await_args.args[-1]["voice"] == alternate
 
 
 async def test_library_replays_the_import_without_an_online_token(plugin, monkeypatch):
@@ -416,7 +433,10 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
     plugin.config.update(
-        library_only=True, flowbee_voice="cirno", clip_start=0, clip_duration=180
+        library_only=True,
+        flowbee_voice=LONG_FLOWBEE_VOICE,
+        clip_start=0,
+        clip_duration=180,
     )
     plugin.request.payload = {"title": "晴天", "netease_id": "123"}
     assert (await plugin.route("library/generate")())["job"]["status"] == "running"
@@ -429,7 +449,8 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     catalog = await plugin.route("library/list")()
     assert catalog["job"]["status"] == "succeeded"
     assert catalog["songs"] == [catalog["job"]["song"]]
-    assert catalog["songs"][0]["voice"] == "cirno"
+    assert catalog["songs"][0]["voice"] == LONG_FLOWBEE_VOICE
+    assert received[0][1]["voice"] == LONG_FLOWBEE_VOICE
     assert received[0][1]["model"] == "sing-song"
     assert received[0][1]["duration"] == 180
     assert received[0][1]["url"] == "https://music.163.com/song?id=123"

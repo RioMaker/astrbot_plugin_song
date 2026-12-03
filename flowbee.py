@@ -82,7 +82,11 @@ async def _json_request(session, method, url, headers, **kwargs):
         if response.status == 400 and url == JOBS_URL:
             detail = await response.content.read(4096)
             if b"unknown voice" in detail.lower():
-                raise FlowBeeError("FlowBee 找不到该音色，请到音色广场核对音色名。")
+                voice = kwargs.get("json", {}).get("voice")
+                requested = f"「{voice}」" if voice else ""
+                raise FlowBeeError(
+                    f"FlowBee 找不到音色{requested}，请从音色广场复制完整音色名。"
+                )
         if not 200 <= response.status < 300:
             operation = "提交" if method == "POST" else "查询"
             raise FlowBeeError(f"FlowBee {operation}返回 HTTP {response.status}。")

@@ -11,6 +11,8 @@ let busy = false;
 let storedBusy = false;
 let testBusy = false;
 let dirty = false;
+let stale = false;
+let refreshPending = false;
 let editing = -1;
 let testURL = null;
 
@@ -31,14 +33,25 @@ function button(text, onClick, cls = "secondary") {
   node.addEventListener("click", onClick);
   return node;
 }
+function hasSettingsDraft() {
+  return dirty || !$("voice-editor").hidden;
+}
+function updateSaveState() {
+  const hasDraft = hasSettingsDraft();
+  $("save-state").textContent = stale
+    ? "插件设置已在别处更新，请重新读取"
+    : hasDraft ? "有未保存的修改" : "设置已同步";
+  $("reload-settings").textContent = hasDraft ? "放弃修改并重新读取" : "重新读取";
+}
 function markDirty() {
   dirty = true;
-  $("save-state").textContent = "有未保存的修改";
+  updateSaveState();
 }
 function setBusy(value) {
   busy = value;
   $("fields").disabled = value || !state;
   $("save").disabled = value || !state;
+  $("reload-settings").disabled = value || !state;
 }
 function groupList() {
   return $("groups").value.split(/[\s,，;；]+/).filter(Boolean);
@@ -152,12 +165,14 @@ function openEditor(index) {
   $("v-enabled").checked = v.enabled;
   $("editor-title").textContent = index >= 0 ? `编辑音色 · ${v.label}` : "添加音色";
   $("voice-editor").hidden = false;
+  updateSaveState();
   $("v-name").focus();
 }
 function closeEditor() {
   editing = -1;
   for (const [id] of EDITOR) $(id).value = "";
   $("voice-editor").hidden = true;
+  updateSaveState();
 }
 function applyEditor() {
   const v = { __template_key: "voice" };
@@ -208,7 +223,6 @@ function renderSingingRange() {
 }
 function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
-  $("flowbee-fields").hidden = !useFlowBee;
   $("replicate-fields").hidden = useFlowBee;
   $("model").disabled = useFlowBee;
   $("library").hidden = useFlowBee;
@@ -252,6 +266,8 @@ function render(next) {
   $("stored-voice").placeholder = s.flowbee_voice ? `预生成默认使用 ${s.flowbee_voice}` : "";
   setStoredBusy(storedBusy);
   voices = s.voices.map((v) => ({ ...v }));
+  dirty = false;
+  stale = false;
   closeEditor();
   renderLibrary(s.default_voice);
   renderTestVoices();
@@ -260,9 +276,34 @@ function render(next) {
   renderConnection();
   renderWarnings();
   updateGroupCount();
-  dirty = false;
-  $("save-state").textContent = "设置已同步";
   setBusy(false);
+}
+async function refreshSettings(discardDraft = false) {
+  if (!state || busy || (!discardDraft && (document.hidden || refreshPending))) return;
+  const previous = state;
+  if (discardDraft) setBusy(true);
+  else refreshPending = true;
+  try {
+    if (discardDraft) {
+      render(await bridge.apiGet("state"));
+      notice("");
+      return;
+    }
+    const next = await bridge.apiGet("state", { revision: previous.revision });
+    if (busy || state !== previous) return;
+    const changed = next.revision !== previous.revision;
+    if (changed && !hasSettingsDraft()) render(next);
+    else if (stale !== changed) {
+      stale = changed;
+      updateSaveState();
+    }
+  } catch (error) {
+    // AstrBot briefly removes the routes when it reloads a plugin.
+    if (discardDraft) notice(error.message || "无法重新读取设置，请重试。", true);
+  } finally {
+    if (discardDraft) setBusy(false);
+    else refreshPending = false;
+  }
 }
 function renderConnection() {
   const s = state.settings;
@@ -289,13 +330,12 @@ function changes() {
     allow_user_mix: $("allow-user-mix").checked,
     allowed_group_ids: groupList(),
     generation_provider: $("generation-provider").value,
+    flowbee_api_key: $("flowbee-key").value.trim(),
+    flowbee_voice: $("flowbee-voice").value.trim(),
     full_song: $("singing-range").value === "full",
     pitch_mode: $("pitch-mode").value,
   };
-  if (result.generation_provider === "flowbee") {
-    result.flowbee_api_key = $("flowbee-key").value.trim();
-    result.flowbee_voice = $("flowbee-voice").value.trim();
-  } else {
+  if (result.generation_provider === "replicate") {
     result.replicate_api_token = $("token").value.trim();
     result.replicate_model = $("model").value.trim();
     result.replicate_model_version = $("model-version").value.trim();
@@ -326,6 +366,7 @@ $("voice-editor").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); applyEditor(); }
   if (event.key === "Escape") closeEditor();
 });
+$("reload-settings").addEventListener("click", () => refreshSettings(true));
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy || !state) return;
@@ -340,7 +381,7 @@ $("settings-form").addEventListener("submit", async (event) => {
     revision: state.revision,
     changes: updated,
     clear_token: !useFlowBee && $("clear-token").checked,
-    clear_flowbee_key: useFlowBee && $("clear-flowbee-key").checked,
+    clear_flowbee_key: $("clear-flowbee-key").checked,
   };
   setBusy(true);
   $("save").textContent = "保存中…";
@@ -560,6 +601,9 @@ async function initialize() {
   if (!bridge) throw new Error("请从 AstrBot 管理面板的插件详情中打开本页面。");
   await bridge.ready();
   render(await bridge.apiGet("state"));
+  window.addEventListener("focus", () => refreshSettings());
+  document.addEventListener("visibilitychange", () => refreshSettings());
+  setInterval(refreshSettings, 5000);
   try {
     const catalog = await bridge.apiGet("library/list");
     storedSongs = catalog.songs;
