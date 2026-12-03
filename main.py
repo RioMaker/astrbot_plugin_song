@@ -126,6 +126,7 @@ class SongPlugin(Star):
             ("library/import", self.page_library_import, "POST"),
             ("library/generate", self.page_library_generate, "POST"),
             ("library/regenerate", self.page_library_regenerate, "POST"),
+            ("library/remark", self.page_library_remark, "POST"),
             ("library/default", self.page_library_default, "POST"),
             ("library/delete", self.page_library_delete, "POST"),
             ("library/progress", self.page_library_progress, "GET"),
@@ -346,7 +347,9 @@ class SongPlugin(Star):
                 query = f"https://music.163.com/song?id={clip.netease_id}"
             elif not clip.title_from_query or library.is_reference(song):
                 query = f"{clip.title} {clip.artist}".strip()
-            if library.is_reference(song):
+            elif clip.remark and library.text_key(song) != clip.query:
+                query = clip.query or clip.title
+            if library.is_reference(song) or clip.remark:
                 alias = clip.query or query
         voice_label = (
             voice if settings.generation_provider == "flowbee" else voice.label
@@ -444,7 +447,7 @@ class SongPlugin(Star):
                 settings,
                 mix,
             )
-            whole = await self._save_cover(entry, cover.path)
+            stored = await self._save_cover(entry, cover.path, clip)
             await self.usage.commit(ticket)
         except SingError as exc:
             if not include_voice:
@@ -461,23 +464,24 @@ class SongPlugin(Star):
         if error:
             playback = None
             async with self._library_lock:
-                if clip and not clip.path.is_file():
+                if clip:
                     try:
                         clip = await self.library.get(clip.reference)
                     except SettingsError:
                         clip = None
                 if clip:
-                    playback = self._schedule_playback(
-                        event, clip, before=f"{error}\n先播放已保存的片段。"
-                    )
+                    before = f"{error}\n先播放已保存的片段。"
+                    if clip.remark:
+                        before += f"\n{clip.label(include_voice=include_voice)}"
+                    playback = self._schedule_playback(event, clip, before=before)
             if playback:
                 await playback
             else:
                 await self._send_text(event, error)
             return
-        title = cover.title
+        title = stored.remark or cover.title
         track = f"《{title}》"
-        if event.get_group_id() and cover.title_from_query:
+        if event.get_group_id() and cover.title_from_query and not stored.remark:
             title = track = "点播歌曲"
         if cover.artist:
             track += f" — {cover.artist}"
@@ -499,20 +503,36 @@ class SongPlugin(Star):
         )
         await self._send_text(event, message)
         await self._send_audio(event, cover.path)
-        if whole:
-            await self._cleanup_clips(whole)
+        if entry.full_song:
+            await self._cleanup_clips(stored)
 
-    async def _save_cover(self, entry, path):
+    async def _save_cover(self, entry, path, clip):
         async with self._library_lock:
             songs = await self.library.songs()
             for song in songs:
                 if library.same_version(song, entry) and (
                     song.full_song or not entry.full_song and song.generated_clip
                 ):
-                    return song if entry.full_song else None
-            stored = await self.library.save_generated(entry, path)
-            self._catalog_revision = uuid.uuid4().hex
-            return stored if stored.full_song else None
+                    stored = song
+                    break
+            else:
+                stored = await self.library.save_generated(entry, path)
+                self._catalog_revision = uuid.uuid4().hex
+            if clip and not stored.remark:
+                # An upgrade can add a source ID to a clip that only had metadata.
+                for song in songs:
+                    if (
+                        song.id == clip.id
+                        and song.remark
+                        and library.same_version(song, stored)
+                    ):
+                        remark = await asyncio.to_thread(
+                            self.library.set_remark, stored, song.remark
+                        )
+                        stored = replace(stored, remark=remark)
+                        self._catalog_revision = uuid.uuid4().hex
+                        break
+            return stored
 
     async def _cleanup_clips(self, whole):
         while True:
@@ -664,7 +684,7 @@ class SongPlugin(Star):
         群聊回复只介绍歌曲、原唱和点播状态。
 
         Args:
-            song(string): 歌名，可带原唱名，也可传歌库编号或用户确认过的网易云链接。
+            song(string): 歌名或歌库备注，可带原唱名，也可传歌库编号或用户确认过的网易云链接。
             voice(string): 可选演唱配置，可在私聊调用 list_sing_voices 查询；留空使用默认值。
             instrumental_volume(number): 伴奏增益 dB，-60～12；仅当用户明确要伴奏时传 0，否则不传（纯人声）。
             backup_vocals_volume(number): 和声增益 dB，-60～12；仅当用户明确要和声时传 0。
@@ -693,7 +713,7 @@ class SongPlugin(Star):
         """搜索歌曲候选，用于用户觉得唱的不是这首、需要重新确认时（不生成音频）。
 
         Args:
-            song(string): 用户说的歌名。
+            song(string): 用户说的歌名或歌库备注。
             limit(number): 候选数量，1～5，默认 3。
         """
         settings = self._session_settings(event)
@@ -745,7 +765,7 @@ class SongPlugin(Star):
         """列出可以立即播放的歌库成品，把 reference 交给 sing_song 点播。
 
         Args:
-            keyword(string): 可选关键词，匹配歌名或原唱；私聊也可按演唱配置搜索。
+            keyword(string): 可选关键词，匹配歌名、备注或原唱；私聊也可按演唱配置搜索。
             page(number): 页码，从 1 开始。
         """
         if self._session_settings(event) is None:
@@ -1025,6 +1045,16 @@ class SongPlugin(Star):
                     payload.get("version_name", previous.version_name),
                 )
             return self._start_library_job(song, settings, previous=previous)
+
+    async def page_library_remark(self):
+        payload = await self._body()
+        async with self._library_lock:
+            song = await self.library.get(payload.get("reference"))
+            remark = await asyncio.to_thread(
+                self.library.set_remark, song, payload.get("remark")
+            )
+            self._catalog_revision = uuid.uuid4().hex
+        return {"recording": song.recording_key, "remark": remark}
 
     async def page_library_default(self):
         payload = await self._body()

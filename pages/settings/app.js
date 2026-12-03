@@ -600,8 +600,8 @@ function storedNumber(song) {
   return song.number == null ? song.reference : `#${song.number}`;
 }
 
-function recordingTitle(song) {
-  return song.artist ? `${song.title} — ${song.artist}` : song.title;
+function recordingTitle(song, title = song.title) {
+  return song.artist ? `${title} — ${song.artist}` : title;
 }
 
 function formatAudioSize(bytes) {
@@ -675,7 +675,7 @@ function renderStoredSongs() {
   const content = document.createDocumentFragment();
   for (const versions of recordings.values()) {
     if (query && !versions.some((song) => [
-      song.title, song.artist, song.netease_id, song.voice, song.version_name, storedNumber(song), song.reference,
+      song.title, song.original_title, song.artist, song.netease_id, song.voice, song.version_name, storedNumber(song), song.reference,
     ].join(" ").toLowerCase().includes(query))) continue;
     const seed = versions.find((song) => song.is_default) || versions[0];
     const recording = el("li", "stored-recording");
@@ -683,9 +683,13 @@ function renderStoredSongs() {
     const identity = el("div");
     identity.append(el("h4", "", recordingTitle(seed)));
     if (seed.netease_id) identity.append(el("span", "muted", `网易云 ${seed.netease_id}`));
+    const actions = el("div", "stored-actions");
+    const remark = button("编辑备注", () => openStoredRemark(seed));
+    remark.setAttribute("aria-label", `编辑《${seed.title}》的备注`);
     const add = button("生成新版本", () => openVersionDialog({ reference: seed.reference }, seed));
     add.setAttribute("aria-label", `为《${seed.title}》生成新版本`);
-    header.append(identity, add);
+    actions.append(remark, add);
+    header.append(identity, actions);
     const listVersions = el("ul", "stored-versions");
     listVersions.append(...versions.map(storedVersionRow));
     recording.append(header, listVersions);
@@ -731,6 +735,50 @@ function storedAdded(song) {
   const detail = song.version_name ? ` · ${song.version_name}` : "";
   storedStatus(`《${song.title}》${detail} ${storedNumber(song)} 已入库。`);
 }
+
+function openStoredRemark(song) {
+  if (storedBusy) return;
+  const dialog = $("stored-remark-dialog");
+  dialog.dataset.reference = song.reference;
+  $("stored-remark-song").textContent = `原曲 ${recordingTitle(song, song.original_title)}`;
+  $("stored-remark-input").value = song.remark;
+  $("stored-remark-status").hidden = true;
+  dialog.showModal();
+}
+
+$("stored-remark-cancel").addEventListener("click", () => $("stored-remark-dialog").close());
+$("stored-remark-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (storedBusy) return;
+  const dialog = $("stored-remark-dialog");
+  const input = $("stored-remark-input");
+  const status = $("stored-remark-status");
+  const save = $("stored-remark-save");
+  setStoredBusy(true);
+  save.disabled = true;
+  input.readOnly = true;
+  status.hidden = true;
+  try {
+    const { recording, remark } = await bridge.apiPost("library/remark", {
+      reference: dialog.dataset.reference, remark: input.value,
+    });
+    storedSongs = storedSongs.map((entry) => entry.recording === recording
+      ? { ...entry, title: remark || entry.original_title, remark } : entry);
+    dialog.close();
+    renderCatalog();
+    storedStatus(remark ? "备注已保存。" : "备注已清空，已恢复原曲名。");
+  } catch (error) {
+    const message = error.message || "保存备注失败。";
+    status.textContent = message;
+    status.classList.add("error");
+    status.hidden = false;
+    if (!dialog.open) storedStatus(message, true);
+  } finally {
+    input.readOnly = false;
+    save.disabled = false;
+    setStoredBusy(false);
+  }
+});
 
 function confirmStoredDelete(song) {
   const dialog = $("stored-delete-dialog");

@@ -30,6 +30,7 @@ from .settings import (
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
 VERSION_NAME_MAX_LENGTH = 40
+SONG_REMARK_MAX_LENGTH = 80
 VERSION_PARAMETERS = (
     "full_song",
     "clip_start",
@@ -51,6 +52,10 @@ _GENERATED_ORIGINS = {"online", "preload"}
 _CREATE_NETEASE_TITLES = (
     "CREATE TABLE IF NOT EXISTS netease_titles ("
     "netease_id TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL)"
+)
+_CREATE_SONG_REMARKS = (
+    "CREATE TABLE IF NOT EXISTS song_remarks ("
+    "recording_key TEXT PRIMARY KEY, remark TEXT NOT NULL)"
 )
 
 
@@ -141,6 +146,7 @@ class StoredSong:
     is_default: bool = False
     managed: bool = False
     size_bytes: int = 0
+    remark: str = ""
 
     @property
     def recording_key(self):
@@ -203,11 +209,13 @@ class StoredSong:
         )
 
     def display_title(self, *, include_voice=True):
-        return "点播歌曲" if self.title_from_query and not include_voice else self.title
+        return self.remark or (
+            "点播歌曲" if self.title_from_query and not include_voice else self.title
+        )
 
     @property
     def catalog_title(self):
-        return "歌名待确认" if self.title_from_query else self.title
+        return self.remark or ("歌名待确认" if self.title_from_query else self.title)
 
     def label(self, *, include_voice=True):
         artist = f" — {self.artist}" if self.artist else ""
@@ -234,6 +242,8 @@ class StoredSong:
     def dashboard(self):
         return {
             **self.public(),
+            "original_title": self.title,
+            "remark": self.remark,
             "recording": self.recording_key,
             "size_bytes": self.size_bytes,
             "is_default": self.is_default,
@@ -261,6 +271,7 @@ def search(songs, keyword, *, include_voice=True):
             f"{song.title} {song.artist} {song.voice if include_voice else ''} "
             f"{song.reference}"
         )
+        or key in text_key(f"{song.remark} {song.artist}")
     ]
 
 
@@ -279,13 +290,17 @@ def matches(songs, query, *, voices=(), default_voices=(), mix_key=""):
         candidates = [
             song
             for song in songs
-            if key
-            in {
-                text_key(song.title),
-                text_key(f"{song.title} {song.artist}"),
-                text_key(f"{song.artist} {song.title}"),
-                song.query,
-            }
+            if key == song.query
+            or any(
+                key
+                in (
+                    text_key(title),
+                    text_key(f"{title} {song.artist}"),
+                    text_key(f"{song.artist} {title}"),
+                )
+                for title in (song.title, song.remark)
+                if title
+            )
         ]
     defaults = {}
     if not (reference or voices or mix_key):
@@ -460,6 +475,8 @@ class SongLibrary:
             defaults = dict(
                 db.execute("SELECT recording_key, song_id FROM song_defaults")
             )
+            db.execute(_CREATE_SONG_REMARKS)
+            remarks = dict(db.execute("SELECT recording_key, remark FROM song_remarks"))
             titles = {}
             if any(song.title_from_query and song.netease_id for song in songs):
                 db.execute(_CREATE_NETEASE_TITLES)
@@ -479,11 +496,13 @@ class SongLibrary:
                     artist=song.artist or artist,
                     title_from_query=False,
                 )
+            recording_key = song.recording_key
             numbered.append(
                 replace(
                     song,
                     number=numbers[song.id],
-                    is_default=defaults.get(song.recording_key) == song.id,
+                    is_default=defaults.get(recording_key) == song.id,
+                    remark=remarks.get(recording_key, ""),
                 )
             )
         return numbered
@@ -517,6 +536,30 @@ class SongLibrary:
                     if song.reference == reference:
                         return song
         raise SettingsError("歌库曲目不存在。", 404)
+
+    def set_remark(self, song, remark):
+        if not isinstance(remark, str):
+            raise SettingsError("备注必须为文本。")
+        remark = remark.strip()
+        if len(remark) > SONG_REMARK_MAX_LENGTH or _CONTROL.search(remark):
+            raise SettingsError(
+                f"备注须为不超过 {SONG_REMARK_MAX_LENGTH} 字的单行文本。"
+            )
+        self._existing_directory(song)
+        with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
+            db.execute(_CREATE_SONG_REMARKS)
+            if remark:
+                db.execute(
+                    "INSERT INTO song_remarks (recording_key, remark) VALUES (?, ?) "
+                    "ON CONFLICT(recording_key) DO UPDATE SET remark = excluded.remark",
+                    (song.recording_key, remark),
+                )
+            else:
+                db.execute(
+                    "DELETE FROM song_remarks WHERE recording_key = ?",
+                    (song.recording_key,),
+                )
+        return remark
 
     def set_default(self, song, enabled):
         self._existing_directory(song)

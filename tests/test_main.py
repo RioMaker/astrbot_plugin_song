@@ -721,6 +721,78 @@ async def test_library_lists_and_disambiguates_recordings(plugin, monkeypatch):
     )
 
 
+async def test_song_remark_updates_playback_and_lists_until_cleared(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    plugin.config.update(library_only=True, sing_stored_reply="{title} · {track}")
+    instance = plugin.instance
+    whole = (await add_stored(plugin, full_song=True, netease_id="123"))["song"]
+    clip = (await add_stored(plugin, full_song=False, netease_id="123"))["song"]
+    other = (await add_stored(plugin, title="稻香"))["song"]
+    revision = (await plugin.route("library/list")())["revision"]
+    remark = plugin.route("library/remark")
+    plugin.request.payload = {"reference": clip["reference"], "remark": "  晚安曲  "}
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin.request, "username", "")
+        assert (await remark())["status"] == 401
+    assert await remark() == {"recording": whole["recording"], "remark": "晚安曲"}
+    assert (await plugin.route("library/list")())["revision"] != revision
+
+    for invalid in (None, "字" * 81, "多\n行"):
+        plugin.request.payload["remark"] = invalid
+        assert (await remark())["status"] == 400
+    plugin.request.payload = {"reference": "#0000000000000000", "remark": "晚安曲"}
+    assert (await remark())["status"] == 404
+
+    instance.library = type(instance.library)(instance.library.root)
+    songs = {
+        song["reference"]: song
+        for song in (await plugin.route("library/list")())["songs"]
+    }
+    for original in (whole, clip):
+        assert songs[original["reference"]] == {
+            **original,
+            "title": "晚安曲",
+            "original_title": "晴天",
+            "remark": "晚安曲",
+        }
+    assert songs[other["reference"]] == other
+
+    for keyword in ("晴天", "晚安", "晚安曲 周杰伦"):
+        assert await collect(instance.command_library(Event(f"/歌库 {keyword}"))) == [
+            "#1 晚安曲（整首）\n#2 晚安曲（片段）"
+        ]
+        listed = json.loads(await instance.list_stored_songs_tool(Event(), keyword))
+        assert [song["title"] for song in listed["songs"]] == ["晚安曲", "晚安曲"]
+    candidates = json.loads(await instance.confirm_song_tool(Event(), "晚安曲"))
+    assert candidates["candidates"][0]["title"] == "晚安曲"
+
+    for query in ("晴天", "晚安曲", "晚安曲 周杰伦", "#1"):
+        event = Event(f"/点歌 {query}")
+        assert await collect(instance.command_sing(event)) == [
+            "晚安曲 · 《晚安曲》 — 周杰伦 · 整首"
+        ]
+        await drain(instance)
+        assert whole["reference"][1:] in event.sent[-1].file
+    assert "《晚安曲》" in await instance.sing_song_tool(Event(), "晚安曲")
+    await drain(instance)
+
+    plugin.request.payload = {"reference": whole["reference"], "remark": "  "}
+    assert (await remark())["remark"] == ""
+    assert await collect(instance.command_library(Event("/歌库 晴天"))) == [
+        "#1 晴天（整首）\n#2 晴天（片段）"
+    ]
+    assert await collect(instance.command_sing(Event("/点歌 #1"))) == [
+        "晴天 · 《晴天》 — 周杰伦 · 整首"
+    ]
+    assert await collect(instance.command_sing(Event("/点歌 晚安曲"))) == [
+        plugin.main.LIBRARY_MISS
+    ]
+    await drain(instance)
+    assert not plugin.fake.calls
+
+
 async def test_legacy_songs_get_persistent_numbers_concurrently(plugin, monkeypatch):
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
     catalog = plugin.instance.library
@@ -1572,6 +1644,38 @@ async def test_failed_full_upgrade_refunds_and_keeps_the_playable_clip(plugin):
     assert (await instance.library.songs()) == [clip]
     counts = await instance.usage.summary()
     assert counts["full_24h"] == 0 and counts["clip_24h"] == 1
+
+
+async def test_song_remark_follows_an_upgrade_that_adds_a_source_id(
+    plugin, monkeypatch, tmp_path
+):
+    instance = plugin.instance
+    await collect(instance.command_sing(Event("/点歌 晴天")))
+    await drain(instance)
+    (clip,) = await instance.library.songs()
+    assert not clip.netease_id
+    plugin.request.payload = {"reference": clip.reference, "remark": "晚安曲"}
+    assert (await plugin.route("library/remark")())["remark"] == "晚安曲"
+    plugin.config["full_song"] = True
+
+    audio = tmp_path / "whole.mp3"
+    audio.write_bytes(b"ID3whole")
+    sing = AsyncMock(
+        return_value=plugin.singer.Cover(
+            audio, "晴天", "周杰伦", "小雪", 25, False, netease_id="123"
+        )
+    )
+    monkeypatch.setattr(instance.singer, "sing", sing)
+    event = Event("/点歌 晚安曲")
+    assert "收到" in (await collect(instance.command_sing(event)))[0]
+    await drain(instance)
+
+    assert sing.await_args.args[1] == "晴天 周杰伦"
+    assert "《晚安曲》" in event.sent[0].text
+    (whole,) = await instance.library.songs()
+    assert whole.full_song and whole.netease_id == "123"
+    assert (whole.title, whole.remark) == ("晴天", "晚安曲")
+    assert not clip.path.exists()
 
 
 async def test_clip_cleanup_waits_for_an_active_playback(plugin):

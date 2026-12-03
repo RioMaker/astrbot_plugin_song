@@ -237,9 +237,23 @@
         <ul id="stored-jobs" class="stored-jobs" aria-live="polite"></ul>
       </section>
       <div class="toolbar stored-toolbar">
-        <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、原唱、版本或音色">
+        <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、备注、原唱、版本或音色">
       </div>
       <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"></ul>
+      <dialog id="stored-remark-dialog" class="stored-dialog" aria-labelledby="stored-remark-heading">
+        <form id="stored-remark-form">
+          <h3 id="stored-remark-heading">编辑歌曲备注</h3>
+          <p id="stored-remark-song" class="help"></p>
+          <label class="label" for="stored-remark-input">备注名</label>
+          <input id="stored-remark-input" type="text" maxlength="80" aria-describedby="stored-remark-hint" autofocus>
+          <p id="stored-remark-hint" class="help">留空保存会恢复原曲名。</p>
+          <p id="stored-remark-status" class="help" role="status" hidden></p>
+          <div class="inline-actions end">
+            <button id="stored-remark-cancel" class="secondary" type="button">取消</button>
+            <button id="stored-remark-save" class="primary" type="submit">保存备注</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="version-dialog" class="stored-dialog version-dialog" aria-labelledby="version-heading">
         <form id="version-form">
           <h3 id="version-heading">生成新版本</h3>
