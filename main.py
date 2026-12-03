@@ -43,7 +43,7 @@ LIBRARY_PAGE_SIZE = 12
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员把本群加入白名单。"
 USAGE = (
     "🎤 AI 点歌\n"
-    "/点歌 歌名 [音色名]　用指定音色唱一段（音色可省略）\n"
+    "/点歌 歌名 [音色名]　播放歌库成品或在线翻唱（音色可省略）\n"
     "/歌库 [关键词]　查看已入库的成品，可用编号直接点歌\n"
     "/点歌 歌名 [音色名] 伴奏[±dB]　带伴奏，如 伴奏、伴奏-6、伴奏+3\n"
     "/音色　查看可用音色\n"
@@ -180,7 +180,7 @@ class SongPlugin(Star):
         if not matches:
             return "歌库里没有与该编号和音色匹配的成品。" if reference else None
         track = matches[0]
-        self._spawn(self._send_audio(event, track.path))
+        self._spawn(self._send_audio(event, track.path, full_song=track.full_song))
         return f"🎵 正在发送歌库里的{track.label}。"
 
     async def _generate(self, event, settings, song, voice, mix, ticket):
@@ -203,7 +203,7 @@ class SongPlugin(Star):
         if cover.preview_only:
             label += "（该歌曲需要 VIP，只用了试听片段）"
         await self._send_text(event, label + "\n不是这首的话说一声，可以换一版。")
-        await self._send_audio(event, cover.path)
+        await self._send_audio(event, cover.path, full_song=settings.full_song)
 
     async def _send_text(self, event, text):
         try:
@@ -211,20 +211,21 @@ class SongPlugin(Star):
         except Exception as exc:
             logger.warning("[点歌] 文字发送失败：%s", type(exc).__name__)
 
-    async def _send_audio(self, event, path):
-        builders = (
-            lambda: Comp.Record(file=str(path), url=str(path)),
-            lambda: Comp.File(name=f"song_{int(time.time())}.mp3", file=str(path)),
-        )
+    async def _send_audio(self, event, path, *, full_song=False):
+        def file_attachment():
+            return Comp.File(name=f"song_{int(time.time())}.mp3", file=str(path))
+
+        def voice_message():
+            return Comp.Record(file=str(path), url=str(path))
+
+        builders = (file_attachment,) if full_song else (voice_message, file_attachment)
         for build in builders:
             try:
                 await event.send(MessageChain([build()]))
                 return
             except Exception as exc:
-                logger.warning(
-                    "[点歌] 音频发送失败，换一种方式：%s", type(exc).__name__
-                )
-        await self._send_text(event, "⚠️ 歌曲的语音和文件都发送失败了。")
+                logger.warning("[点歌] 音频发送失败：%s", type(exc).__name__)
+        await self._send_text(event, "⚠️ 音频发送失败。")
 
     def _voice_lines(self, settings):
         lines = []
@@ -520,7 +521,8 @@ class SongPlugin(Star):
         return {"song": song.public()}
 
     async def page_library_generate(self):
-        song = self.library.new_song(await self._body())
+        settings = self.settings()
+        song = self.library.new_song(await self._body(), full_song=settings.full_song)
         key = flowbee.api_key()
         if not key:
             raise SettingsError(f"请配置 AstrBot 进程的 {flowbee.KEY_ENV} 环境变量。")
@@ -528,10 +530,10 @@ class SongPlugin(Star):
             raise SettingsError("已有一首歌在预生成，请等待入库。", 409)
         if not media.ffmpeg_path():
             raise SettingsError("服务器未安装 ffmpeg，无法校验并保存音频。")
-        settings = self.settings()
         job = {
             "status": "running",
             "title": song.title,
+            "full_song": song.full_song,
         }
         self._library_job = job
         self._spawn(self._generate_library(job, song, key, settings))
@@ -542,13 +544,21 @@ class SongPlugin(Star):
 
     async def _generate_library(self, job, song, key, settings):
         try:
+            session = await self.singer.session()
+            if song.full_song:
+                payload, seconds = await flowbee.build_full_payload(
+                    session, key, song, settings
+                )
+            else:
+                payload = flowbee.build_payload(song, settings)
+                seconds = None
             audio = await flowbee.generate(
-                await self.singer.session(),
+                session,
                 key,
-                flowbee.build_payload(song, settings),
+                payload,
                 settings.prediction_timeout_seconds,
             )
-            await self.library.save_mp3(song, audio)
+            await self.library.save_mp3(song, audio, expected_seconds=seconds)
         except (flowbee.FlowBeeError, media.MediaError, SettingsError) as exc:
             job.update(status="failed", error=str(exc))
         except Exception as exc:

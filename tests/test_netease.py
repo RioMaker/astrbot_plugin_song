@@ -93,3 +93,22 @@ async def test_window_without_lyrics_is_skipped():
     session = Session([song(1), song(2)], {"1": player(269), "2": player(269)}, lyrics)
     picked = await netease.pick(session, "晴天", 60, 25)
     assert picked.song.id == "2"
+
+
+async def test_full_song_uses_the_entire_free_recording():
+    session = Session(
+        [song(1), song(2)],
+        {"1": player(30, trial={"start": 0, "end": 30}), "2": player(269.5)},
+        {"2": {"pureMusic": True}},
+    )
+    picked = await netease.pick(session, "晴天", 60, 25, full_song=True)
+    assert picked.song.id == "2"
+    assert (picked.start, picked.duration, picked.preview_only) == (0, 269, False)
+
+
+async def test_full_song_rejects_preview_only_in_both_public_steps(tmp_path):
+    session = Session([song(1)], {"1": player(30, trial={"start": 0, "end": 30})})
+    with pytest.raises(netease.MusicError, match="完整音源"):
+        await netease.pick(session, "晴天", 60, 25, full_song=True)
+    with pytest.raises(netease.MusicError, match="试听音源"):
+        await netease.download(session, "1", tmp_path / "source.mp3", require_full=True)

@@ -15,6 +15,7 @@ from .netease import song_id_from_url
 from .settings import SettingsError
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
 _MAX_BASE64_CHARS = ((MAX_AUDIO_BYTES + 2) // 3) * 4
 _ID = re.compile(r"[0-9a-f]{16}")
 _NETEASE_ID = re.compile(r"[0-9]{1,20}")
@@ -57,6 +58,7 @@ class StoredSong:
     artist: str
     voice: str
     netease_id: str
+    full_song: bool = False
 
     @property
     def reference(self):
@@ -66,7 +68,8 @@ class StoredSong:
     def label(self):
         artist = f" — {self.artist}" if self.artist else ""
         voice = f" · {self.voice}" if self.voice else ""
-        return f"《{self.title}》{artist}{voice}"
+        scope = " · 整首" if self.full_song else ""
+        return f"《{self.title}》{artist}{voice}{scope}"
 
     def public(self):
         return {
@@ -74,6 +77,7 @@ class StoredSong:
             "artist": self.artist,
             "voice": self.voice,
             "netease_id": self.netease_id,
+            "full_song": self.full_song,
             "reference": self.reference,
         }
 
@@ -146,7 +150,14 @@ class SongLibrary:
                     continue
                 data = json.loads(info.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    songs.append(StoredSong(entry.name, audio, **_metadata(data)))
+                    songs.append(
+                        StoredSong(
+                            entry.name,
+                            audio,
+                            full_song=data.get("full_song") is True,
+                            **_metadata(data),
+                        )
+                    )
             except (OSError, ValueError):
                 continue
         return sorted(
@@ -164,14 +175,16 @@ class SongLibrary:
             return []
         return await asyncio.to_thread(self._read)
 
-    def new_song(self, payload):
+    def new_song(self, payload, *, full_song=False):
         fields = _metadata(payload)
-        identity = json.dumps([_key(field) for field in fields.values()])
-        track_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        identity = [_key(field) for field in fields.values()]
+        if full_song:
+            identity.append("full_song")
+        track_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
         target = self.root / track_id
         if target.exists():
             raise SettingsError("这首歌的同一版本已经入库。", 409)
-        return StoredSong(track_id, target / "audio.mp3", **fields)
+        return StoredSong(track_id, target / "audio.mp3", full_song=full_song, **fields)
 
     async def import_mp3(self, payload):
         song = self.new_song(payload)
@@ -184,12 +197,14 @@ class SongLibrary:
             audio = base64.b64decode(encoded, validate=True)
         except ValueError as exc:
             raise SettingsError("上传的音频数据格式无效。") from exc
+        if len(audio) > MAX_AUDIO_BYTES:
+            raise SettingsError("上传的 MP3 最大为 10 MiB。", 413)
         await self.save_mp3(song, audio)
         return song
 
-    async def save_mp3(self, song, audio):
-        if len(audio) > MAX_AUDIO_BYTES:
-            raise SettingsError("MP3 最大为 10 MiB。", 413)
+    async def save_mp3(self, song, audio, *, expected_seconds=None):
+        if len(audio) > MAX_STORED_AUDIO_BYTES:
+            raise SettingsError("歌库 MP3 最大为 50 MiB。", 413)
         target = song.path.parent
         fields = song.public()
         fields.pop("reference")
@@ -198,7 +213,7 @@ class SongLibrary:
             stage = Path(temp)
             mp3 = stage / "audio.mp3"
             mp3.write_bytes(audio)
-            await media.validate_mp3(mp3)
+            await media.validate_mp3(mp3, expected_seconds=expected_seconds)
             (stage / "track.json").write_text(
                 json.dumps(fields, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",

@@ -6,6 +6,7 @@ are used as a last resort.
 
 import asyncio
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -207,7 +208,7 @@ def clamp_start(start, duration, total):
     return max(0, min(start, int(total) - duration - 1))
 
 
-async def pick(session, query, start, duration):
+async def pick(session, query, start, duration, *, full_song=False):
     """Pick the best-matching free recording whose clip window has singing."""
     song_id = song_id_from_url(query)
     if song_id:
@@ -224,6 +225,12 @@ async def pick(session, query, start, duration):
             continue
         if not direct:
             continue
+        if full_song:
+            reported_seconds = int(total) if math.isfinite(total) else 0
+            length = max(reported_seconds, song.duration)
+            if trial is None and length >= 5:
+                return Pick(song, 0, length, False)
+            continue
         if trial is not None:
             if trial_pick is None and trial >= 5:
                 trial_pick = Pick(song, 0, min(duration, int(trial)), True)
@@ -236,6 +243,10 @@ async def pick(session, query, start, duration):
         if await window_has_lyrics(session, song.id, clip_start, length) is False:
             continue
         return Pick(song, clip_start, length, False)
+    if full_song:
+        raise MusicError(
+            f"《{query}》没有可确认时长的完整音源，请换一首或指定歌曲链接。"
+        )
     if trial_pick:
         return trial_pick
     raise MusicError(
@@ -244,11 +255,13 @@ async def pick(session, query, start, duration):
     )
 
 
-async def download(session, song_id, target: Path):
+async def download(session, song_id, target: Path, *, require_full=False):
     try:
-        direct, _, _ = await track(session, song_id)
+        direct, _, trial = await track(session, song_id)
         if not direct:
             raise MusicError("网易云没有返回音频直链，该歌曲可能需要 VIP。")
+        if require_full and trial is not None:
+            raise MusicError("网易云只返回了试听音源，请换一首有完整音源的歌曲。")
         async with session.get(direct, headers=HEADERS) as response:
             response.raise_for_status()
             size = 0

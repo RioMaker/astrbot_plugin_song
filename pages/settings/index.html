@@ -44,12 +44,19 @@
         <section class="panel">
           <div class="section-head"><div><span class="step">03</span><h3>演唱参数</h3></div></div>
           <div class="grid three">
-            <div><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
-            <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
-            <div><label class="label" for="pitch">全局升降调（半音）</label><input id="pitch" type="number" required min="-24" max="24" step="1"></div>
+            <div>
+              <label class="label" for="singing-range">生成范围</label>
+              <select id="singing-range" aria-describedby="range-help">
+                <option value="clip">自选片段</option>
+                <option value="full">整首歌曲</option>
+              </select>
+            </div>
+            <div id="clip-start-field"><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
+            <div id="clip-duration-field"><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
           </div>
-          <p class="help">时长越长，生成越慢、费用越高；歌曲较短时开始时间会自动前移。默认从第 60 秒截取 25 秒，通常落在主歌或副歌。</p>
-          <div class="grid three">
+          <p id="range-help" class="help"></p>
+          <div class="grid four">
+            <div><label class="label" for="pitch">全局升降调（半音）</label><input id="pitch" type="number" required min="-24" max="24" step="1"></div>
             <div><label class="label" for="pitch-mode">跨性别变调</label><select id="pitch-mode"></select></div>
             <div><label class="label" for="instrumental">默认伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
             <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>

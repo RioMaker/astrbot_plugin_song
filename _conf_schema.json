@@ -32,6 +32,7 @@
     },
     "default": []
   },
+  "full_song": {"type": "bool", "description": "生成整首歌曲", "default": false, "hint": "开启后从原曲开头生成完整歌曲。可以在插件页面「演唱参数」切换生成范围。"},
   "clip_start": {"type": "int", "description": "片段开始时间（秒）", "default": 60, "hint": "0～3600；歌曲较短时自动前移。"},
   "clip_duration": {"type": "int", "description": "片段时长（秒）", "default": 25, "hint": "5～300；越长生成越慢、费用越高。"},
   "pitch": {"type": "int", "description": "全局升降调（半音）", "default": 0, "hint": "-24～24"},

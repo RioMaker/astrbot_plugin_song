@@ -36,16 +36,18 @@ async def _communicate(process, timeout, error):
         raise MediaError(error) from None
 
 
-async def validate_mp3(source: Path, timeout=30):
-    """Decode the uploaded MP3 before making it visible in the catalog."""
+async def validate_mp3(source: Path, timeout=30, *, expected_seconds=None):
+    """Decode MP3 and, for complete tracks, compare playback length to the source."""
     exe = ffmpeg_path()
     if not exe:
         raise MediaError("服务器未安装 ffmpeg，无法校验 MP3。")
+    progress = ("-progress", "pipe:1") if expected_seconds is not None else ()
     process = await asyncio.create_subprocess_exec(
         exe,
         "-nostdin",
         "-loglevel",
         "error",
+        *progress,
         "-xerror",
         "-protocol_whitelist",
         "file",
@@ -58,12 +60,27 @@ async def validate_mp3(source: Path, timeout=30):
         "-f",
         "null",
         "-",
-        stdout=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE if progress else asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    await _communicate(process, timeout, "校验 MP3 超时。")
+    stdout, _ = await _communicate(process, timeout, "校验 MP3 超时。")
     if process.returncode != 0:
-        raise MediaError("无法读取该 MP3，请重新导出音频后再上传。")
+        raise MediaError("无法读取该 MP3 音频。")
+    if expected_seconds is not None:
+        prefix = b"out_time_us="
+        elapsed = [
+            line.removeprefix(prefix)
+            for line in stdout.splitlines()
+            if line.startswith(prefix)
+        ]
+        duration = (
+            max((int(value) for value in elapsed if value.isdigit()), default=0) / 1e6
+        )
+        # Source catalogs round their duration, and an encoder can trim frame padding.
+        if not duration or duration + 2 < expected_seconds:
+            raise MediaError(
+                "音频比原曲短，可能只取得试听片段。请选择有完整音源的歌曲。"
+            )
 
 
 async def trim(source: Path, target: Path, start: int, duration: int, timeout=180):

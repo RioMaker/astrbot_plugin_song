@@ -1,4 +1,4 @@
-"""Search → clip → Replicate RVC cover → local mp3."""
+"""Find a source recording and turn it into a Replicate RVC cover."""
 
 import asyncio
 import time
@@ -117,14 +117,25 @@ class Singer:
             await asyncio.to_thread(self._cleanup)
             session = await self.session()
             pick = await netease.pick(
-                session, query, settings.clip_start, settings.clip_duration
+                session,
+                query,
+                settings.clip_start,
+                settings.clip_duration,
+                full_song=settings.full_song,
             )
-            await netease.download(session, pick.song.id, source)
-            await media.trim(source, clip, pick.start, pick.duration)
+            await netease.download(
+                session, pick.song.id, source, require_full=settings.full_song
+            )
+            if settings.full_song:
+                await media.validate_mp3(source, expected_seconds=pick.duration)
+                model_input = source
+            else:
+                await media.trim(source, clip, pick.start, pick.duration)
+                model_input = clip
             version = await self.replicate.version(
                 token, settings.replicate_model, settings.replicate_model_version
             )
-            song_url = await self.replicate.upload(token, clip)
+            song_url = await self.replicate.upload(token, model_input)
             output_url = await self.replicate.predict(
                 token,
                 version,
@@ -133,6 +144,8 @@ class Singer:
             )
             target = self.output_dir / f"{job}.mp3"
             await self.replicate.download(output_url, target)
+            if settings.full_song:
+                await media.validate_mp3(target, expected_seconds=pick.duration)
         except (netease.MusicError, media.MediaError, ReplicateError) as exc:
             self.status["last_error"] = str(exc)
             raise SingError(str(exc)) from exc

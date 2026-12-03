@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 VOICE_TEMPLATE = "voice"
@@ -65,6 +65,7 @@ class Settings:
     allow_private: bool = False
     default_voice: str = ""
     voices: list[dict] = field(default_factory=list)
+    full_song: bool = False
     clip_start: int = 60
     clip_duration: int = 25
     pitch: int = 0
@@ -242,7 +243,13 @@ def validate_patch(values, strict_voices=True):
     if set(values) - set(allowed):
         raise SettingsError("配置包含未知字段，请刷新页面后重试。")
     result = dict(values)
-    for key in ("enabled", "library_only", "allow_private", "allow_user_mix"):
+    for key in (
+        "enabled",
+        "library_only",
+        "allow_private",
+        "allow_user_mix",
+        "full_song",
+    ):
         if key in result and type(result[key]) is not bool:
             raise SettingsError(f"{key} 必须为开关值。")
     for key, minimum, maximum in (

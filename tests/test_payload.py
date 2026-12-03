@@ -1,6 +1,9 @@
+from unittest.mock import AsyncMock
+
+from astrbot_plugin_song import media, netease
 from astrbot_plugin_song.replicate_api import ascii_url, describe_failure
 from astrbot_plugin_song.settings import Settings, Voice
-from astrbot_plugin_song.singer import build_payload
+from astrbot_plugin_song.singer import Singer, build_payload
 
 VOICE = Voice(
     "xue",
@@ -54,3 +57,44 @@ def test_failure_messages():
     assert ".index" in describe_failure("index 0 is out of bounds for axis 0", "")
     logs = "Downloading voice model...\nHTTP Error 404: Not Found"
     assert "HTTP 404" in describe_failure("boom", logs)
+
+
+async def test_full_song_uploads_the_original_audio_without_trimming(
+    tmp_path, monkeypatch
+):
+    song = netease.Song("123", "晴天", "周杰伦", 270)
+    pick = AsyncMock(return_value=netease.Pick(song, 0, 270, False))
+    trim = AsyncMock()
+    validate_mp3 = AsyncMock()
+
+    async def download_source(session, song_id, target, *, require_full=False):
+        assert require_full and song_id == "123"
+        target.write_bytes(b"original MP3")
+
+    async def upload(token, path):
+        assert path.suffix == ".mp3" and path.read_bytes() == b"original MP3"
+        return SONG
+
+    async def download_cover(url, target):
+        target.write_bytes(b"cover MP3")
+
+    monkeypatch.setattr(netease, "pick", pick)
+    monkeypatch.setattr(netease, "download", download_source)
+    monkeypatch.setattr(media, "trim", trim)
+    monkeypatch.setattr(media, "validate_mp3", validate_mp3)
+    singer = Singer(tmp_path)
+    singer.session = AsyncMock(return_value=None)
+    singer.replicate.version = AsyncMock(return_value="version")
+    singer.replicate.predict = AsyncMock(return_value="https://example.com/cover.mp3")
+    singer.replicate.upload = upload
+    singer.replicate.download = download_cover
+
+    cover = await singer.sing(
+        Settings(full_song=True, replicate_api_token="fake"), song.title, VOICE
+    )
+    assert cover.seconds == 270 and cover.path.read_bytes() == b"cover MP3"
+    assert pick.await_args.kwargs["full_song"]
+    trim.assert_not_awaited()
+    assert [
+        call.kwargs["expected_seconds"] for call in validate_mp3.await_args_list
+    ] == [270, 270]

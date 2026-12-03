@@ -35,6 +35,7 @@ def test_group_ids_are_normalised_and_validated():
         {"clip_duration": "25"},
         {"clip_duration": 4},
         {"clip_duration": True},
+        {"full_song": "true"},
         {"enabled": 1},
         {"pitch_mode": "x"},
         {"replicate_model": "no-slash"},

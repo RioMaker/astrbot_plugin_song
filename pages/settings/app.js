@@ -181,6 +181,16 @@ function renderWarnings() {
   $("warnings").textContent = lines.join("\n");
   $("warnings").hidden = !lines.length;
 }
+function renderSingingRange() {
+  const full = $("singing-range").value === "full";
+  for (const id of ["clip-start", "clip-duration"]) {
+    $(id).disabled = full;
+    $(`${id}-field`).hidden = full;
+  }
+  $("range-help").textContent = full
+    ? "从原曲开头生成到结束。需要完整音源，FlowBee 单首上限为 10 分钟。"
+    : "默认从第 60 秒截取 25 秒。歌曲较短时，开始时间会自动前移。";
+}
 function render(next) {
   state = next;
   const s = state.settings;
@@ -201,6 +211,11 @@ function render(next) {
   if (!mode.options.length) for (const [value, label] of Object.entries(state.pitch_modes)) mode.add(new Option(label, value));
   mode.value = s.pitch_mode;
   for (const [id, key] of NUMBERS) $(id).value = s[key];
+  $("singing-range").value = s.full_song ? "full" : "clip";
+  renderSingingRange();
+  $("stored-flowbee-help").textContent = state.flowbee_key_configured
+    ? `按已保存的设置生成${s.full_song ? "整首歌曲" : "自选片段"}，费用计入你的 FlowBee 账户。`
+    : "设置 AstrBot 进程的 FLOWBEE_API_KEY 后，可从这里预生成并直接入库。";
   voices = s.voices.map((v) => ({ ...v }));
   closeEditor();
   renderLibrary(s.default_voice);
@@ -238,11 +253,15 @@ function changes() {
     replicate_api_token: $("token").value.trim(),
     replicate_model: $("model").value.trim(),
     replicate_model_version: $("model-version").value.trim(),
+    full_song: $("singing-range").value === "full",
     pitch_mode: $("pitch-mode").value,
     default_voice: $("default-voice").value,
     voices: voices.map((v) => ({ ...v })),
   };
-  for (const [id, key] of NUMBERS) result[key] = Number($(id).value);
+  for (const [id, key] of NUMBERS) {
+    if (result.full_song && (key === "clip_start" || key === "clip_duration")) continue;
+    result[key] = Number($(id).value);
+  }
   return result;
 }
 
@@ -251,6 +270,7 @@ $("settings-form").addEventListener("input", (event) => {
   markDirty();
   if (event.target.id === "groups") updateGroupCount();
   if (event.target.id === "default-voice") renderVoices();
+  if (event.target.id === "singing-range") renderSingingRange();
 });
 $("voice-search").addEventListener("input", renderVoices);
 $("voice-gender").addEventListener("change", renderVoices);
@@ -313,7 +333,8 @@ function renderStoredSongs() {
     const entry = el("li");
     const label = el("div");
     label.append(el("strong", "", song.title));
-    if (details) label.append(el("small", "muted", details));
+    const info = [details, song.full_song ? "整首" : ""].filter(Boolean).join(" · ");
+    if (info) label.append(el("small", "muted", info));
     entry.append(label, el("code", "", `/点歌 ${song.reference}`));
     list.append(entry);
   }
@@ -387,7 +408,7 @@ $("stored-form").addEventListener("submit", async (event) => {
 function showStoredJob(job) {
   if (job?.status === "running") {
     setStoredBusy(true);
-    storedStatus(`FlowBee 正在生成《${job.title}》…`);
+    storedStatus(`FlowBee 正在生成${job.full_song ? "整首" : ""}《${job.title}》…`);
     setTimeout(async () => {
       try {
         showStoredJob((await bridge.apiGet("library/progress")).job);
@@ -476,9 +497,6 @@ async function initialize() {
   if (!bridge) throw new Error("请从 AstrBot 管理面板的插件详情中打开本页面。");
   await bridge.ready();
   render(await bridge.apiGet("state"));
-  $("stored-flowbee-help").textContent = state.flowbee_key_configured
-    ? "FlowBee 按已保存的起点、时长、升降调和伴奏参数生成，费用计入你的 FlowBee 账户。"
-    : "设置 AstrBot 进程的 FLOWBEE_API_KEY 后，可从这里预生成并直接入库。";
   try {
     const catalog = await bridge.apiGet("library/list");
     storedSongs = catalog.songs;

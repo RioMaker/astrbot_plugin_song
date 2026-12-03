@@ -166,6 +166,19 @@ async def test_save_rejects_bad_input_and_clears_token(plugin):
     assert saved["settings"]["key_configured"] is False
 
 
+async def test_saving_whole_song_mode_keeps_previous_clip_controls(plugin):
+    plugin.config.update(clip_start=42, clip_duration=50)
+    state = await plugin.route("state")()
+    assert state["settings"]["full_song"] is False
+    plugin.request.payload = {
+        "revision": state["revision"],
+        "changes": {"full_song": True},
+    }
+    saved = (await plugin.route("settings/save")())["settings"]
+    assert saved["full_song"] is True
+    assert (saved["clip_start"], saved["clip_duration"]) == (42, 50)
+
+
 async def test_failed_save_rolls_back(plugin):
     plugin.config.fail_save = True
     state = await plugin.route("state")()
@@ -200,7 +213,7 @@ async def add_stored(plugin, **fields):
     return await plugin.route("library/import")()
 
 
-async def check_test_audio(path):
+async def check_test_audio(path, *, expected_seconds=None):
     assert path.read_bytes() == b"ID3fake"
 
 
@@ -264,7 +277,7 @@ async def test_library_only_blocks_online_generation_on_a_miss(plugin):
 
 
 async def test_import_rejects_invalid_and_duplicate_audio(plugin, monkeypatch):
-    async def reject_audio(path):
+    async def reject_audio(path, *, expected_seconds=None):
         raise plugin.main.media.MediaError("无法读取该 MP3")
 
     monkeypatch.setattr(plugin.main.media, "validate_mp3", reject_audio)
@@ -315,3 +328,56 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     assert received[0][1]["url"] == "https://music.163.com/song?id=123"
     assert "test-flowbee-key" not in json.dumps(await plugin.route("state")())
     assert (await plugin.route("library/generate")())["status"] == 409
+
+
+async def test_full_song_is_a_separate_version_and_sends_as_a_file(plugin, monkeypatch):
+    checked = []
+
+    async def validate(path, *, expected_seconds=None):
+        assert path.read_bytes() == b"ID3fake"
+        checked.append(expected_seconds)
+
+    async def session():
+        return None
+
+    async def full_payload(session, key, song, settings):
+        assert song.full_song and settings.full_song
+        return {
+            "model": "sing-song",
+            "url": "https://music.163.com/song?id=123",
+            "start": 0,
+            "duration": 241,
+        }, 240
+
+    async def generate(session, key, payload, timeout):
+        assert payload["start"] == 0 and payload["duration"] == 241
+        return b"ID3fake"
+
+    monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
+    monkeypatch.setattr(plugin.instance.singer, "session", session)
+    monkeypatch.setattr(plugin.main.flowbee, "build_full_payload", full_payload)
+    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", validate)
+    clip = (await add_stored(plugin, netease_id="123"))["song"]
+    plugin.config["full_song"] = True
+    plugin.request.payload = {
+        "title": "晴天",
+        "artist": "周杰伦",
+        "voice": "冰精",
+        "netease_id": "123",
+    }
+    assert (await plugin.route("library/generate")())["job"]["full_song"]
+    await drain(plugin.instance)
+
+    catalog = await plugin.route("library/list")()
+    whole = catalog["job"]["song"]
+    assert catalog["job"]["status"] == "succeeded"
+    assert clip in catalog["songs"] and whole in catalog["songs"]
+    assert whole["full_song"] and whole["reference"] != clip["reference"]
+    assert checked == [None, 240]
+
+    event = Event()
+    assert "整首" in await plugin.instance.sing_song_tool(event, whole["reference"])
+    await drain(plugin.instance)
+    assert isinstance(event.sent[-1], File)
