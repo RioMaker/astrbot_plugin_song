@@ -25,6 +25,7 @@ HEADERS = {
     "Referer": "https://music.163.com/",
 }
 MAX_SOURCE_BYTES = 40 * 1024 * 1024
+DETAIL_BATCH_SIZE = 50
 
 _SONG_URL = re.compile(r"music\.163\.com/.*?(?:song\?id=|/song/)(\d{1,20})")
 _TIME = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
@@ -129,14 +130,32 @@ async def search(session, query, limit=5):
 async def detail(session, song_id: str) -> Song | None:
     """Look up the exact recording without failing a completed cover."""
     try:
-        number = int(song_id)
-        song_id = str(number)
-        params = {"id": song_id, "ids": json.dumps([number])}
-        payload = await asyncio.wait_for(_json(session, DETAIL_URL, params), timeout=5)
-    except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
+        return (await details(session, [song_id])).get(song_id)
+    except ValueError:
         return None
-    rows = payload.get("songs") if isinstance(payload, dict) else None
-    return next((song for song in _parse_songs(rows) if song.id == song_id), None)
+
+
+async def details(session, song_ids):
+    """Fetch known recordings in batches and retain results from completed requests."""
+    requested = {song_id: int(song_id) for song_id in song_ids}
+    numbers = list(dict.fromkeys(requested.values()))
+    found = {}
+    for start in range(0, len(numbers), DETAIL_BATCH_SIZE):
+        batch = numbers[start : start + DETAIL_BATCH_SIZE]
+        params = {"id": str(batch[0]), "ids": json.dumps(batch)}
+        try:
+            payload = await asyncio.wait_for(
+                _json(session, DETAIL_URL, params), timeout=5
+            )
+        except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
+            break
+        rows = payload.get("songs") if isinstance(payload, dict) else None
+        found.update((song.id, song) for song in _parse_songs(rows))
+    return {
+        song_id: found[str(number)]
+        for song_id, number in requested.items()
+        if str(number) in found
+    }
 
 
 def _parse_songs(rows):

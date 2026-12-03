@@ -47,10 +47,18 @@ _NETEASE_ID = re.compile(r"[0-9]{1,20}")
 _SEPARATORS = re.compile(r"[\s\-—–·《》]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _GENERATED_ORIGINS = {"online", "preload"}
+_CREATE_NETEASE_TITLES = (
+    "CREATE TABLE IF NOT EXISTS netease_titles ("
+    "netease_id TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL)"
+)
 
 
 def text_key(text):
     return _SEPARATORS.sub("", unicodedata.normalize("NFKC", text)).casefold()
+
+
+def _clean_song_text(text):
+    return _CONTROL.sub(" ", text).strip()[:80].strip()
 
 
 def _recording_key(title, artist, netease_id):
@@ -194,6 +202,10 @@ class StoredSong:
 
     def display_title(self, *, include_voice=True):
         return "点播歌曲" if self.title_from_query and not include_voice else self.title
+
+    @property
+    def catalog_title(self):
+        return "歌名待确认" if self.title_from_query else self.title
 
     def label(self, *, include_voice=True):
         artist = f" — {self.artist}" if self.artist else ""
@@ -447,14 +459,50 @@ class SongLibrary:
             defaults = dict(
                 db.execute("SELECT recording_key, song_id FROM song_defaults")
             )
-        return [
-            replace(
-                song,
-                number=numbers[song.id],
-                is_default=defaults.get(song.recording_key) == song.id,
+            titles = {}
+            if any(song.title_from_query and song.netease_id for song in songs):
+                db.execute(_CREATE_NETEASE_TITLES)
+                titles = {
+                    song_id: (title, artist)
+                    for song_id, title, artist in db.execute(
+                        "SELECT netease_id, title, artist FROM netease_titles"
+                    )
+                }
+        numbered = []
+        for song in songs:
+            if song.title_from_query and song.netease_id in titles:
+                title, artist = titles[song.netease_id]
+                song = replace(
+                    song,
+                    title=title,
+                    artist=song.artist or artist,
+                    title_from_query=False,
+                )
+            numbered.append(
+                replace(
+                    song,
+                    number=numbers[song.id],
+                    is_default=defaults.get(song.recording_key) == song.id,
+                )
             )
-            for song in songs
-        ]
+        return numbered
+
+    def cache_netease_titles(self, details):
+        titles = []
+        for song_id, track in details.items():
+            title = _clean_song_text(track.title)
+            if text_key(title):
+                titles.append((song_id, title, _clean_song_text(track.artist)))
+        if not titles:
+            return False
+        with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
+            db.execute(_CREATE_NETEASE_TITLES)
+            db.executemany(
+                "INSERT INTO netease_titles (netease_id, title, artist) VALUES (?, ?, ?) "
+                "ON CONFLICT(netease_id) DO NOTHING",
+                titles,
+            )
+        return True
 
     async def songs(self):
         if not self.root.is_dir():
@@ -574,10 +622,10 @@ class SongLibrary:
         )
 
     def online_song(self, cover, query, voice, mix_key, settings, mix):
-        title = _CONTROL.sub(" ", cover.title).strip()[:80].strip()
+        title = _clean_song_text(cover.title)
         if not text_key(title):
             title = "点播歌曲"
-        artist = _CONTROL.sub(" ", cover.artist).strip()[:80].strip()
+        artist = _clean_song_text(cover.artist)
         source = cover.netease_id or song_id_from_url(query) or ""
         track_id = uuid.uuid4().hex[:16]
         replicate_voice = (

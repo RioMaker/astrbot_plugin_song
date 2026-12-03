@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sqlite3
 import uuid
 from dataclasses import replace
 from functools import wraps
@@ -17,7 +18,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import flowbee, library, media
+from . import flowbee, library, media, netease
 from .netease import MusicError
 from .replicate_api import ReplicateError
 from .settings import (
@@ -42,6 +43,7 @@ _EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
 LIBRARY_PAGE_SIZE = 12
 LIBRARY_JOB_LIMIT = 2
 LIBRARY_JOB_HISTORY = 5
+LIBRARY_TITLE_RETRY_SECONDS = 30
 GROUP_LIST_TIMEOUT = 3
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
@@ -107,6 +109,8 @@ class SongPlugin(Star):
         self._library_pending = {}
         self._catalog_revision = uuid.uuid4().hex
         self._library_lock = asyncio.Lock()
+        self._title_lookup_lock = asyncio.Lock()
+        self._title_lookup_retry_at = 0
         self._config_lock = asyncio.Lock()
         for path, handler, method in (
             ("state", self.page_state, "GET"),
@@ -572,6 +576,29 @@ class SongPlugin(Star):
                 event, "⚠️ 语音发送失败，可在 AstrBot 日志查看协议端返回信息。"
             )
 
+    async def _library_songs_with_titles(self):
+        async with self._title_lookup_lock:
+            songs = await self.library.songs()
+            missing = sorted(
+                {
+                    song.netease_id
+                    for song in songs
+                    if song.title_from_query and song.netease_id
+                }
+            )
+            if not missing or monotonic() < self._title_lookup_retry_at:
+                return songs
+            details = await netease.details(await self.singer.session(), missing)
+            try:
+                if await asyncio.to_thread(self.library.cache_netease_titles, details):
+                    self._catalog_revision = uuid.uuid4().hex
+                    songs = await self.library.songs()
+            except sqlite3.Error as exc:
+                logger.warning("[点歌] 无法保存补查的歌名：%s", exc)
+            if any(song.title_from_query and song.netease_id for song in songs):
+                self._title_lookup_retry_at = monotonic() + LIBRARY_TITLE_RETRY_SECONDS
+            return songs
+
     # ---- commands -----------------------------------------------------------
 
     @filter.command("点歌")
@@ -593,7 +620,9 @@ class SongPlugin(Star):
         keyword = command_arg(event, "歌库")
         include_voice = not event.get_group_id()
         matches = library.search(
-            await self.library.songs(), keyword, include_voice=include_voice
+            await self._library_songs_with_titles(),
+            keyword,
+            include_voice=include_voice,
         )
         if not matches:
             yield event.plain_result(
@@ -606,7 +635,7 @@ class SongPlugin(Star):
             tags = {"full": "（整首）", "clip": "（片段）", "unknown": ""}
             yield event.plain_result(
                 "\n".join(
-                    f"{song.command_reference} {song.display_title(include_voice=include_voice)}{tags[song.scope]}"
+                    f"{song.command_reference} {song.catalog_title}{tags[song.scope]}"
                     for song in page
                 )
             )
@@ -721,7 +750,7 @@ class SongPlugin(Star):
             page = 1
         include_voice = not event.get_group_id()
         matches = library.search(
-            await self.library.songs(),
+            await self._library_songs_with_titles(),
             (keyword or "").strip(),
             include_voice=include_voice,
         )
