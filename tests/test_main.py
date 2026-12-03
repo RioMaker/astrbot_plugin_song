@@ -489,6 +489,7 @@ async def check_test_audio(path, *, expected_seconds=None):
 
 async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    monkeypatch.setattr(plugin.main, "monotonic", Mock(side_effect=[100.0, 107.0]))
     instance = plugin.instance
     state = await plugin.route("state")()
     changes = {
@@ -506,7 +507,7 @@ async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):
     event = Event("/点歌 晴天")
     assert await collect(instance.command_sing(event)) == ["Replicate 已接单，请稍等。"]
     await drain(instance)
-    assert event.sent[0].text == "来听周杰伦的《晴天》\n请收听。"
+    assert event.sent[0].text == "来听周杰伦的《晴天》\n请收听。\n生成用时：7.0 秒"
     assert isinstance(event.sent[-1], Record)
 
     imported = (await add_stored(plugin))["song"]

@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from conftest import Event, Record
@@ -17,11 +17,13 @@ SOURCE_URL = "https://music.163.com/song?id=123"
     ],
 )
 async def test_group_ready_reply_uses_the_recording_title(
-    plugin, monkeypatch, song_query, job_title, detail_available, expected_track
+    plugin, monkeypatch, caplog, song_query, job_title, detail_available, expected_track
 ):
     instance = plugin.instance
     singer = instance.singer
     flowbee = plugin.main.flowbee
+    caplog.set_level("INFO", logger=plugin.main.logger.name)
+    monkeypatch.setattr(plugin.main, "monotonic", Mock(side_effect=[100.0, 142.5]))
     monkeypatch.setattr(singer, "sing", plugin.singer.Singer.sing.__get__(singer))
     monkeypatch.setattr(singer, "session", AsyncMock(return_value=None))
     monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
@@ -55,8 +57,10 @@ async def test_group_ready_reply_uses_the_recording_title(
     await asyncio.gather(*list(instance._tasks))
 
     assert (
-        event.sent[0].text == f"🎤 {expected_track}\n不是这首的话说一声，可以换一版。"
+        event.sent[0].text
+        == f"🎤 {expected_track}\n不是这首的话说一声，可以换一版。\n生成用时：42.5 秒"
     )
+    assert "FlowBee 生成完成" in caplog.text and "用时 42.5 秒" in caplog.text
     assert isinstance(event.sent[1], Record)
     assert render.await_args.args[-1]["url"] == SOURCE_URL
     if job_title.strip():

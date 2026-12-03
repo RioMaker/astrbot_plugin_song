@@ -10,6 +10,7 @@ import uuid
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
+from time import monotonic
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
@@ -414,9 +415,11 @@ class SongPlugin(Star):
         self._queued -= 1
         error = ""
         try:
+            started_at = monotonic()
             cover = await self.singer.sing(
                 settings, query, voice, mix, skip_concurrency_limit=ticket is None
             )
+            elapsed_seconds = monotonic() - started_at
             if clip and cover.title_from_query and not clip.title_from_query:
                 cover = replace(
                     cover,
@@ -471,8 +474,15 @@ class SongPlugin(Star):
         message = settings.sing_ready_reply.format(
             track=track, title=title, artist=cover.artist
         )
+        message += f"\n生成用时：{elapsed_seconds:.1f} 秒"
         if cover.preview_only:
             message += "\n（该歌曲需要 VIP，只用了试听片段）"
+        logger.info(
+            "[点歌] %s 生成完成，曲目 %s，用时 %.1f 秒",
+            GENERATION_PROVIDERS[settings.generation_provider],
+            entry.reference,
+            elapsed_seconds,
+        )
         await self._send_text(event, message)
         await self._send_audio(event, cover.path)
         if whole:
