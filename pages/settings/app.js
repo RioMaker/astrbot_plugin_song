@@ -13,6 +13,7 @@ const NUMBERS = [
 ];
 const STORED_SCOPE = { full: "整首", clip: "片段", unknown: "未标注" };
 let state = null;
+let groupNames = null;
 let voices = [];
 let storedSongs = [];
 let catalogRevision = "";
@@ -66,9 +67,35 @@ function setBusy(value) {
 function idList(id) {
   return $(id).value.split(/[\s,，;；]+/).filter(Boolean);
 }
-function updateGroupCount() {
-  const count = idList("groups").length;
-  $("group-count").textContent = count ? `已开放 ${count} 个群` : "空 · 所有群都被拒绝";
+function renderGroupWhitelist() {
+  const ids = [...new Set(idList("groups"))];
+  $("group-count").textContent = ids.length ? `已填写 ${ids.length} 个群` : "空 · 所有群都被拒绝";
+  const savedIds = new Set(state.settings.allowed_group_ids);
+  const unavailable = groupNames === null ? "正在读取群名…" : "群名暂不可用";
+  const rows = ids.filter((id) => /^[0-9]{1,30}$/.test(id)).map((id) => {
+    const name = groupNames?.[id];
+    const status = savedIds.has(id) ? unavailable : "保存后读取群名";
+    const row = el("li");
+    row.append(el("bdi", name ? "" : "muted", name || status), el("code", "", id));
+    return row;
+  });
+  const list = $("whitelist-groups");
+  list.replaceChildren(...rows);
+  list.hidden = !rows.length;
+}
+async function loadGroupNames(current) {
+  groupNames = null;
+  renderGroupWhitelist();
+  if (!current.settings.allowed_group_ids.length) return;
+  let names;
+  try {
+    ({ names } = await bridge.apiGet("groups/names"));
+  } catch {
+    names = {};
+  }
+  if (state !== current) return;
+  groupNames = names ?? {};
+  renderGroupWhitelist();
 }
 function fallbackDefault() {
   const chosen = $("default-voice").value;
@@ -317,7 +344,7 @@ function render(next) {
   renderUsage(state.usage);
   renderConnection();
   renderWarnings();
-  updateGroupCount();
+  loadGroupNames(next);
   setBusy(false);
 }
 async function refreshSettings(discardDraft = false) {
@@ -405,7 +432,7 @@ function changes() {
 $("settings-form").addEventListener("input", (event) => {
   if (event.target.closest("[data-nodirty]")) return;
   markDirty();
-  if (event.target.id === "groups") updateGroupCount();
+  if (event.target.id === "groups") renderGroupWhitelist();
   if (event.target.id === "default-voice") renderVoices();
   if (event.target.id === "singing-range") renderSingingRange();
   if (event.target.id === "generation-provider") renderProviderFields();

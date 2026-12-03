@@ -43,6 +43,7 @@ _JOB_ID = re.compile(r"[0-9a-f]{32}")
 MAX_TEST_JOBS = 20
 MAX_TEST_AUDIO_BYTES = 12 * 1024 * 1024
 LIBRARY_PAGE_SIZE = 12
+GROUP_LIST_TIMEOUT = 3
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
 SING_FAILED = "❌ 点歌失败，请稍后再试。"
@@ -70,6 +71,31 @@ def _voice_label(settings, voice):
     return voice.label
 
 
+async def _onebot_group_names(client, bot_id, allowed_ids):
+    params = {"self_id": bot_id} if bot_id is not None else {}
+    try:
+        rows = await asyncio.wait_for(
+            client.call_action("get_group_list", **params), timeout=GROUP_LIST_TIMEOUT
+        )
+    except Exception as exc:
+        logger.debug("[点歌] 无法读取 QQ 群名：%s", type(exc).__name__)
+        return {}
+    if isinstance(rows, dict) and rows.get("status", "ok") == "ok":
+        rows = rows.get("data")
+    if not isinstance(rows, list):
+        return {}
+
+    names = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        group_id = str(row.get("group_id")).strip()
+        name = row.get("group_name")
+        if group_id in allowed_ids and isinstance(name, str) and name.strip():
+            names[group_id] = name.strip()
+    return names
+
+
 class SongPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -91,6 +117,7 @@ class SongPlugin(Star):
         self._config_lock = asyncio.Lock()
         for path, handler, method in (
             ("state", self.page_state, "GET"),
+            ("groups/names", self.page_group_names, "GET"),
             ("settings/save", self.page_save, "POST"),
             ("library/list", self.page_library_list, "GET"),
             ("library/import", self.page_library_import, "POST"),
@@ -798,6 +825,30 @@ class SongPlugin(Star):
                 )
             return result
         return await self._state()
+
+    async def page_group_names(self):
+        allowed_ids = set(self.settings().allowed_group_ids)
+        if not allowed_ids:
+            return {"names": {}}
+        clients = []
+        for platform in self.context.platform_manager.get_insts():
+            if platform.meta().name != "aiocqhttp":
+                continue
+            client = platform.get_client()
+            # Reverse WebSocket clients may serve several bot accounts.
+            connections = getattr(client, "_wsr_api_clients", None)
+            bot_ids = tuple(connections) if isinstance(connections, dict) else (None,)
+            clients.extend((client, bot_id) for bot_id in bot_ids)
+        results = await asyncio.gather(
+            *(
+                _onebot_group_names(client, bot_id, allowed_ids)
+                for client, bot_id in clients
+            )
+        )
+        names = {}
+        for result in results:
+            names.update(result)
+        return {"names": names}
 
     async def page_library_list(self):
         revision = self._catalog_revision

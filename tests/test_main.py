@@ -2,7 +2,8 @@ import asyncio
 import base64
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
 
 from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, Plain, Record
 
@@ -261,6 +262,7 @@ async def test_chat_singing_does_not_take_effect_arguments(plugin):
 async def test_page_requires_login(plugin):
     plugin.request.username = ""
     assert (await plugin.route("state")())["status"] == 401
+    assert (await plugin.route("groups/names")())["status"] == 401
     assert (await plugin.route("settings/save")())["status"] == 401
     assert (await plugin.route("library/list")())["status"] == 401
     assert (await plugin.route("library/import")())["status"] == 401
@@ -274,6 +276,65 @@ async def test_state_hides_token(plugin):
     assert "replicate_api_token" not in state["settings"]
     assert TOKEN not in json.dumps(state, ensure_ascii=False)
     assert state["settings"]["key_configured"] is True
+
+
+async def test_group_names_match_only_saved_whitelist_ids(plugin):
+    plugin.config["allowed_group_ids"] = [123, "456", "789"]
+    client = SimpleNamespace(
+        _wsr_api_clients={"1001": object(), "1002": object(), "1003": object()},
+        call_action=AsyncMock(
+            side_effect=[
+                [
+                    {"group_id": 123, "group_name": "点歌群"},
+                    {"group_id": 999, "group_name": "其他群"},
+                ],
+                {
+                    "status": "ok",
+                    "data": [{"group_id": "456", "group_name": "夜间歌房"}],
+                },
+                RuntimeError("disconnected"),
+            ]
+        ),
+    )
+    onebot = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp"), get_client=lambda: client
+    )
+    other = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="webchat"), get_client=Mock()
+    )
+    plugin.instance.context.platform_manager = SimpleNamespace(
+        get_insts=lambda: [other, onebot]
+    )
+
+    assert await plugin.route("groups/names")() == {
+        "names": {"123": "点歌群", "456": "夜间歌房"}
+    }
+    client.call_action.assert_has_awaits(
+        [call("get_group_list", self_id=bot_id) for bot_id in ("1001", "1002", "1003")]
+    )
+    other.get_client.assert_not_called()
+    assert plugin.config["allowed_group_ids"] == [123, "456", "789"]
+
+
+async def test_group_names_recover_after_offline_and_skip_empty_whitelist(plugin):
+    action = AsyncMock(
+        side_effect=[OSError("offline"), [{"group_id": 123, "group_name": "新群名"}]]
+    )
+    adapter = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp"),
+        get_client=lambda: SimpleNamespace(call_action=action),
+    )
+    manager = SimpleNamespace(get_insts=Mock(return_value=[adapter]))
+    plugin.instance.context.platform_manager = manager
+
+    assert await plugin.route("groups/names")() == {"names": {}}
+    assert await plugin.route("groups/names")() == {"names": {"123": "新群名"}}
+    action.assert_has_awaits([call("get_group_list"), call("get_group_list")])
+
+    plugin.config["allowed_group_ids"] = []
+    manager.get_insts.reset_mock()
+    assert await plugin.route("groups/names")() == {"names": {}}
+    manager.get_insts.assert_not_called()
 
 
 async def test_save_round_trip_and_stale_revision(plugin):

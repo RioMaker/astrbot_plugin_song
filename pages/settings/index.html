@@ -25,6 +25,7 @@
           <p id="admin-qq-help" class="help">管理员可直接私聊，在私聊和已开放群里点歌均免冷却、每日次数和同时生成上限。</p>
           <label class="label" for="groups">群白名单 <span id="group-count" class="small-status"></span></label>
           <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号；留空 = 所有群都不能使用"></textarea>
+          <ul id="whitelist-groups" class="group-list" aria-label="白名单群名" tabindex="0" hidden></ul>
           <p class="help">默认全部拒绝：只有列在这里的群可以点歌。其他群里点歌指令会被静默忽略，AI 也无法调用唱歌工具。</p>
           <label class="check-row"><input id="allow-private" type="checkbox">允许普通用户私聊点歌</label>
           <label class="check-row"><input id="library-only" type="checkbox">普通用户仅播放已入库歌曲</label>
