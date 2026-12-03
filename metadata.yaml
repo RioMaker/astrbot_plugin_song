@@ -1,8 +1,8 @@
 name: astrbot_plugin_song
 display_name: AI 点歌
-short_desc: 网易云点歌 + Replicate RVC 翻唱，群白名单默认全部拒绝。
-desc: 用自定义 RVC 音色翻唱网易云歌曲片段。只有白名单中的群可以使用，配置页可管理白名单、音色库、片段时长并试听与试唱。
-version: "0.1.0"
+short_desc: 预生成歌库与网易云 AI 翻唱，按群白名单开放。
+desc: 播放预生成翻唱成品，也支持用自定义 RVC 音色在线翻唱网易云歌曲。配置页支持导入 MP3、用 FlowBee 预生成及管理音色。
+version: "0.2.0"
 author: Rio
 repo: ""
 astrbot_version: ">=4.29.4,<5"

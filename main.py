@@ -17,7 +17,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import media
+from . import flowbee, library, media
 from .netease import MusicError
 from .replicate_api import ReplicateError
 from .settings import (
@@ -39,10 +39,12 @@ _MIX_TOKEN = re.compile(r"\s+((?:带)?伴奏([+-]?\d{1,3})?)\s*$")
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
 MAX_TEST_JOBS = 20
 MAX_TEST_AUDIO_BYTES = 12 * 1024 * 1024
+LIBRARY_PAGE_SIZE = 12
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员把本群加入白名单。"
 USAGE = (
     "🎤 AI 点歌\n"
     "/点歌 歌名 [音色名]　用指定音色唱一段（音色可省略）\n"
+    "/歌库 [关键词]　查看已入库的成品，可用编号直接点歌\n"
     "/点歌 歌名 [音色名] 伴奏[±dB]　带伴奏，如 伴奏、伴奏-6、伴奏+3\n"
     "/音色　查看可用音色\n"
     "也可以直接对我说「用某某的声音唱一首《歌名》」。"
@@ -54,7 +56,7 @@ def command_arg(event, name):
     return text[len(name) :].strip() if text.startswith(name) else text
 
 
-def parse_request(settings, text):
+def parse_request(settings, text, stored_voices=()):
     """Split ``歌名 [音色] [伴奏±dB]``; an unknown last word stays in the title."""
     mix = {}
     match = _MIX_TOKEN.search(text)
@@ -62,13 +64,12 @@ def parse_request(settings, text):
         gain = int(match.group(2) or 0)
         mix["instrumental_volume"] = max(VOLUME_MIN, min(VOLUME_MAX, gain))
         text = text[: match.start()].strip()
-    song, voice = text, None
     parts = text.rsplit(maxsplit=1)
-    if len(parts) == 2:
-        voice = settings.find_voice(parts[1])
-        if voice:
-            song = parts[0].strip()
-    return song, voice or settings.resolve_voice(), mix
+    if len(parts) == 2 and (
+        settings.find_voice(parts[1]) or parts[1].casefold() in stored_voices
+    ):
+        return parts[0], parts[1], mix
+    return text, "", mix
 
 
 def _gain(value):
@@ -87,13 +88,19 @@ class SongPlugin(Star):
         data_dir = Path(get_astrbot_data_path()) / "plugin_data" / PLUGIN_NAME
         self.singer = Singer(data_dir)
         self.usage = UsageLog(data_dir / "usage.json")
+        self.library = library.SongLibrary(data_dir / "library")
         self._tasks = set()
         self._queued = 0
         self._tests = {}
+        self._library_job = None
         self._config_lock = asyncio.Lock()
         for path, handler, method in (
             ("state", self.page_state, "GET"),
             ("settings/save", self.page_save, "POST"),
+            ("library/list", self.page_library_list, "GET"),
+            ("library/import", self.page_library_import, "POST"),
+            ("library/generate", self.page_library_generate, "POST"),
+            ("library/progress", self.page_library_progress, "GET"),
             ("replicate/check", self.page_check, "POST"),
             ("test/start", self.page_test_start, "POST"),
             ("test/<job_id>", self.page_test_status, "GET"),
@@ -129,6 +136,8 @@ class SongPlugin(Star):
 
     async def _submit(self, event, settings, song, voice, mix):
         """Book a slot and start generation; returns a refusal text or ``None``."""
+        if settings.library_only:
+            return "歌库里没有匹配的成品。可以用 /歌库 查看已入库歌曲。"
         if not settings.token():
             return "管理员还没有配置 Replicate API Token。"
         if voice is None:
@@ -148,6 +157,31 @@ class SongPlugin(Star):
         # of AstrBot's tool_call_timeout.
         self._spawn(self._generate(event, settings, song, voice, mix, ticket))
         return None
+
+    def _play_stored(self, event, settings, songs, song, voice_name, mix):
+        reference = library.is_reference(song)
+        if mix and settings.allow_user_mix:
+            if reference or settings.library_only:
+                return "歌库音频按成品播放，去掉伴奏或和声参数即可点播。"
+            return None
+        voice = settings.resolve_voice(voice_name)
+        aliases = (voice.name, voice.label) if voice else ()
+        matches = library.matches(
+            songs,
+            song,
+            voices=(voice_name, *aliases) if voice_name else (),
+            default_voices=aliases if not voice_name else (),
+        )
+        if len(matches) > 1:
+            listed = "\n".join(
+                f"{item.label}　{item.reference}" for item in matches[:5]
+            )
+            return f"歌库匹配到多个版本，可用 /点歌 编号 选中一首。\n{listed}"
+        if not matches:
+            return "歌库里没有与该编号和音色匹配的成品。" if reference else None
+        track = matches[0]
+        self._spawn(self._send_audio(event, track.path))
+        return f"🎵 正在发送歌库里的{track.label}。"
 
     async def _generate(self, event, settings, song, voice, mix, ticket):
         user, group = self._keys(event)
@@ -190,7 +224,7 @@ class SongPlugin(Star):
                 logger.warning(
                     "[点歌] 音频发送失败，换一种方式：%s", type(exc).__name__
                 )
-        await self._send_text(event, "⚠️ 歌曲已生成，但语音和文件都发送失败了。")
+        await self._send_text(event, "⚠️ 歌曲的语音和文件都发送失败了。")
 
     def _voice_lines(self, settings):
         lines = []
@@ -209,14 +243,45 @@ class SongPlugin(Star):
         if settings is None:
             return
         text = command_arg(event, "点歌")
-        song, voice, mix = parse_request(settings, text) if text else ("", None, {})
-        if not song:
+        if not text:
             yield event.plain_result(USAGE)
+            return
+        songs = await self.library.songs()
+        stored_voices = {song.voice.casefold() for song in songs if song.voice}
+        song, voice_name, mix = parse_request(settings, text, stored_voices)
+        response = self._play_stored(event, settings, songs, song, voice_name, mix)
+        if response:
+            yield event.plain_result(response)
+            return
+        voice = settings.resolve_voice(voice_name)
+        if voice_name and voice is None and not settings.library_only:
+            yield event.plain_result(f"歌库没有「{voice_name}」的这个版本。")
             return
         refusal = await self._submit(event, settings, song, voice, mix)
         yield event.plain_result(
             refusal
             or f"🎤 收到，正在用「{voice.label}」生成《{song}》……（冷启动最长约 4 分钟）"
+        )
+
+    @filter.command("歌库")
+    async def command_library(self, event: AstrMessageEvent):
+        if self._session_settings(event) is None:
+            return
+        keyword = command_arg(event, "歌库")
+        matches = library.search(await self.library.songs(), keyword)
+        if not matches:
+            yield event.plain_result(
+                "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
+            )
+            return
+        lines = [
+            f"{song.label}　{song.reference}" for song in matches[:LIBRARY_PAGE_SIZE]
+        ]
+        tail = "\n可用 /点歌 编号 播放。"
+        if len(matches) > LIBRARY_PAGE_SIZE:
+            tail += "用 /歌库 关键词 缩小范围。"
+        yield event.plain_result(
+            f"🎵 歌库 · {len(matches)} 首\n" + "\n".join(lines) + tail
         )
 
     @filter.command("音色")
@@ -251,13 +316,13 @@ class SongPlugin(Star):
         instrumental_volume: int = None,
         backup_vocals_volume: int = None,
     ) -> str:
-        """用 AI 音色翻唱一段歌曲，完成后音频会自动发送到当前会话。
+        """播放歌库成品或用 AI 音色在线翻唱，音频会发到当前会话。
 
         生成需要几十秒到几分钟，调用后告诉用户稍等即可，不要重复调用。
         如果用户说唱的不是这首，先用 confirm_song 获取候选让用户选择。
 
         Args:
-            song(string): 歌曲名，可带歌手名；用户确认过的网易云歌曲链接也可以。
+            song(string): 歌名，可带原唱名，也可传歌库编号或用户确认过的网易云链接。
             voice(string): 音色名，可先调用 list_sing_voices 查看；不指定则用默认音色。
             instrumental_volume(number): 伴奏增益 dB，-60～12；仅当用户明确要伴奏时传 0，否则不传（纯人声）。
             backup_vocals_volume(number): 和声增益 dB，-60～12；仅当用户明确要和声时传 0。
@@ -268,10 +333,7 @@ class SongPlugin(Star):
         song = (song or "").strip()
         if not song:
             return "缺少歌曲名。"
-        chosen = settings.resolve_voice((voice or "").strip())
-        if voice and chosen is None:
-            names = "、".join(v.name for v in settings.voice_list()) or "无"
-            return f"没有名为「{voice}」的音色。可用音色：{names}"
+        voice_name = (voice or "").strip()
         mix = {
             key: value
             for key, value in (
@@ -280,6 +342,15 @@ class SongPlugin(Star):
             )
             if value is not None
         }
+        response = self._play_stored(
+            event, settings, await self.library.songs(), song, voice_name, mix
+        )
+        if response:
+            return response
+        chosen = settings.resolve_voice(voice_name)
+        if voice_name and chosen is None and not settings.library_only:
+            names = "、".join(v.name for v in settings.voice_list()) or "无"
+            return f"没有名为「{voice_name}」的音色。可用在线音色：{names}"
         refusal = await self._submit(event, settings, song, chosen, mix)
         return refusal or "已开始生成，完成后音频会自动发送到当前会话，请告诉用户稍等。"
 
@@ -293,14 +364,32 @@ class SongPlugin(Star):
             song(string): 用户说的歌名。
             limit(number): 候选数量，1～5，默认 3。
         """
-        if self._session_settings(event) is None:
+        settings = self._session_settings(event)
+        if settings is None:
             return DENIED_TOOL
         try:
             count = max(1, min(5, int(limit)))
         except (TypeError, ValueError, OverflowError):
             count = 3
+        query = (song or "").strip()
+        songs = await self.library.songs()
+        stored = (
+            (library.matches(songs, query) or library.search(songs, query))
+            if query
+            else []
+        )
+        if stored:
+            return json.dumps(
+                {
+                    "candidates": [entry.public() for entry in stored[:count]],
+                    "next": "让用户选择后，把该条的 reference 作为 song 传给 sing_song。",
+                },
+                ensure_ascii=False,
+            )
+        if settings.library_only:
+            return "歌库没有匹配的歌曲。"
         try:
-            candidates = await self.singer.candidates((song or "").strip(), count)
+            candidates = await self.singer.candidates(query, count)
         except MusicError as exc:
             return str(exc)
         if not candidates:
@@ -309,6 +398,34 @@ class SongPlugin(Star):
             {
                 "candidates": candidates,
                 "next": "把候选报给用户；用户选定后，把那条的 url 作为 song 传给 sing_song。",
+            },
+            ensure_ascii=False,
+        )
+
+    @filter.llm_tool(name="list_stored_songs")
+    async def list_stored_songs_tool(
+        self, event: AstrMessageEvent, keyword: str = "", page: int = 1
+    ) -> str:
+        """列出可以立即播放的歌库成品，把 reference 交给 sing_song 点播。
+
+        Args:
+            keyword(string): 可选关键词，匹配歌名、原唱或音色。
+            page(number): 页码，从 1 开始。
+        """
+        if self._session_settings(event) is None:
+            return DENIED_TOOL
+        try:
+            page = max(1, int(page))
+        except (TypeError, ValueError, OverflowError):
+            page = 1
+        matches = library.search(await self.library.songs(), (keyword or "").strip())
+        start = (page - 1) * LIBRARY_PAGE_SIZE
+        end = start + LIBRARY_PAGE_SIZE
+        return json.dumps(
+            {
+                "songs": [song.public() for song in matches[start:end]],
+                "total": len(matches),
+                "next_page": page + 1 if end < len(matches) else None,
             },
             ensure_ascii=False,
         )
@@ -347,7 +464,7 @@ class SongPlugin(Star):
                 return json_response(await handler(**params))
             except SettingsError as exc:
                 return error_response(str(exc), status_code=exc.status_code)
-            except (SingError, ReplicateError, MusicError) as exc:
+            except (SingError, ReplicateError, MusicError, media.MediaError) as exc:
                 return error_response(str(exc), status_code=400)
             except Exception as exc:
                 logger.warning("[点歌] 页面请求失败：%s", type(exc).__name__)
@@ -381,6 +498,7 @@ class SongPlugin(Star):
             "config_error": config_error,
             "version": VERSION,
             "token_env": TOKEN_ENV,
+            "flowbee_key_configured": bool(flowbee.api_key()),
             "pitch_modes": PITCH_MODES,
             "genders": GENDERS,
             "volume_range": [VOLUME_MIN, VOLUME_MAX],
@@ -390,6 +508,54 @@ class SongPlugin(Star):
 
     async def page_state(self):
         return await self._state()
+
+    async def page_library_list(self):
+        return {
+            "songs": [song.public() for song in await self.library.songs()],
+            "job": self._library_job,
+        }
+
+    async def page_library_import(self):
+        song = await self.library.import_mp3(await self._body())
+        return {"song": song.public()}
+
+    async def page_library_generate(self):
+        song = self.library.new_song(await self._body())
+        key = flowbee.api_key()
+        if not key:
+            raise SettingsError(f"请配置 AstrBot 进程的 {flowbee.KEY_ENV} 环境变量。")
+        if self._library_job and self._library_job["status"] == "running":
+            raise SettingsError("已有一首歌在预生成，请等待入库。", 409)
+        if not media.ffmpeg_path():
+            raise SettingsError("服务器未安装 ffmpeg，无法校验并保存音频。")
+        settings = self.settings()
+        job = {
+            "status": "running",
+            "title": song.title,
+        }
+        self._library_job = job
+        self._spawn(self._generate_library(job, song, key, settings))
+        return {"job": job}
+
+    async def page_library_progress(self):
+        return {"job": self._library_job}
+
+    async def _generate_library(self, job, song, key, settings):
+        try:
+            audio = await flowbee.generate(
+                await self.singer.session(),
+                key,
+                flowbee.build_payload(song, settings),
+                settings.prediction_timeout_seconds,
+            )
+            await self.library.save_mp3(song, audio)
+        except (flowbee.FlowBeeError, media.MediaError, SettingsError) as exc:
+            job.update(status="failed", error=str(exc))
+        except Exception as exc:
+            logger.warning("[点歌] FlowBee 入库失败：%s", type(exc).__name__)
+            job.update(status="failed", error="FlowBee 入库失败，请查看 AstrBot 日志。")
+        else:
+            job.update(status="succeeded", song=song.public())
 
     async def page_save(self):
         payload = await self._body()
@@ -429,6 +595,8 @@ class SongPlugin(Star):
     async def page_test_start(self):
         payload = await self._body()
         settings = self.settings()
+        if settings.library_only:
+            raise SettingsError("当前仅播放已入库歌曲，请先关闭该设置再在线试唱。")
         song = payload.get("song")
         if not isinstance(song, str) or not 0 < len(song.strip()) <= 80:
             raise SettingsError("试唱歌名需为 1～80 个字符。")

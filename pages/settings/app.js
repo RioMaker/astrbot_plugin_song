@@ -6,6 +6,7 @@ const EDITOR = [["v-name", "name"], ["v-label", "label"], ["v-url", "model_url"]
 const NUMBERS = [["timeout", "prediction_timeout_seconds"], ["clip-start", "clip_start"], ["clip-duration", "clip_duration"], ["pitch", "pitch"], ["instrumental", "instrumental_volume"], ["backup", "backup_vocals_volume"], ["cooldown", "cooldown_seconds"], ["per-user", "per_user_daily"], ["per-group", "per_group_daily"], ["total", "total_daily"], ["concurrent", "max_concurrent"]];
 let state = null;
 let voices = [];
+let storedSongs = [];
 let busy = false;
 let dirty = false;
 let editing = -1;
@@ -61,7 +62,7 @@ function renderTestVoices() {
   select.replaceChildren();
   for (const v of state.settings.voices) select.add(new Option(`${v.label}（${v.name}）`, v.name));
   if (state.settings.voices.some((v) => v.name === current)) select.value = current;
-  $("test-start").disabled = !state.settings.voices.length;
+  $("test-start").disabled = state.settings.library_only || !state.settings.voices.length;
 }
 
 function voiceCard(v, index, defaultName) {
@@ -175,7 +176,7 @@ function applyEditor() {
 function renderWarnings() {
   const lines = [];
   if (state.config_error) lines.push(`当前配置无效：${state.config_error} 页面显示的是默认值，保存后将覆盖。`);
-  if (!state.runtime.ffmpeg) lines.push("服务器未检测到 ffmpeg，无法截取歌曲片段。请安装 ffmpeg 并加入 PATH 后重启 AstrBot。");
+  if (!state.runtime.ffmpeg) lines.push("服务器未检测到 ffmpeg，无法校验导入音频或截取歌曲片段。请安装 ffmpeg 并加入 PATH 后重启 AstrBot。");
   if (state.runtime.last_error) lines.push(`最近一次生成失败：${state.runtime.last_error}`);
   $("warnings").textContent = lines.join("\n");
   $("warnings").hidden = !lines.length;
@@ -187,6 +188,7 @@ function render(next) {
   $("token-env").textContent = state.token_env;
   $("enabled").checked = s.enabled;
   $("allow-private").checked = s.allow_private;
+  $("library-only").checked = s.library_only;
   $("allow-user-mix").checked = s.allow_user_mix;
   $("groups").value = s.allowed_group_ids.join("\n");
   $("token").value = "";
@@ -205,19 +207,31 @@ function render(next) {
   renderTestVoices();
   const u = state.usage;
   $("usage").textContent = `最近 24 小时：${u.total_24h} 首 · ${u.active_users} 位用户`;
-  const badge = $("connection");
-  const groups = s.allowed_group_ids.length;
-  badge.textContent = !s.enabled ? "插件已停用" : !s.key_configured ? "等待配置 Token" : !voices.length ? "等待添加音色" : groups ? `已向 ${groups} 个群开放` : "白名单为空 · 全部拒绝";
-  badge.className = `badge${s.enabled && s.key_configured && voices.length && groups ? " ready" : ""}`;
+  renderConnection();
   renderWarnings();
   updateGroupCount();
   dirty = false;
   $("save-state").textContent = "设置已同步";
   setBusy(false);
 }
+function renderConnection() {
+  const s = state.settings;
+  const groups = s.allowed_group_ids.length;
+  const canPlay = storedSongs.length || (!s.library_only && s.key_configured && s.voices.some((v) => v.enabled));
+  const badge = $("connection");
+  badge.className = "badge";
+  if (!s.enabled) badge.textContent = "插件已停用";
+  else if (!groups && !s.allow_private) badge.textContent = "白名单为空 · 未开放私聊";
+  else if (!canPlay) badge.textContent = "等待导入歌曲或配置在线翻唱";
+  else {
+    badge.textContent = groups ? `已向 ${groups} 个群开放` : "已开放私聊";
+    badge.classList.add("ready");
+  }
+}
 function changes() {
   const result = {
     enabled: $("enabled").checked,
+    library_only: $("library-only").checked,
     allow_private: $("allow-private").checked,
     allow_user_mix: $("allow-user-mix").checked,
     allowed_group_ids: groupList(),
@@ -279,6 +293,129 @@ $("check").addEventListener("click", async () => {
   }
 });
 
+function storedStatus(message, error = false) {
+  $("stored-status").textContent = message;
+  $("stored-status").classList.toggle("error", error);
+}
+
+function setStoredBusy(value) {
+  $("stored-import").disabled = value;
+  $("stored-generate").disabled = value || !state.flowbee_key_configured;
+}
+
+function renderStoredSongs() {
+  const query = $("stored-search").value.trim().toLowerCase();
+  const list = $("stored-list");
+  list.replaceChildren();
+  for (const song of storedSongs) {
+    const details = [song.artist, song.voice].filter(Boolean).join(" · ");
+    if (query && !`${song.title} ${details} ${song.reference}`.toLowerCase().includes(query)) continue;
+    const entry = el("li");
+    const label = el("div");
+    label.append(el("strong", "", song.title));
+    if (details) label.append(el("small", "muted", details));
+    entry.append(label, el("code", "", `/点歌 ${song.reference}`));
+    list.append(entry);
+  }
+  if (!list.children.length) {
+    list.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
+  }
+  $("stored-count").textContent = `${storedSongs.length} 首`;
+}
+
+function readAudioBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(",", 2)[1]);
+    reader.onerror = () => reject(new Error("读取 MP3 失败。"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function storedFields() {
+  return {
+    title: $("stored-title").value.trim(),
+    artist: $("stored-artist").value.trim(),
+    voice: $("stored-voice").value.trim(),
+    netease_id: $("stored-source").value.trim(),
+  };
+}
+
+function storedAdded(song) {
+  storedSongs = storedSongs.filter((entry) => entry.reference !== song.reference);
+  storedSongs.push(song);
+  storedSongs.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
+  $("stored-search").value = "";
+  renderStoredSongs();
+  renderConnection();
+  storedStatus(`《${song.title}》已入库。`);
+}
+
+$("stored-search").addEventListener("input", renderStoredSongs);
+$("stored-file").addEventListener("change", () => {
+  const file = $("stored-file").files[0];
+  if (file && !$("stored-title").value.trim()) {
+    $("stored-title").value = file.name.replace(/\.mp3$/i, "").slice(0, 80);
+  }
+});
+$("stored-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = $("stored-import");
+  if (submit.disabled) return;
+  const file = $("stored-file").files[0];
+  if (!file || !/\.mp3$/i.test(file.name) || !file.size || file.size > 10 * 1024 * 1024) {
+    storedStatus("请选择不超过 10 MiB 的 MP3。", true);
+    return;
+  }
+  const fields = storedFields();
+  setStoredBusy(true);
+  storedStatus("正在上传和校验 MP3…");
+  try {
+    const result = await bridge.apiPost("library/import", {
+      ...fields,
+      audio_base64: await readAudioBase64(file),
+    });
+    $("stored-form").reset();
+    storedAdded(result.song);
+  } catch (error) {
+    storedStatus(error.message || "导入失败。", true);
+  } finally {
+    setStoredBusy(false);
+  }
+});
+
+function showStoredJob(job) {
+  if (job?.status === "running") {
+    setStoredBusy(true);
+    storedStatus(`FlowBee 正在生成《${job.title}》…`);
+    setTimeout(async () => {
+      try {
+        showStoredJob((await bridge.apiGet("library/progress")).job);
+      } catch (error) {
+        setStoredBusy(false);
+        storedStatus(error.message || "查询失败，刷新页面可继续查看。", true);
+      }
+    }, 3000);
+    return;
+  }
+  setStoredBusy(false);
+  if (job?.status === "succeeded") storedAdded(job.song);
+  if (job?.status === "failed") storedStatus(job.error, true);
+}
+
+$("stored-generate").addEventListener("click", async () => {
+  const fields = storedFields();
+  if (!fields.title) { $("stored-title").reportValidity(); return; }
+  setStoredBusy(true);
+  storedStatus("正在提交 FlowBee 任务…");
+  try {
+    showStoredJob((await bridge.apiPost("library/generate", fields)).job);
+  } catch (error) {
+    setStoredBusy(false);
+    storedStatus(error.message || "提交失败。", true);
+  }
+});
+
 function testStatus(message, error = false) {
   $("test-status").textContent = message;
   $("test-status").classList.toggle("error", error);
@@ -306,11 +443,11 @@ function pollTest(id) {
         setTimeout(tick, 3000);
         return;
       }
-      $("test-start").disabled = false;
+      $("test-start").disabled = state.settings.library_only;
       if (job.status === "failed") { testStatus(job.error || "试唱失败。", true); return; }
       await showTestAudio(job);
     } catch (error) {
-      $("test-start").disabled = false;
+      $("test-start").disabled = state.settings.library_only;
       testStatus(error.message || "查询试唱状态失败。", true);
     }
   };
@@ -339,6 +476,19 @@ async function initialize() {
   if (!bridge) throw new Error("请从 AstrBot 管理面板的插件详情中打开本页面。");
   await bridge.ready();
   render(await bridge.apiGet("state"));
+  $("stored-flowbee-help").textContent = state.flowbee_key_configured
+    ? "FlowBee 按已保存的起点、时长、升降调和伴奏参数生成，费用计入你的 FlowBee 账户。"
+    : "设置 AstrBot 进程的 FLOWBEE_API_KEY 后，可从这里预生成并直接入库。";
+  try {
+    const catalog = await bridge.apiGet("library/list");
+    storedSongs = catalog.songs;
+    renderStoredSongs();
+    renderConnection();
+    showStoredJob(catalog.job);
+  } catch (error) {
+    $("stored-count").textContent = "读取失败";
+    storedStatus(error.message || "无法读取歌库，请刷新页面。", true);
+  }
 }
 initialize().catch((error) => {
   $("connection").textContent = "连接未完成";

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>AI 点歌 · 设置与音色库</title>
+  <title>AI 点歌 · 设置与歌库</title>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
@@ -24,6 +24,7 @@
           <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号；留空 = 所有群都不能使用"></textarea>
           <p class="help">默认全部拒绝：只有列在这里的群可以点歌。其他群里点歌指令会被静默忽略，AI 也无法调用唱歌工具。</p>
           <label class="check-row"><input id="allow-private" type="checkbox">允许私聊点歌</label>
+          <label class="check-row"><input id="library-only" type="checkbox">仅播放已入库歌曲</label>
         </section>
 
         <section class="panel">
@@ -58,7 +59,7 @@
         </section>
 
         <section class="panel">
-          <div class="section-head"><div><span class="step">04</span><h3>使用限制</h3></div><span id="usage" class="small-status"></span></div>
+          <div class="section-head"><div><span class="step">04</span><h3>在线生成限制</h3></div><span id="usage" class="small-status"></span></div>
           <div class="grid five">
             <div><label class="label" for="cooldown">每人间隔（秒）</label><input id="cooldown" type="number" required min="0" max="86400" step="1"></div>
             <div><label class="label" for="per-user">每人 / 24h</label><input id="per-user" type="number" required min="0" max="10000" step="1"></div>
@@ -105,6 +106,31 @@
       </fieldset>
       <div class="save-bar"><span id="save-state" class="small-status">正在读取设置…</span><button id="save" class="primary" type="submit" disabled>保存全部设置</button></div>
     </form>
+
+    <section class="panel stored-panel">
+      <div class="section-head"><h3>预生成歌库</h3><span id="stored-count" class="small-status">正在读取…</span></div>
+      <form id="stored-form">
+        <div class="grid three">
+          <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
+          <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
+          <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text" maxlength="40"></div>
+        </div>
+        <div class="grid stored-fields">
+          <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
+          <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
+        </div>
+        <div class="inline-actions">
+          <button id="stored-import" class="primary" type="submit" disabled>导入歌库</button>
+          <button id="stored-generate" class="secondary" type="button" disabled>FlowBee 生成并入库</button>
+          <span id="stored-status" class="small-status" role="status" aria-live="polite"></span>
+        </div>
+        <p id="stored-flowbee-help" class="help"></p>
+      </form>
+      <div class="toolbar stored-toolbar">
+        <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、原唱或音色">
+      </div>
+      <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"></ul>
+    </section>
 
     <section class="panel test-panel">
       <div class="section-head"><div><span class="step">06</span><h3>试唱</h3></div><span class="small-status">使用已保存的设置，会产生 Replicate 费用</span></div>

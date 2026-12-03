@@ -1,5 +1,6 @@
 {
   "enabled": {"type": "bool", "description": "启用 AI 点歌", "default": true},
+  "library_only": {"type": "bool", "description": "仅播放已入库歌曲", "default": false, "hint": "开启后，歌库未命中时直接提示，不调用在线翻唱。"},
   "allowed_group_ids": {"type": "list", "description": "允许点歌的 QQ 群（白名单）", "default": [], "obvious_hint": true, "hint": "只填群号。留空表示所有群都不能使用（默认全部拒绝）。推荐在插件页面「点歌设置」中管理。"},
   "allow_private": {"type": "bool", "description": "允许私聊点歌", "default": false},
   "replicate_api_token": {"type": "string", "description": "Replicate API Token", "secret": true, "default": "", "hint": "r8_ 开头。留空时读取 AstrBot 进程的 REPLICATE_API_TOKEN 环境变量。"},

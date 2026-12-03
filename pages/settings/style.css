@@ -66,3 +66,11 @@ audio{width:100%;height:36px}
 @media(max-width:760px){.shell{padding:18px 14px}.three,.five,.test-grid,.toolbar{grid-template-columns:1fr 1fr}.test-button{grid-column:1/-1}.panel{padding:18px}}
 @media(max-width:460px){.three,.five,.test-grid,.toolbar{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.stored-panel{margin-top:24px}
+.stored-fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+.stored-fields input[type=file]{max-width:100%}
+.stored-toolbar{margin-top:16px}
+.stored-list{max-height:24rem;overflow:auto;list-style:none;padding:0;margin:0}
+.stored-list li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 16px;padding:8px 0;border-bottom:1px solid var(--line)}
+.stored-list strong,.stored-list small{display:block}
+.stored-list code{overflow-wrap:anywhere}

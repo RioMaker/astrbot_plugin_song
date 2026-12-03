@@ -1,0 +1,123 @@
+"""Submit an explicitly requested preload to FlowBee and fetch its MP3."""
+
+import asyncio
+import os
+import re
+from urllib.parse import urlsplit
+
+import aiohttp
+
+from .library import MAX_AUDIO_BYTES
+
+KEY_ENV = "FLOWBEE_API_KEY"
+JOBS_URL = "https://flowbee.top/sing/v1/jobs"
+POLL_SECONDS = 3
+_JOB_ID = re.compile(r"job_[a-zA-Z0-9_-]{1,124}")
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=15)
+
+
+class FlowBeeError(Exception):
+    """An error safe to present in the admin page."""
+
+
+def api_key():
+    return os.environ.get(KEY_ENV, "").strip()
+
+
+def build_payload(song, settings):
+    payload = {
+        "model": "sing-song",
+        "start": settings.clip_start,
+        "duration": settings.clip_duration,
+        "pitch": settings.pitch,
+        "pitch_mode": settings.pitch_mode,
+        "instrumental_volume": settings.instrumental_volume,
+        "backup_vocals_volume": settings.backup_vocals_volume,
+    }
+    if song.netease_id:
+        payload["url"] = f"https://music.163.com/song?id={song.netease_id}"
+    else:
+        payload["song"] = " ".join(filter(None, (song.title, song.artist)))
+    if song.voice:
+        payload["voice"] = song.voice
+    return payload
+
+
+async def _job_request(session, method, url, headers, **kwargs):
+    async with session.request(
+        method,
+        url,
+        headers=headers,
+        timeout=_HTTP_TIMEOUT,
+        allow_redirects=False,
+        **kwargs,
+    ) as response:
+        if response.status in (401, 403):
+            raise FlowBeeError("FlowBee API Key 无效或没有唱歌权限。")
+        if response.status in (404, 405, 501) and method == "POST":
+            raise FlowBeeError("FlowBee 的预生成任务接口不可用，可上传已生成的 MP3。")
+        if not 200 <= response.status < 300:
+            operation = "提交" if method == "POST" else "查询"
+            raise FlowBeeError(f"FlowBee {operation}返回 HTTP {response.status}。")
+        try:
+            data = await response.json(content_type=None)
+        except ValueError as exc:
+            raise FlowBeeError("FlowBee 返回了无法识别的数据。") from exc
+        if not isinstance(data, dict):
+            raise FlowBeeError("FlowBee 返回了无法识别的数据。")
+        return data
+
+
+async def _wait_for_audio(session, headers, payload):
+    job = await _job_request(session, "POST", JOBS_URL, headers, json=payload)
+    job_id = job.get("id")
+    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        raise FlowBeeError("FlowBee 没有返回有效的任务编号。")
+    while True:
+        status = job.get("status")
+        if status == "succeeded":
+            return job.get("audio_url")
+        if status in ("failed", "canceled", "cancelled", "expired"):
+            raise FlowBeeError(f"FlowBee 生成未完成，可在 FlowBee 查看任务 {job_id}。")
+        await asyncio.sleep(POLL_SECONDS)
+        job = await _job_request(session, "GET", f"{JOBS_URL}/{job_id}", headers)
+
+
+async def _download(session, url):
+    if not isinstance(url, str):
+        raise FlowBeeError("FlowBee 没有返回可下载的 MP3。")
+    try:
+        location = urlsplit(url)
+        if location.scheme != "https" or not location.hostname or location.username:
+            raise ValueError
+    except ValueError as exc:
+        raise FlowBeeError("FlowBee 返回的 MP3 地址无效。") from exc
+
+    audio = bytearray()
+    async with session.get(
+        url, timeout=_HTTP_TIMEOUT, allow_redirects=False
+    ) as response:
+        if response.status != 200:
+            raise FlowBeeError(f"下载 FlowBee 音频失败（HTTP {response.status}）。")
+        async for chunk in response.content.iter_chunked(65536):
+            audio.extend(chunk)
+            if len(audio) > MAX_AUDIO_BYTES:
+                raise FlowBeeError(
+                    "FlowBee 生成的 MP3 超过 10 MiB，可缩短片段后再生成。"
+                )
+    if not audio:
+        raise FlowBeeError("FlowBee 生成的 MP3 为空。")
+    return audio
+
+
+async def generate(session, token, payload, timeout):
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        url = await asyncio.wait_for(
+            _wait_for_audio(session, headers, payload), timeout
+        )
+        return await _download(session, url)
+    except asyncio.TimeoutError as exc:
+        raise FlowBeeError("等待 FlowBee 超时，请先在 FlowBee 确认任务结果。") from exc
+    except aiohttp.ClientError as exc:
+        raise FlowBeeError("与 FlowBee 的连接中断，请先确认任务状态。") from exc
