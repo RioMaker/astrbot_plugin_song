@@ -48,6 +48,11 @@ def test_qq_ids_are_normalised_and_validated(key):
         {"generation_provider": []},
         {"generation_provider": "other"},
         {"flowbee_api_key": "sk x"},
+        {"sing_pending_reply": "正在生成 {title}"},
+        {"sing_ready_reply": "使用{voice}翻唱"},
+        {"sing_ready_reply": "播放的音色已设置"},
+        {"sing_stored_reply": "{title.__class__}"},
+        {"sing_stored_reply": "{title:10000000}"},
     ],
 )
 def test_unknown_and_mistyped_fields_rejected(bad):

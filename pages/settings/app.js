@@ -242,6 +242,9 @@ function render(next) {
   $("allow-user-mix").checked = s.allow_user_mix;
   $("groups").value = s.allowed_group_ids.join("\n");
   $("admin-qq-ids").value = s.admin_qq_ids.join("\n");
+  $("sing-pending-reply").value = s.sing_pending_reply;
+  $("sing-ready-reply").value = s.sing_ready_reply;
+  $("sing-stored-reply").value = s.sing_stored_reply;
   $("generation-provider").value = s.generation_provider;
   $("flowbee-key").value = "";
   $("clear-flowbee-key").checked = false;
@@ -334,6 +337,9 @@ function changes() {
     allow_user_mix: $("allow-user-mix").checked,
     allowed_group_ids: idList("groups"),
     admin_qq_ids: idList("admin-qq-ids"),
+    sing_pending_reply: $("sing-pending-reply").value.trim(),
+    sing_ready_reply: $("sing-ready-reply").value.trim(),
+    sing_stored_reply: $("sing-stored-reply").value.trim(),
     generation_provider: $("generation-provider").value,
     flowbee_api_key: $("flowbee-key").value.trim(),
     flowbee_voice: $("flowbee-voice").value.trim(),

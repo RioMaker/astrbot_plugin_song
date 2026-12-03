@@ -66,6 +66,18 @@
         </section>
 
         <section class="panel">
+          <div class="section-head"><h3>点歌回复</h3></div>
+          <label class="label" for="sing-pending-reply">生成中提示</label>
+          <textarea id="sing-pending-reply" rows="2" maxlength="300" aria-describedby="sing-pending-help"></textarea>
+          <p id="sing-pending-help" class="help"><code>{platform}</code> 表示生成平台。</p>
+          <label class="label" for="sing-ready-reply">生成完成提示</label>
+          <textarea id="sing-ready-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
+          <label class="label" for="sing-stored-reply">歌库播放提示</label>
+          <textarea id="sing-stored-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
+          <p id="sing-track-help" class="help"><code>{track}</code> 表示曲目信息，也可分别填 <code>{title}</code>（歌名）和 <code>{artist}</code>（原唱）。清空任一字段可恢复该项默认提示。</p>
+        </section>
+
+        <section class="panel">
           <div class="section-head"><div><span class="step">03</span><h3>演唱参数</h3></div></div>
           <div class="grid three">
             <div>

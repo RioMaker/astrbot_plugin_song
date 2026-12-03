@@ -72,23 +72,24 @@ class StoredSong:
     def command_reference(self):
         return f"#{self.number}" if self.number is not None else self.reference
 
-    @property
-    def label(self):
+    def label(self, *, include_voice=True):
         artist = f" — {self.artist}" if self.artist else ""
-        voice = f" · {self.voice}" if self.voice else ""
+        voice = f" · {self.voice}" if include_voice and self.voice else ""
         scope = " · 整首" if self.full_song else ""
         return f"《{self.title}》{artist}{voice}{scope}"
 
-    def public(self):
-        return {
+    def public(self, *, include_voice=True):
+        data = {
             "title": self.title,
             "artist": self.artist,
-            "voice": self.voice,
             "netease_id": self.netease_id,
             "full_song": self.full_song,
             "reference": self.reference,
             "number": self.number,
         }
+        if include_voice:
+            data["voice"] = self.voice
+        return data
 
 
 def is_reference(query):
@@ -97,12 +98,16 @@ def is_reference(query):
     )
 
 
-def search(songs, keyword):
+def search(songs, keyword, *, include_voice=True):
     key = _key(keyword)
     return [
         song
         for song in songs
-        if key in _key(f"{song.title} {song.artist} {song.voice} {song.reference}")
+        if key
+        in _key(
+            f"{song.title} {song.artist} {song.voice if include_voice else ''} "
+            f"{song.reference}"
+        )
     ]
 
 

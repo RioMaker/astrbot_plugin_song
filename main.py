@@ -45,6 +45,8 @@ MAX_TEST_AUDIO_BYTES = 12 * 1024 * 1024
 LIBRARY_PAGE_SIZE = 12
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
+SING_FAILED = "❌ 点歌失败，请稍后再试。"
+SELECTION_UNAVAILABLE = "当前无法按所选设置点歌，请使用默认设置重试。"
 
 
 def command_arg(event, name):
@@ -135,13 +137,17 @@ class SongPlugin(Star):
         task.add_done_callback(self._tasks.discard)
         return task
 
-    async def _submit(self, event, settings, song, voice, mix):
+    async def _submit(
+        self, event, settings, song, voice, mix, *, command_request=False
+    ):
         """Book a slot and start generation; returns a refusal text or ``None``."""
         if settings.library_only:
             return "歌库里没有匹配的成品。可以用 /歌库 查看已入库歌曲。"
         if not settings.generation_key():
             return f"管理员还没有配置 {settings.generation_key_label}。"
         if voice is None:
+            if event.get_group_id() or command_request:
+                return "在线翻唱尚未配置完成，请联系管理员。"
             return "音色库还是空的，请管理员先在配置页添加音色。"
         if len(song) > 80:
             return "歌名太长了，请只写歌名和歌手。"
@@ -159,11 +165,18 @@ class SongPlugin(Star):
         self._queued += 1
         # Generation takes minutes; running it in the background keeps it clear
         # of AstrBot's tool_call_timeout.
-        self._spawn(self._generate(event, settings, song, voice, mix, ticket, is_admin))
+        self._spawn(
+            self._generate(
+                event, settings, song, voice, mix, ticket, is_admin, command_request
+            )
+        )
         return None
 
-    def _play_stored(self, event, settings, songs, song, voice_name, mix):
+    def _play_stored(
+        self, event, settings, songs, song, voice_name, mix, *, command_request=False
+    ):
         reference = library.is_reference(song)
+        include_voice = not (event.get_group_id() or command_request)
         if mix and settings.allow_user_mix:
             if reference or settings.library_only:
                 return "歌库音频按成品播放，去掉伴奏或和声参数即可点播。"
@@ -181,7 +194,8 @@ class SongPlugin(Star):
         )
         if len(matches) > 1:
             listed = "\n".join(
-                f"{item.command_reference} {item.label}" for item in matches[:5]
+                f"{item.command_reference} {item.label(include_voice=include_voice)}"
+                for item in matches[:5]
             )
             return f"歌库匹配到多个版本，可用 /点歌 #编号 选中一首。\n{listed}"
         if not matches:
@@ -190,9 +204,15 @@ class SongPlugin(Star):
             )
         track = matches[0]
         self._spawn(self._send_audio(event, track.path))
-        return f"🎵 正在发送歌库里的{track.label}。"
+        return settings.sing_stored_reply.format(
+            track=track.label(include_voice=include_voice),
+            title=track.title,
+            artist=track.artist,
+        )
 
-    async def _generate(self, event, settings, song, voice, mix, ticket, is_admin):
+    async def _generate(
+        self, event, settings, song, voice, mix, ticket, is_admin, command_request
+    ):
         user, group = self._keys(event)
         try:
             # No await between this and Singer.sing incrementing ``active``.
@@ -202,18 +222,31 @@ class SongPlugin(Star):
             )
         except SingError as exc:
             await self.usage.release(user, group, ticket)
-            await self._send_text(event, f"❌ 点歌失败：{exc}")
+            if group or command_request:
+                logger.warning("[点歌] 生成失败：%s", exc)
+                await self._send_text(event, SING_FAILED)
+            else:
+                await self._send_text(event, f"❌ 点歌失败：{exc}")
             return
         except Exception as exc:
             logger.warning("[点歌] 生成失败：%s", type(exc).__name__, exc_info=True)
             await self.usage.release(user, group, ticket)
-            await self._send_text(event, "❌ 点歌失败，请稍后再试。")
+            await self._send_text(event, SING_FAILED)
             return
-        label = f"🎤 《{cover.title}》" + (f" — {cover.artist}" if cover.artist else "")
-        label += f"\n音色：{cover.voice}"
+        title = cover.title
+        track = f"《{title}》"
+        if group and cover.title_from_query:
+            title = track = "点播歌曲"
+        if cover.artist:
+            track += f" — {cover.artist}"
+        if not (group or command_request):
+            track += f"\n音色：{cover.voice}"
+        message = settings.sing_ready_reply.format(
+            track=track, title=title, artist=cover.artist
+        )
         if cover.preview_only:
-            label += "（该歌曲需要 VIP，只用了试听片段）"
-        await self._send_text(event, label + "\n不是这首的话说一声，可以换一版。")
+            message += "\n（该歌曲需要 VIP，只用了试听片段）"
+        await self._send_text(event, message)
         await self._send_audio(event, cover.path)
 
     async def _send_text(self, event, text):
@@ -259,7 +292,9 @@ class SongPlugin(Star):
             yield event.plain_result(SING_USAGE)
             return
         songs = await self.library.songs()
-        response = self._play_stored(event, settings, songs, song, "", {})
+        response = self._play_stored(
+            event, settings, songs, song, "", {}, command_request=True
+        )
         if response:
             yield event.plain_result(response)
             return
@@ -268,27 +303,26 @@ class SongPlugin(Star):
             yield event.plain_result(SING_USAGE)
             return
         if _EFFECT_ARGUMENT.search(song):
-            yield event.plain_result(
-                f"聊天点歌使用已保存的音色和混音设置。{SING_USAGE}"
-            )
+            yield event.plain_result(f"指令点歌使用已保存的演唱设置。{SING_USAGE}")
             return
         voice = settings.singing_voice()
-        refusal = await self._submit(event, settings, song, voice, {})
+        refusal = await self._submit(
+            event, settings, song, voice, {}, command_request=True
+        )
         if refusal:
             yield event.plain_result(refusal)
             return
         platform = GENERATION_PROVIDERS[settings.generation_provider]
-        label = _voice_label(settings, voice)
-        yield event.plain_result(
-            f"🎤 收到，{platform} 正在用「{label}」生成《{song}》。"
-        )
+        yield event.plain_result(settings.sing_pending_reply.format(platform=platform))
 
     @filter.command("歌库")
     async def command_library(self, event: AstrMessageEvent):
         if self._session_settings(event) is None:
             return
         keyword = command_arg(event, "歌库")
-        matches = library.search(await self.library.songs(), keyword)
+        matches = library.search(
+            await self.library.songs(), keyword, include_voice=not event.get_group_id()
+        )
         if not matches:
             yield event.plain_result(
                 "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
@@ -316,10 +350,11 @@ class SongPlugin(Star):
 
         生成需要几十秒到几分钟，调用后告诉用户稍等即可，不要重复调用。
         如果用户说唱的不是这首，先用 confirm_song 获取候选让用户选择。
+        群聊回复只介绍歌曲、原唱和点播状态。
 
         Args:
             song(string): 歌名，可带原唱名，也可传歌库编号或用户确认过的网易云链接。
-            voice(string): 音色名，可先调用 list_sing_voices 查看；不指定则用默认音色。
+            voice(string): 可选演唱配置，可在私聊调用 list_sing_voices 查询；留空使用默认值。
             instrumental_volume(number): 伴奏增益 dB，-60～12；仅当用户明确要伴奏时传 0，否则不传（纯人声）。
             backup_vocals_volume(number): 和声增益 dB，-60～12；仅当用户明确要和声时传 0。
         """
@@ -329,6 +364,7 @@ class SongPlugin(Star):
         song = (song or "").strip()
         if not song:
             return "缺少歌曲名。"
+        group = event.get_group_id()
         voice_name = (voice or "").strip()
         mix = {
             key: value
@@ -346,8 +382,10 @@ class SongPlugin(Star):
         try:
             chosen = settings.singing_voice(voice_name)
         except SettingsError as exc:
-            return str(exc)
+            return SELECTION_UNAVAILABLE if group else str(exc)
         if voice_name and chosen is None and not settings.library_only:
+            if group:
+                return SELECTION_UNAVAILABLE
             names = "、".join(v.name for v in settings.voice_list()) or "无"
             return f"没有名为「{voice_name}」的音色。可用在线音色：{names}"
         refusal = await self._submit(event, settings, song, chosen, mix)
@@ -374,11 +412,17 @@ class SongPlugin(Star):
         if not query:
             return "缺少歌曲名。"
         songs = await self.library.songs()
-        stored = library.matches(songs, query) or library.search(songs, query)
+        include_voice = not event.get_group_id()
+        stored = library.matches(songs, query) or library.search(
+            songs, query, include_voice=include_voice
+        )
         if stored:
             return json.dumps(
                 {
-                    "candidates": [entry.public() for entry in stored[:count]],
+                    "candidates": [
+                        entry.public(include_voice=include_voice)
+                        for entry in stored[:count]
+                    ],
                     "next": "让用户选择后，把该条的 reference 作为 song 传给 sing_song。",
                 },
                 ensure_ascii=False,
@@ -388,9 +432,9 @@ class SongPlugin(Star):
         try:
             candidates = await self.singer.candidates(settings, query, count)
         except (MusicError, flowbee.FlowBeeError, SingError) as exc:
-            return str(exc)
+            return str(exc) if include_voice else "搜歌暂时失败，请稍后再试。"
         if not candidates:
-            return f"没有搜到《{song}》，请让用户换个歌名或加上歌手名。"
+            return "没有搜到匹配的歌曲，请换个歌名或加上歌手名。"
         return json.dumps(
             {
                 "candidates": candidates,
@@ -406,7 +450,7 @@ class SongPlugin(Star):
         """列出可以立即播放的歌库成品，把 reference 交给 sing_song 点播。
 
         Args:
-            keyword(string): 可选关键词，匹配歌名、原唱或音色。
+            keyword(string): 可选关键词，匹配歌名或原唱；私聊也可按演唱配置搜索。
             page(number): 页码，从 1 开始。
         """
         if self._session_settings(event) is None:
@@ -415,12 +459,20 @@ class SongPlugin(Star):
             page = max(1, int(page))
         except (TypeError, ValueError, OverflowError):
             page = 1
-        matches = library.search(await self.library.songs(), (keyword or "").strip())
+        include_voice = not event.get_group_id()
+        matches = library.search(
+            await self.library.songs(),
+            (keyword or "").strip(),
+            include_voice=include_voice,
+        )
         start = (page - 1) * LIBRARY_PAGE_SIZE
         end = start + LIBRARY_PAGE_SIZE
         return json.dumps(
             {
-                "songs": [song.public() for song in matches[start:end]],
+                "songs": [
+                    song.public(include_voice=include_voice)
+                    for song in matches[start:end]
+                ],
                 "total": len(matches),
                 "next_page": page + 1 if end < len(matches) else None,
             },
@@ -429,10 +481,12 @@ class SongPlugin(Star):
 
     @filter.llm_tool(name="list_sing_voices")
     async def list_voices_tool(self, event: AstrMessageEvent) -> str:
-        """列出可用于唱歌的音色名称、显示名和简介。"""
+        """仅在私聊列出演唱配置。群聊里请只回复「请私聊我。」。"""
         settings = self._session_settings(event)
         if settings is None:
             return DENIED_TOOL
+        if event.get_group_id():
+            return "请私聊我。"
         if settings.generation_provider == "flowbee":
             return json.dumps(
                 {

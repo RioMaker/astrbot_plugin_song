@@ -45,6 +45,7 @@ class RenderedSong:
     artist: str
     seconds: int
     expected_seconds: int | float | None = None
+    title_from_query: bool = False
 
 
 def build_payload(song, settings, mix=None):
@@ -264,13 +265,15 @@ async def generate(session, token, song, settings, mix=None):
         raise FlowBeeError("等待 FlowBee 超时，请先在 FlowBee 确认任务结果。") from exc
     except aiohttp.ClientError as exc:
         raise FlowBeeError("与 FlowBee 的连接中断，请先确认任务状态。") from exc
+    title = result.get("title")
     seconds = result.get("duration_seconds")
     return RenderedSong(
         audio=audio,
-        title=str(result.get("title") or song.title),
+        title=str(title or song.title),
         artist=str(result.get("artist") or song.artist),
         seconds=seconds
         if type(seconds) is int and seconds > 0
         else payload["duration"],
         expected_seconds=expected_seconds,
+        title_from_query=not bool(title),
     )

@@ -29,6 +29,7 @@ class Cover:
     voice: str
     seconds: int
     preview_only: bool
+    title_from_query: bool = False
 
 
 def _clamp(value, minimum, maximum):
@@ -165,6 +166,7 @@ class Singer:
             voice=voice or "FlowBee 默认音色",
             seconds=result.seconds,
             preview_only=False,
+            title_from_query=result.title_from_query,
         )
 
     async def _sing_replicate(

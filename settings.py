@@ -3,6 +3,7 @@
 import os
 import re
 from dataclasses import asdict, dataclass, field
+from string import Formatter
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
@@ -29,6 +30,7 @@ _MODEL = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}/[a-z0-9][a-z0-9_.\-]{0,99}")
 _VERSION = re.compile(r"[0-9a-f]{64}")
 _QQ_ID = re.compile(r"[0-9]{1,30}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_VOICE_WORD = re.compile(r"音\s*色|声\s*线|\bvoices?\b", re.IGNORECASE)
 
 
 class SettingsError(ValueError):
@@ -71,6 +73,9 @@ class Settings:
     allowed_group_ids: list[str] = field(default_factory=list)
     admin_qq_ids: list[str] = field(default_factory=list)
     allow_private: bool = False
+    sing_pending_reply: str = "🎤 收到，{platform} 正在生成，请稍等。"
+    sing_ready_reply: str = "🎤 {track}\n不是这首的话说一声，可以换一版。"
+    sing_stored_reply: str = "🎵 正在发送歌库里的{track}。"
     default_voice: str = ""
     voices: list[dict] = field(default_factory=list)
     full_song: bool = False
@@ -166,15 +171,33 @@ class Settings:
         return self.resolve_voice(name)
 
 
-def _text(value, label, limit, required=False):
+def _text(value, label, limit, required=False, *, multiline=False):
     if not isinstance(value, str):
         raise SettingsError(f"{label} 必须是文本。")
     value = value.strip()
-    if len(value) > limit or _CONTROL.search(value):
+    if multiline:
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+    if len(value) > limit or _CONTROL.search(
+        value.replace("\n", "") if multiline else value
+    ):
         raise SettingsError(f"{label} 最多 {limit} 个字符，且不能包含控制字符。")
     if required and not value:
         raise SettingsError(f"{label} 不能为空。")
     return value
+
+
+def _sing_reply(value, label, fields):
+    template = _text(value, label, 300, multiline=True)
+    if _VOICE_WORD.search(template):
+        raise SettingsError(f"{label}会发送到群聊，请只填写歌曲和点播状态。")
+    try:
+        for _, name, spec, conversion in Formatter().parse(template):
+            if name is not None and (name not in fields or spec or conversion):
+                raise ValueError
+    except ValueError as exc:
+        placeholders = "、".join("{" + name + "}" for name in fields)
+        raise SettingsError(f"{label}可用的占位符为 {placeholders}。") from exc
+    return template
 
 
 def _https(value, label, required=False):
@@ -332,6 +355,14 @@ def validate_patch(values, strict_voices=True):
         result["replicate_model_version"] = version
     if "default_voice" in result:
         result["default_voice"] = _text(result["default_voice"], "默认音色", 32)
+    song_fields = ("track", "title", "artist")
+    for key, label, fields in (
+        ("sing_pending_reply", "生成中提示", ("platform",)),
+        ("sing_ready_reply", "生成完成提示", song_fields),
+        ("sing_stored_reply", "歌库播放提示", song_fields),
+    ):
+        if key in result:
+            result[key] = _sing_reply(result[key], label, fields) or allowed[key]
     for key, label in (("allowed_group_ids", "群号"), ("admin_qq_ids", "管理员 QQ 号")):
         if key not in result:
             continue

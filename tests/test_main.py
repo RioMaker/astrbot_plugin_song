@@ -146,10 +146,11 @@ async def test_admin_bypasses_quota_and_concurrency_without_charging_quota(
 async def test_listed_group_sings_and_sends_audio(plugin):
     event = Event("/点歌 晴天")
     replies = await collect(plugin.instance.command_sing(event))
-    assert "小雪" in replies[0] and "晴天" in replies[0]
+    assert replies == ["🎤 收到，Replicate 正在生成，请稍等。"]
     await drain(plugin.instance)
     assert plugin.fake.calls == [("晴天", "xue", {})]
     assert isinstance(event.sent[0], Plain) and "《晴天》" in event.sent[0].text
+    assert "小雪" not in event.sent[0].text and "音色" not in event.sent[0].text
     assert isinstance(event.sent[1], Record)
 
 
@@ -182,23 +183,35 @@ async def test_online_full_song_sends_as_private_voice(plugin):
     assert Path(event.sent[-1].file).read_bytes() == b"ID3fake"
 
 
-async def test_failure_refunds_usage(plugin):
+async def test_group_failure_hides_provider_details_and_refunds_usage(plugin, caplog):
     plugin.config["per_user_daily"] = 1
-    plugin.fake.failure = plugin.singer.SingError("模型坏了")
+    plugin.fake.failure = plugin.singer.SingError("找不到音色「小雪」")
     event = Event("/点歌 晴天")
     await collect(plugin.instance.command_sing(event))
     await drain(plugin.instance)
-    assert "模型坏了" in event.sent[-1].text
+    assert event.sent[-1].text == plugin.main.SING_FAILED
+    assert "找不到音色「小雪」" in caplog.text
     assert (await plugin.instance.usage.summary())["total_24h"] == 0
 
 
 async def test_tool_checks_voice_and_starts(plugin):
     event = Event()
-    assert "没有名为" in await plugin.instance.sing_song_tool(event, "晴天", "ghost")
-    result = await plugin.instance.sing_song_tool(event, "晴天", instrumental_volume=0)
+    instance = plugin.instance
+    assert (
+        await instance.sing_song_tool(event, "晴天", "ghost")
+        == plugin.main.SELECTION_UNAVAILABLE
+    )
+    assert await instance.list_voices_tool(event) == "请私聊我。"
+    plugin.config["allow_private"] = True
+    private = Event(group="")
+    assert "没有名为" in await instance.sing_song_tool(private, "晴天", "ghost")
+    assert json.loads(await instance.list_voices_tool(private))["default"] == "xue"
+
+    result = await instance.sing_song_tool(event, "晴天", "xue", instrumental_volume=0)
     assert "已开始生成" in result
     await drain(plugin.instance)
-    assert plugin.fake.calls[-1][2] == {"instrumental_volume": 0}
+    assert plugin.fake.calls[-1] == ("晴天", "xue", {"instrumental_volume": 0})
+    assert "小雪" not in event.sent[0].text and "音色" not in event.sent[0].text
 
 
 async def test_burst_is_limited_at_submit(plugin):
@@ -403,6 +416,44 @@ async def check_test_audio(path, *, expected_seconds=None):
     assert path.read_bytes() == b"ID3fake"
 
 
+async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    instance = plugin.instance
+    state = await plugin.route("state")()
+    changes = {
+        "sing_pending_reply": "{platform} 已接单，请稍等。",
+        "sing_ready_reply": "来听{artist}的《{title}》\r\n请收听。",
+        "sing_stored_reply": "歌库播放 {track}",
+    }
+    plugin.request.payload = {"revision": state["revision"], "changes": changes}
+    saved = await plugin.route("settings/save")()
+    assert (
+        saved["settings"]["sing_ready_reply"] == "来听{artist}的《{title}》\n请收听。"
+    )
+    assert plugin.config.saved["sing_pending_reply"] == changes["sing_pending_reply"]
+
+    event = Event("/点歌 晴天")
+    assert await collect(instance.command_sing(event)) == ["Replicate 已接单，请稍等。"]
+    await drain(instance)
+    assert event.sent[0].text == "来听周杰伦的《晴天》\n请收听。"
+    assert isinstance(event.sent[-1], Record)
+
+    await add_stored(plugin)
+    assert await collect(instance.command_sing(Event("/点歌 #1"))) == [
+        "歌库播放 《晴天》 — 周杰伦"
+    ]
+    await drain(instance)
+
+    plugin.request.payload = {
+        "revision": saved["revision"],
+        "changes": {"sing_stored_reply": " "},
+    }
+    reset = await plugin.route("settings/save")()
+    assert (
+        reset["settings"]["sing_stored_reply"] == state["settings"]["sing_stored_reply"]
+    )
+
+
 async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     plugin, monkeypatch
 ):
@@ -439,9 +490,10 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
 
     plugin.config["flowbee_api_key"] = "fake-flowbee"
     replies = await collect(plugin.instance.command_sing(event))
-    assert "FlowBee" in replies[0] and LONG_FLOWBEE_VOICE in replies[0]
+    assert replies == ["🎤 收到，FlowBee 正在生成，请稍等。"]
     await drain(plugin.instance)
     assert isinstance(event.sent[-1], Record)
+    assert LONG_FLOWBEE_VOICE not in event.sent[0].text
     _, headers, payload = render.await_args.args
     assert headers["Authorization"] == "Bearer fake-flowbee"
     assert (payload["song"], payload["voice"], payload["instrumental_volume"]) == (
@@ -459,6 +511,7 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     await drain(plugin.instance)
     payload = render.await_args.args[-1]
     assert payload["url"] == choice["url"] and payload["voice"] == "keine"
+    assert "keine" not in event.sent[-2].text
 
     plugin.config["flowbee_voice"] = ""
     plugin.request.payload = {"song": "晴天"}
@@ -476,6 +529,12 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
     await drain(plugin.instance)
     assert render.await_args.args[-1]["voice"] == alternate
 
+    render.return_value = {}
+    no_title = Event("/点歌 晴天 音色示例")
+    await collect(plugin.instance.command_sing(no_title))
+    await drain(plugin.instance)
+    assert "点播歌曲" in no_title.sent[0].text and "音色" not in no_title.sent[0].text
+
 
 async def test_library_replays_the_import_without_an_online_token(plugin, monkeypatch):
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
@@ -490,7 +549,7 @@ async def test_library_replays_the_import_without_an_online_token(plugin, monkey
     plugin.config["voices"] = []
     event = Event("/点歌 晴天")
     replies = await collect(plugin.instance.command_sing(event))
-    assert "歌库" in replies[0] and "冰精" in replies[0]
+    assert "歌库" in replies[0] and "冰精" not in replies[0]
     await drain(plugin.instance)
     assert isinstance(event.sent[-1], Record)
     assert song["reference"][1:] in event.sent[-1].file
@@ -498,7 +557,7 @@ async def test_library_replays_the_import_without_an_online_token(plugin, monkey
     response = await plugin.instance.sing_song_tool(
         event, "https://music.163.com/song?id=123", "冰精"
     )
-    assert "歌库" in response
+    assert "歌库" in response and "冰精" not in response
     await drain(plugin.instance)
     assert not plugin.fake.calls
     assert (await plugin.instance.usage.summary())["total_24h"] == 0
@@ -512,6 +571,7 @@ async def test_library_lists_and_disambiguates_recordings(plugin, monkeypatch):
     event = Event("/点歌 晴天")
     replies = await collect(plugin.instance.command_sing(event))
     assert "#1 《晴天》" in replies[0] and "#2 《晴天》" in replies[0]
+    assert "冰精" not in replies[0]
     assert not event.sent and not plugin.fake.calls
 
     assert await collect(plugin.instance.command_library(Event("/歌库"))) == [
@@ -530,8 +590,23 @@ async def test_library_lists_and_disambiguates_recordings(plugin, monkeypatch):
     assert "没有匹配" in (await collect(plugin.instance.command_sing(missing)))[0]
     assert not plugin.instance._tasks and not plugin.fake.calls
 
-    matches = json.loads(await plugin.instance.list_stored_songs_tool(event, "冰精"))
+    instance = plugin.instance
+    matches = json.loads(await instance.list_stored_songs_tool(event, "晴天"))
     assert matches["total"] == 2
+    assert all("voice" not in song for song in matches["songs"])
+    candidates = json.loads(await instance.confirm_song_tool(event, "晴天"))
+    assert len(candidates["candidates"]) == 2
+    assert all("voice" not in song for song in candidates["candidates"])
+    assert (
+        json.loads(await instance.list_stored_songs_tool(event, "冰精"))["total"] == 0
+    )
+    assert (
+        "没有匹配" in (await collect(instance.command_library(Event("/歌库 冰精"))))[0]
+    )
+    plugin.config["allow_private"] = True
+    private = Event(group="")
+    private_matches = json.loads(await instance.list_stored_songs_tool(private, "冰精"))
+    assert [song["voice"] for song in private_matches["songs"]] == ["冰精", "冰精"]
     assert "歌库" in await plugin.instance.sing_song_tool(event, other["reference"])
     await drain(plugin.instance)
     assert other["reference"][1:] in event.sent[-1].file
