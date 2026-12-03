@@ -1,0 +1,160 @@
+"""Search → clip → Replicate RVC cover → local mp3."""
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiohttp
+
+from . import media, netease
+from .replicate_api import Replicate, ReplicateError, ascii_url
+from .settings import VOLUME_MAX, VOLUME_MIN
+
+OUTPUT_TTL_SECONDS = 6 * 3600
+_OCTAVES = {"male-to-female": 1, "female-to-male": -1}
+
+
+class SingError(Exception):
+    """A user-facing failure; the message is safe to show in chat."""
+
+
+@dataclass(frozen=True)
+class Cover:
+    path: Path
+    title: str
+    artist: str
+    voice: str
+    seconds: int
+    preview_only: bool
+
+
+def _clamp(value, minimum, maximum):
+    return max(minimum, min(maximum, int(value)))
+
+
+def build_payload(settings, voice, song_url, mix=None):
+    """AICoverGen input; octave shifts fold into the whole-mix transpose."""
+    mix = mix if settings.allow_user_mix and mix else {}
+    octaves = _OCTAVES.get(settings.pitch_mode, 0)
+    pitch = _clamp(settings.pitch + voice.pitch + octaves * 12, -24, 24)
+    instrumental = mix.get("instrumental_volume", settings.instrumental_volume)
+    backup = mix.get("backup_vocals_volume", settings.backup_vocals_volume)
+    return {
+        "song_input": ascii_url(song_url),
+        "rvc_model": "CUSTOM",
+        "custom_rvc_model_download_url": ascii_url(voice.model_url),
+        "pitch_change": "no-change",
+        "pitch_change_all": pitch,
+        "index_rate": float(voice.index_rate),
+        "filter_radius": 3,
+        "rms_mix_rate": 0.25,
+        "pitch_detection_algorithm": "rmvpe",
+        "protect": float(voice.protect),
+        "main_vocals_volume_change": 0,
+        "backup_vocals_volume_change": _clamp(backup, VOLUME_MIN, VOLUME_MAX),
+        "instrumental_volume_change": _clamp(instrumental, VOLUME_MIN, VOLUME_MAX),
+        "reverb_size": 0.15,
+        "reverb_wetness": 0.0,
+        "reverb_dryness": 1.0,
+        "reverb_damping": 0.7,
+        "output_format": "mp3",
+    }
+
+
+class Singer:
+    def __init__(self, data_dir: Path):
+        self.work_dir = data_dir / "work"
+        self.output_dir = data_dir / "output"
+        self._session = None
+        self.replicate = Replicate(self.session)
+        self.active = 0
+        self.status = {"last_error": "", "last_success_at": 0, "active": 0}
+
+    async def session(self):
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=180, connect=20)
+            )
+        return self._session
+
+    def busy(self, settings):
+        return self.active >= settings.max_concurrent
+
+    async def candidates(self, query, limit=3):
+        songs = await netease.search(await self.session(), query, 8)
+        return [song.public() for song in netease.rank(query, songs)[:limit]]
+
+    def _cleanup(self):
+        cutoff = time.time() - OUTPUT_TTL_SECONDS
+        for folder in (self.output_dir, self.work_dir):
+            if not folder.exists():
+                continue
+            for item in folder.iterdir():
+                try:
+                    if item.is_file() and item.stat().st_mtime < cutoff:
+                        item.unlink()
+                except OSError:
+                    pass
+
+    async def sing(self, settings, query, voice, mix=None):
+        token = settings.token()
+        if not token:
+            raise SingError("管理员还没有配置 Replicate API Token。")
+        if voice is None:
+            raise SingError("音色库为空或音色不存在，请先在配置页添加音色。")
+        if self.busy(settings):
+            raise SingError("正在生成的歌曲太多了，请稍后再点。")
+        self.active += 1
+        self.status["active"] = self.active
+        job = uuid.uuid4().hex
+        source = self.work_dir / f"{job}.mp3"
+        clip = self.work_dir / f"{job}.wav"
+        try:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(self._cleanup)
+            session = await self.session()
+            pick = await netease.pick(
+                session, query, settings.clip_start, settings.clip_duration
+            )
+            await netease.download(session, pick.song.id, source)
+            await media.trim(source, clip, pick.start, pick.duration)
+            version = await self.replicate.version(
+                token, settings.replicate_model, settings.replicate_model_version
+            )
+            song_url = await self.replicate.upload(token, clip)
+            output_url = await self.replicate.predict(
+                token,
+                version,
+                build_payload(settings, voice, song_url, mix),
+                settings.prediction_timeout_seconds,
+            )
+            target = self.output_dir / f"{job}.mp3"
+            await self.replicate.download(output_url, target)
+        except (netease.MusicError, media.MediaError, ReplicateError) as exc:
+            self.status["last_error"] = str(exc)
+            raise SingError(str(exc)) from exc
+        finally:
+            self.active -= 1
+            self.status["active"] = self.active
+            for path in (source, clip):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.status["last_error"] = ""
+        self.status["last_success_at"] = int(time.time())
+        return Cover(
+            path=target,
+            title=pick.song.title,
+            artist=pick.song.artist,
+            voice=voice.label,
+            seconds=pick.duration,
+            preview_only=pick.preview_only,
+        )
+
+    async def close(self):
+        if self._session is not None and not self._session.closed:
+            await self._session.close()

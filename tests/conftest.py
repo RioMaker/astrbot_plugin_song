@@ -1,0 +1,186 @@
+"""AstrBot boundary doubles; Replicate tests use a real local HTTP server."""
+
+import importlib
+import logging
+import sys
+import types
+from dataclasses import dataclass
+
+import pytest
+
+TOKEN = "r8_test-not-a-real-token"
+
+
+def voice_item(name="xue", **overrides):
+    item = {
+        "__template_key": "voice",
+        "name": name,
+        "label": name,
+        "model_url": f"https://huggingface.co/u/r/resolve/main/{name}.zip",
+        "gender": "female",
+        "description": "",
+        "preview_url": "",
+        "pitch": 0,
+        "index_rate": 0.75,
+        "protect": 0.33,
+        "enabled": True,
+    }
+    item.update(overrides)
+    return item
+
+
+@dataclass
+class Plain:
+    text: str
+
+
+@dataclass
+class Record:
+    file: str
+    url: str = ""
+
+
+@dataclass
+class File:
+    name: str
+    file: str
+
+
+class Chain:
+    def __init__(self, chain=None):
+        self.chain = chain or []
+
+
+class Event:
+    def __init__(self, text="", group="123", sender="42"):
+        self.message_str = text
+        self.group = group
+        self.sender = sender
+        self.sent = []
+        self.fail_record = False
+
+    def get_group_id(self):
+        return self.group
+
+    def get_sender_id(self):
+        return self.sender
+
+    def plain_result(self, text):
+        return text
+
+    async def send(self, chain):
+        if self.fail_record and any(isinstance(c, Record) for c in chain.chain):
+            raise RuntimeError("record failed")
+        self.sent.extend(chain.chain)
+
+
+class Config(dict):
+    fail_save = False
+
+    def save_config(self):
+        if self.fail_save:
+            raise OSError("write failed")
+        self.saved = dict(self)
+
+
+class Context:
+    def __init__(self):
+        self.routes = {}
+
+    def register_web_api(self, route, handler, methods, desc):
+        self.routes[route] = handler
+
+
+class Request:
+    username = "admin"
+    payload = None
+
+    async def json(self, default=None):
+        return self.payload
+
+
+@pytest.fixture(autouse=True)
+def no_env_token(monkeypatch):
+    monkeypatch.delenv("REPLICATE_API_TOKEN", raising=False)
+
+
+@pytest.fixture
+def plugin(tmp_path, monkeypatch):
+    modules = {}
+
+    def module(name, **values):
+        value = types.ModuleType(name)
+        value.__dict__.update(values)
+        value.__path__ = []
+        modules[name] = value
+        monkeypatch.setitem(sys.modules, name, value)
+        if "." in name:
+            parent, attr = name.rsplit(".", 1)
+            if parent in modules:
+                setattr(modules[parent], attr, value)
+        return value
+
+    class Star:
+        def __init__(self, context):
+            self.context = context
+
+    def decorator(*args, **kwargs):
+        return lambda fn: fn
+
+    req = Request()
+    module("astrbot")
+    module("astrbot.api", AstrBotConfig=Config, logger=logging.getLogger("song-test"))
+    module("astrbot.api.message_components", Plain=Plain, Record=Record, File=File)
+    module(
+        "astrbot.api.event",
+        AstrMessageEvent=Event,
+        MessageChain=Chain,
+        filter=types.SimpleNamespace(command=decorator, llm_tool=decorator),
+    )
+    module("astrbot.api.star", Context=Context, Star=Star)
+    module(
+        "astrbot.api.web",
+        request=req,
+        json_response=lambda data: data,
+        error_response=lambda message, status_code=400: {
+            "error": message,
+            "status": status_code,
+        },
+    )
+    module("astrbot.core")
+    module("astrbot.core.utils")
+    module(
+        "astrbot.core.utils.astrbot_path", get_astrbot_data_path=lambda: str(tmp_path)
+    )
+    monkeypatch.delitem(sys.modules, "astrbot_plugin_song.main", raising=False)
+    main = importlib.import_module("astrbot_plugin_song.main")
+    singer = importlib.import_module("astrbot_plugin_song.singer")
+
+    config = Config(
+        replicate_api_token=TOKEN,
+        allowed_group_ids=["123"],
+        voices=[voice_item("xue", label="小雪")],
+        cooldown_seconds=0,
+    )
+    context = Context()
+    instance = main.SongPlugin(context, config)
+    fake = types.SimpleNamespace(calls=[], failure=None)
+
+    async def sing(settings, query, voice, mix=None):
+        fake.calls.append((query, voice.name, mix))
+        if fake.failure:
+            raise fake.failure
+        path = tmp_path / "cover.mp3"
+        path.write_bytes(b"ID3fake")
+        return singer.Cover(path, "晴天", "周杰伦", voice.label, 25, False)
+
+    instance.singer.sing = sing
+    return types.SimpleNamespace(
+        instance=instance,
+        main=main,
+        singer=singer,
+        config=config,
+        request=req,
+        fake=fake,
+        route=lambda path: context.routes[f"/astrbot_plugin_song/{path}"],
+    )

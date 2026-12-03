@@ -1,0 +1,264 @@
+"""NetEase Cloud Music anonymous web APIs: search, play URL, lyrics, download.
+
+Free tracks get a direct mp3 link; VIP tracks only get a short trial clip and
+are used as a last resort.
+"""
+
+import asyncio
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiohttp
+
+SEARCH_URL = "https://music.163.com/api/search/get"
+PLAYER_URL = "https://music.163.com/api/song/enhance/player/url"
+LYRIC_URL = "https://music.163.com/api/song/lyric"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://music.163.com/",
+}
+MAX_SOURCE_BYTES = 40 * 1024 * 1024
+
+_SONG_URL = re.compile(r"music\.163\.com/.*?(?:song\?id=|/song/)(\d{1,20})")
+_TIME = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+_CREDIT = re.compile(
+    r"^(作词|作曲|编曲|制作人|监制|出品|录音|混音|母带|吉他|贝斯|鼓|键盘|和声|弦乐|词|曲|OP|SP)"
+    r"\s*[:：]",
+    re.IGNORECASE,
+)
+_NOISE = re.compile(r"[\s\-_·・,，。.、!！?？'\"“”‘’()（）\[\]【】《》]+")
+_VARIANT = re.compile(
+    r"深情|治愈|伤感|史诗|女声|男声|男生|女生|童声|合唱|钢琴|吉他|清唱|哼唱|现场|加速|"
+    r"慢速|抖音|翻唱|片段|串烧|medley|cover|live|remix|dj",
+    re.IGNORECASE,
+)
+# Accompaniment-only and AI-cover uploads give RVC nothing (or artefacts) to sing.
+_UNUSABLE = re.compile(
+    r"伴奏|纯音乐|instrumental|off\s*vocal|karaoke|ai\s*(?:cover|翻唱)|rvc|sovits|变声",
+    re.IGNORECASE,
+)
+
+
+class MusicError(Exception):
+    """A user-facing failure to find or fetch a singable recording."""
+
+
+@dataclass(frozen=True)
+class Song:
+    id: str
+    title: str
+    artist: str
+    duration: int
+
+    @property
+    def url(self):
+        return f"https://music.163.com/song?id={self.id}"
+
+    def public(self):
+        return {
+            "id": self.id,
+            "title": self.title,
+            "artist": self.artist,
+            "duration_seconds": self.duration,
+            "url": self.url,
+        }
+
+
+@dataclass(frozen=True)
+class Pick:
+    song: Song
+    start: int
+    duration: int
+    preview_only: bool
+
+
+def song_id_from_url(text):
+    match = _SONG_URL.search(text or "")
+    return match.group(1) if match else None
+
+
+def _normalized(value):
+    return _NOISE.sub("", value or "").casefold()
+
+
+def title_score(query, title):
+    wanted, found = _normalized(query), _normalized(title)
+    if not wanted or not found:
+        return 0.0
+    if found == wanted:
+        return 1.0
+    base = 0.7 if found.startswith(wanted) else 0.4 if wanted in found else 0.2
+    return max(0.1, base - 0.2) if _VARIANT.search(found) else base
+
+
+def rank(query, songs):
+    """Drop unusable uploads, then order by title match; ties keep source order."""
+    keep_unusable = bool(_UNUSABLE.search(query or ""))
+    usable = [s for s in songs if keep_unusable or not _UNUSABLE.search(s.title)]
+    return sorted(usable, key=lambda s: title_score(query, s.title), reverse=True)
+
+
+async def _json(session, url, params):
+    async with session.get(url, params=params, headers=HEADERS) as response:
+        response.raise_for_status()
+        # NetEase serves JSON as text/plain.
+        return json.loads(await response.text())
+
+
+async def search(session, query, limit=5):
+    query = (query or "").strip()
+    if not query:
+        return []
+    try:
+        payload = await _json(
+            session, SEARCH_URL, {"s": query, "type": "1", "limit": str(limit)}
+        )
+    except (aiohttp.ClientError, ValueError, asyncio.TimeoutError) as exc:
+        raise MusicError("网易云搜索暂时不可用，请稍后再试。") from exc
+    result = payload.get("result") if isinstance(payload, dict) else None
+    songs = result.get("songs") if isinstance(result, dict) else None
+    found = []
+    for item in songs if isinstance(songs, list) else []:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("name"):
+            continue
+        artists = item.get("artists") or item.get("ar") or []
+        artist = "/".join(
+            str(a["name"]) for a in artists if isinstance(a, dict) and a.get("name")
+        )
+        duration = item.get("duration") or item.get("dt") or 0
+        found.append(
+            Song(
+                id=str(item["id"]),
+                title=str(item["name"]).strip(),
+                artist=artist,
+                duration=int(duration) // 1000
+                if isinstance(duration, (int, float))
+                else 0,
+            )
+        )
+    return found
+
+
+async def _player_row(session, song_id):
+    payload = await _json(
+        session, PLAYER_URL, {"ids": json.dumps([int(song_id)]), "br": "320000"}
+    )
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    row = rows[0] if isinstance(rows, list) and rows else {}
+    return row if isinstance(row, dict) else {}
+
+
+async def track(session, song_id):
+    """Return ``(direct_url, total_seconds, trial_seconds_or_None)``."""
+    row = await _player_row(session, song_id)
+    direct = str(row.get("url") or "").strip()
+    trial = row.get("freeTrialInfo")
+    trial_seconds = None
+    if isinstance(trial, dict):
+        start, end = trial.get("start"), trial.get("end")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            trial_seconds = max(0.0, float(end) - float(start))
+        else:
+            trial_seconds = 0.0
+    raw_ms = row.get("time")
+    total = float(raw_ms) / 1000 if isinstance(raw_ms, (int, float)) else 0.0
+    return direct, total, trial_seconds
+
+
+def parse_lrc(text):
+    lines = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        match = _TIME.match(line)
+        if match:
+            seconds = int(match.group(1)) * 60 + float(match.group(2))
+            lines.append((seconds, line[match.end() :].strip()))
+    return lines
+
+
+async def window_has_lyrics(session, song_id, start, duration):
+    """``None`` when the lyric timeline is unavailable."""
+    try:
+        payload = await _json(
+            session, LYRIC_URL, {"id": song_id, "lv": "1", "kv": "1", "tv": "-1"}
+        )
+    except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
+        return None
+    if payload.get("pureMusic") or payload.get("nolyric"):
+        return False
+    lyric = str((payload.get("lrc") or {}).get("lyric") or "")
+    if not lyric.strip():
+        return None
+    return any(
+        start <= stamp <= start + duration
+        for stamp, text in parse_lrc(lyric)
+        if text and not _CREDIT.match(text)
+    )
+
+
+def clamp_start(start, duration, total):
+    if total <= 0:
+        return start
+    return max(0, min(start, int(total) - duration - 1))
+
+
+async def pick(session, query, start, duration):
+    """Pick the best-matching free recording whose clip window has singing."""
+    song_id = song_id_from_url(query)
+    if song_id:
+        candidates = [Song(song_id, f"网易云歌曲 {song_id}", "", 0)]
+    else:
+        candidates = rank(query, await search(session, query, 8))[:5]
+    if not candidates:
+        raise MusicError(f"网易云没有搜到《{query}》，换个歌名或加上歌手名再试。")
+    trial_pick = None
+    for song in candidates:
+        try:
+            direct, total, trial = await track(session, song.id)
+        except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
+            continue
+        if not direct:
+            continue
+        if trial is not None:
+            if trial_pick is None and trial >= 5:
+                trial_pick = Pick(song, 0, min(duration, int(trial)), True)
+            continue
+        # Songs shorter than the configured clip are sung whole instead.
+        length = min(duration, int(total) - 1) if total > 0 else duration
+        if length < 5:
+            continue
+        clip_start = clamp_start(start, length, total)
+        if await window_has_lyrics(session, song.id, clip_start, length) is False:
+            continue
+        return Pick(song, clip_start, length, False)
+    if trial_pick:
+        return trial_pick
+    raise MusicError(
+        f"《{query}》在网易云没有可用的免费演唱版本（可能需要 VIP，或所选时间段没有歌词），"
+        "请换一首歌或调整开始时间。"
+    )
+
+
+async def download(session, song_id, target: Path):
+    try:
+        direct, _, _ = await track(session, song_id)
+        if not direct:
+            raise MusicError("网易云没有返回音频直链，该歌曲可能需要 VIP。")
+        async with session.get(direct, headers=HEADERS) as response:
+            response.raise_for_status()
+            size = 0
+            with target.open("wb") as handle:
+                async for chunk in response.content.iter_chunked(65536):
+                    size += len(chunk)
+                    if size > MAX_SOURCE_BYTES:
+                        raise MusicError("歌曲文件过大，换一首试试。")
+                    handle.write(chunk)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise MusicError("下载歌曲失败，请稍后再试。") from exc
+    if size == 0:
+        raise MusicError("下载到的歌曲为空，请换一首。")

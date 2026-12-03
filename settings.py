@@ -1,0 +1,295 @@
+"""Validated settings shared by the config schema, the Page and the runtime."""
+
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from urllib.parse import unquote, urlsplit
+
+PLUGIN_NAME = "astrbot_plugin_song"
+VERSION = "0.1.0"
+DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
+TOKEN_ENV = "REPLICATE_API_TOKEN"
+VOICE_TEMPLATE = "voice"
+MAX_VOICES = 100
+VOLUME_MIN = -60
+VOLUME_MAX = 12
+PITCH_MODES = {
+    "no-change": "保持原调",
+    "male-to-female": "男声歌 → 女声音色（升 12 半音）",
+    "female-to-male": "女声歌 → 男声音色（降 12 半音）",
+}
+GENDERS = {"female": "女声", "male": "男声", "other": "其他"}
+
+_VOICE_NAME = re.compile(r"[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}")
+_MODEL = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}/[a-z0-9][a-z0-9_.\-]{0,99}")
+_VERSION = re.compile(r"[0-9a-f]{64}")
+_GROUP = re.compile(r"[0-9]{1,30}")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class SettingsError(ValueError):
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class Voice:
+    name: str
+    label: str
+    model_url: str
+    gender: str = "other"
+    description: str = ""
+    preview_url: str = ""
+    pitch: int = 0
+    index_rate: float = 0.75
+    protect: float = 0.33
+    enabled: bool = True
+
+    def public(self):
+        return {"__template_key": VOICE_TEMPLATE, **asdict(self)}
+
+
+VOICE_FIELDS = tuple(Voice.__dataclass_fields__)
+
+
+@dataclass(frozen=True)
+class Settings:
+    enabled: bool = True
+    replicate_api_token: str = field(default="", repr=False)
+    replicate_model: str = DEFAULT_MODEL
+    replicate_model_version: str = ""
+    prediction_timeout_seconds: int = 900
+    allowed_group_ids: list[str] = field(default_factory=list)
+    allow_private: bool = False
+    default_voice: str = ""
+    voices: list[dict] = field(default_factory=list)
+    clip_start: int = 60
+    clip_duration: int = 25
+    pitch: int = 0
+    pitch_mode: str = "no-change"
+    instrumental_volume: int = VOLUME_MIN
+    backup_vocals_volume: int = VOLUME_MIN
+    allow_user_mix: bool = True
+    cooldown_seconds: int = 60
+    per_user_daily: int = 10
+    per_group_daily: int = 30
+    total_daily: int = 100
+    max_concurrent: int = 2
+
+    @classmethod
+    def read(cls, config, strict=False):
+        defaults = asdict(cls())
+        values = {key: config.get(key, value) for key, value in defaults.items()}
+        values = validate_patch(values, strict_voices=strict)
+        names = {voice["name"].casefold() for voice in values["voices"]}
+        if values["default_voice"] and values["default_voice"].casefold() not in names:
+            if strict:
+                raise SettingsError("默认音色不在音色库中，请重新选择。")
+            values["default_voice"] = ""
+        return cls(**values)
+
+    def token(self):
+        return self.replicate_api_token or os.environ.get(TOKEN_ENV, "").strip()
+
+    def public(self):
+        values = asdict(self)
+        values.pop("replicate_api_token")
+        values["key_configured"] = bool(self.token())
+        values["key_source"] = (
+            "config"
+            if self.replicate_api_token
+            else "environment"
+            if self.token()
+            else "none"
+        )
+        return values
+
+    def allows(self, group_id):
+        """Deny by default: only listed groups, and private chats when enabled."""
+        if not self.enabled:
+            return False
+        if not group_id:
+            return self.allow_private
+        return str(group_id) in self.allowed_group_ids
+
+    def voice_list(self, include_disabled=False):
+        voices = [Voice(**{k: v[k] for k in VOICE_FIELDS}) for v in self.voices]
+        return voices if include_disabled else [v for v in voices if v.enabled]
+
+    def find_voice(self, name, include_disabled=False):
+        wanted = (name or "").strip().casefold()
+        if not wanted:
+            return None
+        for voice in self.voice_list(include_disabled):
+            if wanted in (voice.name.casefold(), voice.label.casefold()):
+                return voice
+        return None
+
+    def resolve_voice(self, name=""):
+        """Requested voice, else the default, else the first enabled voice."""
+        if name:
+            return self.find_voice(name)
+        return self.find_voice(self.default_voice) or next(
+            iter(self.voice_list()), None
+        )
+
+
+def _text(value, label, limit, required=False):
+    if not isinstance(value, str):
+        raise SettingsError(f"{label} 必须是文本。")
+    value = value.strip()
+    if len(value) > limit or _CONTROL.search(value):
+        raise SettingsError(f"{label} 最多 {limit} 个字符，且不能包含控制字符。")
+    if required and not value:
+        raise SettingsError(f"{label} 不能为空。")
+    return value
+
+
+def _https(value, label, required=False):
+    value = _text(value, label, 2000, required)
+    if value and not re.match(r"https://[^\s/]+\.[^\s/]+/\S*$", value):
+        raise SettingsError(f"{label} 必须是 https:// 开头的公开直链。")
+    return value
+
+
+def _number(value, label, minimum, maximum, integer=True):
+    allowed = (int,) if integer else (int, float)
+    if type(value) not in allowed or not minimum <= value <= maximum:
+        kind = "整数" if integer else "数值"
+        raise SettingsError(f"{label} 必须是 {minimum}～{maximum} 之间的{kind}。")
+    return value if integer else float(value)
+
+
+def validate_voice(item):
+    if not isinstance(item, dict):
+        raise SettingsError("音色条目格式无效。")
+    unknown = set(item) - set(VOICE_FIELDS) - {"__template_key"}
+    if unknown:
+        raise SettingsError("音色条目包含未知字段，请刷新页面后重试。")
+    template = item.get("__template_key", VOICE_TEMPLATE)
+    if template != VOICE_TEMPLATE:
+        raise SettingsError("音色条目模板无效。")
+    defaults = asdict(Voice("", "", ""))
+    raw = {**defaults, **{k: v for k, v in item.items() if k in VOICE_FIELDS}}
+    name = _text(raw["name"], "音色名", 32, required=True)
+    if not _VOICE_NAME.fullmatch(name):
+        raise SettingsError(
+            f"音色名「{name}」只能包含中文、日文假名、英文、数字、下划线或连字符，且不含空格。"
+        )
+    gender = raw["gender"]
+    if gender not in GENDERS:
+        raise SettingsError(f"音色「{name}」的性别选项无效。")
+    if type(raw["enabled"]) is not bool:
+        raise SettingsError(f"音色「{name}」的启用状态必须为开关值。")
+    voice = Voice(
+        name=name,
+        label=_text(raw["label"], f"音色「{name}」的显示名", 40) or name,
+        model_url=_https(raw["model_url"], f"音色「{name}」的模型 zip 链接", True),
+        gender=gender,
+        description=_text(raw["description"], f"音色「{name}」的简介", 200),
+        preview_url=_https(raw["preview_url"], f"音色「{name}」的试听音频链接"),
+        pitch=_number(raw["pitch"], f"音色「{name}」的升降调", -24, 24),
+        index_rate=_number(
+            raw["index_rate"], f"音色「{name}」的 index_rate", 0, 1, False
+        ),
+        protect=_number(raw["protect"], f"音色「{name}」的 protect", 0, 0.5, False),
+        enabled=raw["enabled"],
+    )
+    return voice.public()
+
+
+def _zip_name(url):
+    path = urlsplit(url).path.rstrip("/")
+    return os.path.splitext(unquote(path.rsplit("/", 1)[-1]))[0].casefold()
+
+
+def _voices(items, strict):
+    if not isinstance(items, list) or len(items) > MAX_VOICES:
+        raise SettingsError(f"音色库最多 {MAX_VOICES} 个音色。")
+    result, seen, files = [], set(), {}
+    for item in items:
+        try:
+            voice = validate_voice(item)
+            key = voice["name"].casefold()
+            if key in seen:
+                raise SettingsError(f"音色名「{voice['name']}」重复。")
+            # The model caches each voice in a folder named after the zip file,
+            # so two voices sharing a file name would sing with the same model.
+            zip_name = _zip_name(voice["model_url"])
+            if zip_name in files:
+                raise SettingsError(
+                    f"音色「{voice['name']}」和「{files[zip_name]}」的模型 zip 文件名相同，"
+                    "Replicate 会把它们当成同一个模型，请给 zip 改成不同的文件名。"
+                )
+        except SettingsError:
+            # Template lists edited in the stock config UI may hold half-filled
+            # rows; at runtime they are skipped instead of disabling the plugin.
+            if strict:
+                raise
+            continue
+        seen.add(key)
+        files[zip_name] = voice["name"]
+        result.append(voice)
+    return result
+
+
+def validate_patch(values, strict_voices=True):
+    if not isinstance(values, dict):
+        raise SettingsError("配置必须是 JSON 对象。")
+    allowed = asdict(Settings())
+    if set(values) - set(allowed):
+        raise SettingsError("配置包含未知字段，请刷新页面后重试。")
+    result = dict(values)
+    for key in ("enabled", "allow_private", "allow_user_mix"):
+        if key in result and type(result[key]) is not bool:
+            raise SettingsError(f"{key} 必须为开关值。")
+    for key, minimum, maximum in (
+        ("prediction_timeout_seconds", 120, 1800),
+        ("clip_start", 0, 3600),
+        ("clip_duration", 5, 300),
+        ("pitch", -24, 24),
+        ("instrumental_volume", VOLUME_MIN, VOLUME_MAX),
+        ("backup_vocals_volume", VOLUME_MIN, VOLUME_MAX),
+        ("cooldown_seconds", 0, 86400),
+        ("per_user_daily", 0, 10000),
+        ("per_group_daily", 0, 10000),
+        ("total_daily", 0, 100000),
+        ("max_concurrent", 1, 5),
+    ):
+        if key in result:
+            _number(result[key], key, minimum, maximum)
+    if "pitch_mode" in result and result["pitch_mode"] not in PITCH_MODES:
+        raise SettingsError("pitch_mode 的选项无效。")
+    if "replicate_api_token" in result:
+        token = _text(result["replicate_api_token"], "Replicate API Token", 256)
+        if token and not re.fullmatch(r"[\x21-\x7e]+", token):
+            raise SettingsError("Replicate API Token 不能包含空白或非英文字符。")
+        result["replicate_api_token"] = token
+    if "replicate_model" in result:
+        model = _text(result["replicate_model"], "Replicate 模型", 170, True)
+        if not _MODEL.fullmatch(model):
+            raise SettingsError(
+                "Replicate 模型应写成 owner/name，例如 " + DEFAULT_MODEL
+            )
+        result["replicate_model"] = model
+    if "replicate_model_version" in result:
+        version = _text(result["replicate_model_version"], "模型版本", 64).lower()
+        if version and not _VERSION.fullmatch(version):
+            raise SettingsError("模型版本应为 64 位十六进制版本号，留空使用最新版本。")
+        result["replicate_model_version"] = version
+    if "default_voice" in result:
+        result["default_voice"] = _text(result["default_voice"], "默认音色", 32)
+    if "allowed_group_ids" in result:
+        groups = result["allowed_group_ids"]
+        if not isinstance(groups, list) or len(groups) > 500:
+            raise SettingsError("群白名单最多填写 500 个群号。")
+        groups = [str(g).strip() if type(g) is int else g for g in groups]
+        if any(
+            not isinstance(g, str) or not _GROUP.fullmatch(g.strip()) for g in groups
+        ):
+            raise SettingsError("群号必须是纯数字。")
+        result["allowed_group_ids"] = list(dict.fromkeys(g.strip() for g in groups))
+    if "voices" in result:
+        result["voices"] = _voices(result["voices"], strict_voices)
+    return result

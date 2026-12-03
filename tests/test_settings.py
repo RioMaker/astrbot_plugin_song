@@ -1,0 +1,115 @@
+import pytest
+from astrbot_plugin_song.settings import Settings, SettingsError, validate_patch
+from conftest import voice_item
+
+
+def test_defaults_deny_everything():
+    settings = Settings()
+    assert not settings.allows("123")
+    assert not settings.allows("")
+    assert not settings.allows(None)
+
+
+def test_whitelist_and_switches():
+    settings = Settings(allowed_group_ids=["123"], allow_private=True)
+    assert settings.allows("123")
+    assert settings.allows(123)
+    assert not settings.allows("1234")
+    assert settings.allows("")
+    assert not Settings(enabled=False, allowed_group_ids=["123"]).allows("123")
+
+
+def test_group_ids_are_normalised_and_validated():
+    result = validate_patch({"allowed_group_ids": [123, " 456 ", "123"]})
+    assert result["allowed_group_ids"] == ["123", "456"]
+    with pytest.raises(SettingsError):
+        validate_patch({"allowed_group_ids": ["12a"]})
+    with pytest.raises(SettingsError):
+        validate_patch({"allowed_group_ids": "123"})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"nope": 1},
+        {"clip_duration": "25"},
+        {"clip_duration": 4},
+        {"clip_duration": True},
+        {"enabled": 1},
+        {"pitch_mode": "x"},
+        {"replicate_model": "no-slash"},
+        {"replicate_model_version": "abc"},
+        {"replicate_api_token": "r8 x"},
+    ],
+)
+def test_unknown_and_mistyped_fields_rejected(bad):
+    with pytest.raises(SettingsError):
+        validate_patch(bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        voice_item(model_url="http://example.com/a.zip"),
+        voice_item(name="有 空格"),
+        voice_item(protect=0.9),
+        voice_item(gender="robot"),
+        voice_item(enabled="yes"),
+        voice_item(extra=1),
+    ],
+)
+def test_voice_validation(bad):
+    with pytest.raises(SettingsError):
+        validate_patch({"voices": [bad]})
+
+
+def test_voices_sharing_a_zip_file_name_are_rejected():
+    url = "https://huggingface.co/{}/r/resolve/main/Model.zip?download=true"
+    items = [
+        voice_item("a", model_url=url.format("x")),
+        voice_item("b", model_url=url.format("y").replace("Model", "model")),
+    ]
+    with pytest.raises(SettingsError, match="文件名相同"):
+        validate_patch({"voices": items})
+    other = voice_item("c", model_url="https://a.example/x/model.7z")
+    with pytest.raises(SettingsError, match="文件名相同"):
+        validate_patch({"voices": [items[0], other]})
+    settings = Settings.read({"voices": items})
+    assert [v.name for v in settings.voice_list()] == ["a"]
+
+
+def test_runtime_read_skips_broken_voices_but_strict_rejects():
+    config = {
+        "voices": [voice_item("a"), voice_item("A"), {"name": ""}],
+        "default_voice": "ghost",
+    }
+    settings = Settings.read(config)
+    assert [v.name for v in settings.voice_list()] == ["a"]
+    assert settings.default_voice == ""
+    with pytest.raises(SettingsError):
+        Settings.read(config, strict=True)
+
+
+def test_voice_resolution():
+    settings = Settings.read(
+        {
+            "voices": [voice_item("a", label="小A"), voice_item("b", enabled=False)],
+            "default_voice": "b",
+        }
+    )
+    assert settings.find_voice("小a").name == "a"
+    assert settings.find_voice("b") is None
+    assert settings.find_voice("b", include_disabled=True).name == "b"
+    assert settings.resolve_voice().name == "a"
+
+
+def test_token_from_env_and_never_public(monkeypatch):
+    monkeypatch.setenv("REPLICATE_API_TOKEN", "r8_env")
+    settings = Settings()
+    assert settings.token() == "r8_env"
+    assert settings.public()["key_source"] == "environment"
+    settings = Settings(replicate_api_token="r8_cfg")
+    public = settings.public()
+    assert "replicate_api_token" not in public
+    assert public["key_source"] == "config"
+    assert "r8_cfg" not in repr(settings)

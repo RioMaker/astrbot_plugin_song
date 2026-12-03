@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AI 点歌 · 设置与音色库</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <div class="brand"><span class="mark" aria-hidden="true">♪</span><div><span class="eyebrow">AI SINGING</span><h1>AI 点歌</h1></div></div>
+      <div class="header-side"><span id="connection" class="badge">正在连接…</span><span id="version" class="version"></span></div>
+    </header>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <div id="warnings" class="notice error" hidden></div>
+
+    <form id="settings-form">
+      <fieldset id="fields" disabled>
+        <section class="panel">
+          <div class="section-head"><div><span class="step">01</span><h3>访问控制</h3></div><label class="switch-label"><input id="enabled" type="checkbox">启用插件</label></div>
+          <label class="label" for="groups">群白名单 <span id="group-count" class="small-status"></span></label>
+          <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号；留空 = 所有群都不能使用"></textarea>
+          <p class="help">默认全部拒绝：只有列在这里的群可以点歌。其他群里点歌指令会被静默忽略，AI 也无法调用唱歌工具。</p>
+          <label class="check-row"><input id="allow-private" type="checkbox">允许私聊点歌</label>
+        </section>
+
+        <section class="panel">
+          <div class="section-head"><div><span class="step">02</span><h3>Replicate</h3></div><span id="key-state" class="small-status">尚未配置</span></div>
+          <label class="label" for="token">API Token</label>
+          <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="256" placeholder="r8_ 开头的 Replicate API Token">
+          <p class="help">保存后不会再显示。已配置时留空即保留原值。也可以设置 AstrBot 进程的 <code id="token-env">REPLICATE_API_TOKEN</code> 环境变量。</p>
+          <label class="check-row"><input id="clear-token" type="checkbox">清除已保存的 Token<span class="muted">（不影响环境变量）</span></label>
+          <div class="grid three">
+            <div><label class="label" for="model">模型</label><input id="model" type="text" required maxlength="170" spellcheck="false"></div>
+            <div><label class="label" for="model-version">固定版本（可选）</label><input id="model-version" type="text" maxlength="64" spellcheck="false" placeholder="留空用最新版本"></div>
+            <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
+          </div>
+          <div class="inline-actions"><button id="check" class="secondary" type="button">检查连接</button><span id="check-result" class="small-status"></span></div>
+        </section>
+
+        <section class="panel">
+          <div class="section-head"><div><span class="step">03</span><h3>演唱参数</h3></div></div>
+          <div class="grid three">
+            <div><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
+            <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
+            <div><label class="label" for="pitch">全局升降调（半音）</label><input id="pitch" type="number" required min="-24" max="24" step="1"></div>
+          </div>
+          <p class="help">时长越长，生成越慢、费用越高；歌曲较短时开始时间会自动前移。默认从第 60 秒截取 25 秒，通常落在主歌或副歌。</p>
+          <div class="grid three">
+            <div><label class="label" for="pitch-mode">跨性别变调</label><select id="pitch-mode"></select></div>
+            <div><label class="label" for="instrumental">默认伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
+            <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
+          </div>
+          <p class="help">-60 dB 为静音（纯人声），0 为原始音量。</p>
+          <label class="check-row"><input id="allow-user-mix" type="checkbox">允许用户点歌时指定伴奏 / 和声（如 /点歌 晴天 伴奏-6）</label>
+        </section>
+
+        <section class="panel">
+          <div class="section-head"><div><span class="step">04</span><h3>使用限制</h3></div><span id="usage" class="small-status"></span></div>
+          <div class="grid five">
+            <div><label class="label" for="cooldown">每人间隔（秒）</label><input id="cooldown" type="number" required min="0" max="86400" step="1"></div>
+            <div><label class="label" for="per-user">每人 / 24h</label><input id="per-user" type="number" required min="0" max="10000" step="1"></div>
+            <div><label class="label" for="per-group">每群 / 24h</label><input id="per-group" type="number" required min="0" max="10000" step="1"></div>
+            <div><label class="label" for="total">全局 / 24h</label><input id="total" type="number" required min="0" max="100000" step="1"></div>
+            <div><label class="label" for="concurrent">同时生成</label><input id="concurrent" type="number" required min="1" max="5" step="1"></div>
+          </div>
+          <p class="help">0 表示不限制。生成失败会退还额度。</p>
+        </section>
+
+        <section class="panel" id="library">
+          <div class="section-head"><div><span class="step">05</span><h3>音色库</h3></div><span id="voice-count" class="small-status"></span></div>
+          <div class="toolbar" data-nodirty>
+            <input id="voice-search" type="search" placeholder="搜索音色名、显示名或简介">
+            <select id="voice-gender" aria-label="按声线筛选"><option value="">全部声线</option><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select>
+            <button id="voice-add" class="secondary" type="button">＋ 添加音色</button>
+          </div>
+          <label class="label" for="default-voice">默认音色</label>
+          <select id="default-voice"></select>
+          <div id="voice-editor" class="editor" data-nodirty hidden>
+            <h4 id="editor-title">添加音色</h4>
+            <div class="grid three">
+              <div><label class="label" for="v-name">音色名（点歌时输入）</label><input id="v-name" type="text" maxlength="32" spellcheck="false" placeholder="如 xiaoxue"></div>
+              <div><label class="label" for="v-label">显示名</label><input id="v-label" type="text" maxlength="40" placeholder="如 小雪"></div>
+              <div><label class="label" for="v-gender">声线</label><select id="v-gender"><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select></div>
+            </div>
+            <label class="label" for="v-url">RVC v2 模型 zip 直链</label>
+            <input id="v-url" type="text" maxlength="2000" spellcheck="false" placeholder="https://huggingface.co/用户/仓库/resolve/main/voice.zip">
+            <p class="help">zip 内需包含 .pth，最好同时有 .index；链接必须能匿名下载；每个音色的 zip 文件名不能相同。模型文件可执行代码，只使用可信来源。</p>
+            <label class="label" for="v-preview">试听音频直链（可选）</label>
+            <input id="v-preview" type="text" maxlength="2000" spellcheck="false" placeholder="https://…/sample.mp3">
+            <label class="label" for="v-desc">简介</label>
+            <input id="v-desc" type="text" maxlength="200">
+            <div class="grid three">
+              <div><label class="label" for="v-pitch">额外升降调</label><input id="v-pitch" type="number" min="-24" max="24" step="1"></div>
+              <div><label class="label" for="v-index">index_rate（0～1）</label><input id="v-index" type="number" min="0" max="1" step="0.01"></div>
+              <div><label class="label" for="v-protect">protect（0～0.5）</label><input id="v-protect" type="number" min="0" max="0.5" step="0.01"></div>
+            </div>
+            <label class="check-row"><input id="v-enabled" type="checkbox">启用该音色</label>
+            <div class="inline-actions end"><button id="editor-cancel" class="quiet" type="button">取消</button><button id="editor-apply" class="secondary" type="button">确定</button></div>
+          </div>
+          <div id="voice-list" class="voice-list"></div>
+        </section>
+      </fieldset>
+      <div class="save-bar"><span id="save-state" class="small-status">正在读取设置…</span><button id="save" class="primary" type="submit" disabled>保存全部设置</button></div>
+    </form>
+
+    <section class="panel test-panel">
+      <div class="section-head"><div><span class="step">06</span><h3>试唱</h3></div><span class="small-status">使用已保存的设置，会产生 Replicate 费用</span></div>
+      <div class="grid test-grid">
+        <div><label class="label" for="test-voice">音色</label><select id="test-voice"></select></div>
+        <div><label class="label" for="test-song">歌名</label><input id="test-song" type="text" maxlength="80" placeholder="如 晴天 周杰伦"></div>
+        <div class="test-button"><button id="test-start" class="primary" type="button">▶ 生成试唱</button></div>
+      </div>
+      <p id="test-status" class="help"></p>
+      <div id="test-player-area" hidden><audio id="test-player" controls></audio><a id="test-download" download="song-test.mp3">下载音频</a></div>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

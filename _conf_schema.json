@@ -1,0 +1,46 @@
+{
+  "enabled": {"type": "bool", "description": "启用 AI 点歌", "default": true},
+  "allowed_group_ids": {"type": "list", "description": "允许点歌的 QQ 群（白名单）", "default": [], "obvious_hint": true, "hint": "只填群号。留空表示所有群都不能使用（默认全部拒绝）。推荐在插件页面「点歌设置」中管理。"},
+  "allow_private": {"type": "bool", "description": "允许私聊点歌", "default": false},
+  "replicate_api_token": {"type": "string", "description": "Replicate API Token", "secret": true, "default": "", "hint": "r8_ 开头。留空时读取 AstrBot 进程的 REPLICATE_API_TOKEN 环境变量。"},
+  "replicate_model": {"type": "string", "description": "Replicate 模型", "default": "zsxkib/realistic-voice-cloning", "hint": "owner/name 形式，需兼容 AICoverGen 的输入参数。"},
+  "replicate_model_version": {"type": "string", "description": "固定模型版本（可选）", "default": "", "hint": "64 位版本号；留空使用模型最新版本。"},
+  "prediction_timeout_seconds": {"type": "int", "description": "生成超时（秒）", "default": 900, "hint": "120～1800。超时会自动取消 Replicate 任务。"},
+  "default_voice": {"type": "string", "description": "默认音色名", "default": "", "hint": "留空时使用音色库中第一个启用的音色。"},
+  "voices": {
+    "type": "template_list",
+    "description": "音色库",
+    "hint": "推荐在插件页面中管理音色，可直接试听。",
+    "templates": {
+      "voice": {
+        "name": "RVC 音色",
+        "display_item": "name",
+        "items": {
+          "name": {"type": "string", "description": "音色名（点歌时使用，不含空格）", "default": ""},
+          "label": {"type": "string", "description": "显示名", "default": ""},
+          "model_url": {"type": "string", "description": "RVC v2 模型 zip 直链（含 .pth，可含 .index）", "default": ""},
+          "gender": {"type": "string", "description": "声线", "options": ["female", "male", "other"], "labels": ["女声", "男声", "其他"], "default": "other"},
+          "description": {"type": "string", "description": "简介", "default": ""},
+          "preview_url": {"type": "string", "description": "试听音频直链（可选）", "default": ""},
+          "pitch": {"type": "int", "description": "该音色额外升降调（半音）", "default": 0},
+          "index_rate": {"type": "float", "description": "index_rate（0～1）", "default": 0.75},
+          "protect": {"type": "float", "description": "protect（0～0.5）", "default": 0.33},
+          "enabled": {"type": "bool", "description": "启用", "default": true}
+        }
+      }
+    },
+    "default": []
+  },
+  "clip_start": {"type": "int", "description": "片段开始时间（秒）", "default": 60, "hint": "0～3600；歌曲较短时自动前移。"},
+  "clip_duration": {"type": "int", "description": "片段时长（秒）", "default": 25, "hint": "5～300；越长生成越慢、费用越高。"},
+  "pitch": {"type": "int", "description": "全局升降调（半音）", "default": 0, "hint": "-24～24"},
+  "pitch_mode": {"type": "string", "description": "跨性别变调", "options": ["no-change", "male-to-female", "female-to-male"], "labels": ["保持原调", "男声歌→女声音色（+12）", "女声歌→男声音色（-12）"], "default": "no-change"},
+  "instrumental_volume": {"type": "int", "description": "默认伴奏音量（dB）", "default": -60, "hint": "-60 为静音（纯人声），0 为原始音量，最大 12。"},
+  "backup_vocals_volume": {"type": "int", "description": "默认和声音量（dB）", "default": -60, "hint": "-60 为静音。"},
+  "allow_user_mix": {"type": "bool", "description": "允许用户点歌时指定伴奏/和声", "default": true},
+  "cooldown_seconds": {"type": "int", "description": "同一用户点歌间隔（秒）", "default": 60, "hint": "0 为不限制。"},
+  "per_user_daily": {"type": "int", "description": "每人 24 小时上限", "default": 10, "hint": "0 为不限制；失败会退还额度。"},
+  "per_group_daily": {"type": "int", "description": "每群 24 小时上限", "default": 30, "hint": "0 为不限制。"},
+  "total_daily": {"type": "int", "description": "全局 24 小时上限", "default": 100, "hint": "0 为不限制。"},
+  "max_concurrent": {"type": "int", "description": "最多同时生成", "default": 2, "hint": "1～5"}
+}
