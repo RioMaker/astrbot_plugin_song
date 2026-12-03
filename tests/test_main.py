@@ -36,6 +36,110 @@ async def test_private_chat_needs_switch(plugin):
     assert await collect(plugin.instance.command_help(event)) == [plugin.main.USAGE]
 
 
+async def test_qq_admin_can_use_private_commands_and_tools(plugin, monkeypatch):
+    plugin.config.update(
+        enabled=False,
+        allow_private=False,
+        allowed_group_ids=[],
+        admin_qq_ids=["42"],
+        library_only=True,
+        allow_user_mix=False,
+    )
+    instance = plugin.instance
+    admin = Event("/点歌 晴天 伴奏-6", group="")
+    candidate = {"title": "晴天", "url": "https://music.163.com/song?id=123"}
+    monkeypatch.setattr(
+        instance.singer, "candidates", AsyncMock(return_value=[candidate])
+    )
+
+    assert await collect(instance.command_help(admin)) == [plugin.main.USAGE]
+    assert "小雪" in (await collect(instance.command_voices(admin)))[0]
+    assert "歌库" in (await collect(instance.command_library(admin)))[0]
+    assert json.loads(await instance.list_voices_tool(admin))["default"] == "xue"
+    assert json.loads(await instance.list_stored_songs_tool(admin))["songs"] == []
+    assert json.loads(await instance.confirm_song_tool(admin, "晴天"))[
+        "candidates"
+    ] == [candidate]
+    assert "收到" in (await collect(instance.command_sing(admin)))[0]
+    assert "已开始生成" in await instance.sing_song_tool(admin, "晴天")
+    await drain(instance)
+    assert plugin.fake.calls == [
+        ("晴天", "xue", {"instrumental_volume": -6}),
+        ("晴天", "xue", {}),
+    ]
+    assert instance.settings().library_only
+
+
+async def test_admin_private_access_is_scoped_to_qq_sender_id(plugin):
+    plugin.config["admin_qq_ids"] = ["42"]
+    instance = plugin.instance
+    for event in (
+        Event("/点歌 晴天 42", group="", sender="43"),
+        Event("/点歌 晴天", group="", platform="discord"),
+        Event("/点歌 晴天", group="999"),
+    ):
+        assert await collect(instance.command_sing(event)) == []
+        assert await instance.sing_song_tool(event, "晴天") == plugin.main.DENIED_TOOL
+
+
+async def test_admin_bypasses_quota_and_concurrency_without_charging_quota(
+    plugin, monkeypatch
+):
+    plugin.config.update(
+        admin_qq_ids=["42"],
+        cooldown_seconds=3600,
+        per_user_daily=1,
+        per_group_daily=1,
+        total_daily=1,
+        max_concurrent=1,
+        allow_user_mix=False,
+    )
+    instance = plugin.instance
+    singer = instance.singer
+    refusal, _ = await instance.usage.consume(instance.settings(), "42", "123")
+    assert refusal is None
+    regular = Event(sender="43")
+    assert "本群" in await instance.sing_song_tool(regular, "晴天")
+
+    running = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def make_cover(session, token, settings, query, voice, mix, target):
+        assert settings.allow_user_mix
+        calls.append((query, mix))
+        if len(calls) == 2:
+            running.set()
+        await release.wait()
+        target.write_bytes(b"ID3fake")
+        return plugin.singer.Cover(target, query, "", voice.label, 25, False)
+
+    monkeypatch.setattr(singer, "sing", plugin.singer.Singer.sing.__get__(singer))
+    monkeypatch.setattr(singer, "session", AsyncMock(return_value=None))
+    monkeypatch.setattr(singer, "_sing_replicate", make_cover)
+    admin_group = Event("/点歌 晴天 伴奏-6")
+    admin_private = Event(group="")
+    try:
+        assert "收到" in (await collect(instance.command_sing(admin_group)))[0]
+        assert "已开始生成" in await instance.sing_song_tool(
+            admin_private, "稻香", backup_vocals_volume=-6
+        )
+        await asyncio.wait_for(running.wait(), timeout=5)
+        assert singer.active == 2
+        assert "太多了" in await instance.sing_song_tool(regular, "晴天")
+    finally:
+        release.set()
+        await drain(instance)
+    assert sorted(calls) == [
+        ("晴天", {"instrumental_volume": -6}),
+        ("稻香", {"backup_vocals_volume": -6}),
+    ]
+    assert isinstance(admin_group.sent[-1], Record)
+    assert isinstance(admin_private.sent[-1], Record)
+    assert (await instance.usage.summary())["total_24h"] == 1
+    assert instance._queued == singer.active == 0
+
+
 async def test_listed_group_sings_and_sends_audio(plugin):
     event = Event("/点歌 晴天 小雪 伴奏-6")
     replies = await collect(plugin.instance.command_sing(event))
@@ -121,6 +225,7 @@ def test_parse_request(plugin):
 async def test_page_requires_login(plugin):
     plugin.request.username = ""
     assert (await plugin.route("state")())["status"] == 401
+    assert (await plugin.route("settings/save")())["status"] == 401
     assert (await plugin.route("library/list")())["status"] == 401
     assert (await plugin.route("library/import")())["status"] == 401
     assert (await plugin.route("library/generate")())["status"] == 401
@@ -139,13 +244,17 @@ async def test_save_round_trip_and_stale_revision(plugin):
     assert await plugin.route("state")() == {"revision": state["revision"]}
 
     # AstrBot's gear form saves to the same config the Page reads.
-    plugin.config.update(flowbee_voice=LONG_FLOWBEE_VOICE, clip_duration=40)
+    plugin.config.update(
+        admin_qq_ids=["45"], flowbee_voice=LONG_FLOWBEE_VOICE, clip_duration=40
+    )
     plugin.config.save_config()
     external = await plugin.route("state")()
     assert external["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
+    assert external["settings"]["admin_qq_ids"] == ["45"]
     assert external["settings"]["clip_duration"] == 40
     changes = {
         "allowed_group_ids": ["123", 456],
+        "admin_qq_ids": [" 42 ", "42", 1000],
         "clip_duration": 30,
         "replicate_api_token": "",
     }
@@ -156,9 +265,14 @@ async def test_save_round_trip_and_stale_revision(plugin):
     plugin.request.payload["revision"] = external["revision"]
     saved = await plugin.route("settings/save")()
     assert saved["settings"]["allowed_group_ids"] == ["123", "456"]
+    assert saved["settings"]["admin_qq_ids"] == ["42", "1000"]
+    assert plugin.config.saved["admin_qq_ids"] == ["42", "1000"]
     assert saved["settings"]["flowbee_voice"] == LONG_FLOWBEE_VOICE
     assert plugin.config.saved["clip_duration"] == 30
     assert plugin.config.saved["replicate_api_token"] == TOKEN
+    assert await collect(plugin.instance.command_help(Event(group=""))) == [
+        plugin.main.USAGE
+    ]
 
 
 async def test_save_rejects_bad_input_and_clears_token(plugin):

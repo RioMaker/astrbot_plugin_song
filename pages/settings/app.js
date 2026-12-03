@@ -53,11 +53,11 @@ function setBusy(value) {
   $("save").disabled = value || !state;
   $("reload-settings").disabled = value || !state;
 }
-function groupList() {
-  return $("groups").value.split(/[\s,，;；]+/).filter(Boolean);
+function idList(id) {
+  return $(id).value.split(/[\s,，;；]+/).filter(Boolean);
 }
 function updateGroupCount() {
-  const count = groupList().length;
+  const count = idList("groups").length;
   $("group-count").textContent = count ? `已开放 ${count} 个群` : "空 · 所有群都被拒绝";
 }
 function fallbackDefault() {
@@ -241,6 +241,7 @@ function render(next) {
   $("library-only").checked = s.library_only;
   $("allow-user-mix").checked = s.allow_user_mix;
   $("groups").value = s.allowed_group_ids.join("\n");
+  $("admin-qq-ids").value = s.admin_qq_ids.join("\n");
   $("generation-provider").value = s.generation_provider;
   $("flowbee-key").value = "";
   $("clear-flowbee-key").checked = false;
@@ -272,7 +273,7 @@ function render(next) {
   renderLibrary(s.default_voice);
   renderTestVoices();
   const u = state.usage;
-  $("usage").textContent = `最近 24 小时：${u.total_24h} 首 · ${u.active_users} 位用户`;
+  $("usage").textContent = `近 24 小时计入额度 ${u.total_24h} 首 · ${u.active_users} 人`;
   renderConnection();
   renderWarnings();
   updateGroupCount();
@@ -308,17 +309,20 @@ async function refreshSettings(discardDraft = false) {
 function renderConnection() {
   const s = state.settings;
   const groups = s.allowed_group_ids.length;
+  const hasAdmins = s.admin_qq_ids.length > 0;
+  const regularAccess = s.enabled && (groups > 0 || s.allow_private);
   const onlineReady = s.generation_provider === "flowbee"
     ? s.flowbee_key_configured
     : s.key_configured && s.voices.some((v) => v.enabled);
-  const canPlay = storedSongs.length || (!s.library_only && onlineReady);
+  const canPlay = storedSongs.length || ((!s.library_only || hasAdmins) && onlineReady);
   const badge = $("connection");
   badge.className = "badge";
-  if (!s.enabled) badge.textContent = "插件已停用";
-  else if (!groups && !s.allow_private) badge.textContent = "白名单为空 · 未开放私聊";
-  else if (!canPlay) badge.textContent = "等待导入歌曲或配置在线翻唱";
+  if (!regularAccess && !hasAdmins) {
+    badge.textContent = s.enabled ? "白名单为空 · 未开放私聊" : "群聊和普通私聊已关闭";
+  } else if (!canPlay) badge.textContent = "等待导入歌曲或配置在线翻唱";
   else {
-    badge.textContent = groups ? `已向 ${groups} 个群开放` : "已开放私聊";
+    if (!regularAccess) badge.textContent = "已开放管理员私聊";
+    else badge.textContent = groups ? `已向 ${groups} 个群开放` : "已开放私聊";
     badge.classList.add("ready");
   }
 }
@@ -328,7 +332,8 @@ function changes() {
     library_only: $("library-only").checked,
     allow_private: $("allow-private").checked,
     allow_user_mix: $("allow-user-mix").checked,
-    allowed_group_ids: groupList(),
+    allowed_group_ids: idList("groups"),
+    admin_qq_ids: idList("admin-qq-ids"),
     generation_provider: $("generation-provider").value,
     flowbee_api_key: $("flowbee-key").value.trim(),
     flowbee_voice: $("flowbee-voice").value.trim(),

@@ -53,10 +53,11 @@ class Chain:
 
 
 class Event:
-    def __init__(self, text="", group="123", sender="42"):
+    def __init__(self, text="", group="123", sender="42", platform="aiocqhttp"):
         self.message_str = text
         self.group = group
         self.sender = sender
+        self.platform = platform
         self.sent = []
         self.fail_record = False
 
@@ -65,6 +66,9 @@ class Event:
 
     def get_sender_id(self):
         return self.sender
+
+    def get_platform_name(self):
+        return self.platform
 
     def plain_result(self, text):
         return text
@@ -169,7 +173,7 @@ def plugin(tmp_path, monkeypatch):
     instance = main.SongPlugin(context, config)
     fake = types.SimpleNamespace(calls=[], failure=None)
 
-    async def sing(settings, query, voice, mix=None):
+    async def sing(settings, query, voice, mix=None, *, skip_concurrency_limit=False):
         fake.calls.append((query, voice.name, mix))
         if fake.failure:
             raise fake.failure

@@ -5,6 +5,7 @@ from conftest import voice_item
 
 def test_defaults_deny_everything():
     settings = Settings()
+    assert Settings.read({}).admin_qq_ids == []
     assert not settings.allows("123")
     assert not settings.allows("")
     assert not settings.allows(None)
@@ -19,13 +20,16 @@ def test_whitelist_and_switches():
     assert not Settings(enabled=False, allowed_group_ids=["123"]).allows("123")
 
 
-def test_group_ids_are_normalised_and_validated():
-    result = validate_patch({"allowed_group_ids": [123, " 456 ", "123"]})
-    assert result["allowed_group_ids"] == ["123", "456"]
+@pytest.mark.parametrize("key", ["allowed_group_ids", "admin_qq_ids"])
+def test_qq_ids_are_normalised_and_validated(key):
+    result = validate_patch({key: [123, " 456 ", "123"]})
+    assert result[key] == ["123", "456"]
     with pytest.raises(SettingsError):
-        validate_patch({"allowed_group_ids": ["12a"]})
+        validate_patch({key: ["12a"]})
     with pytest.raises(SettingsError):
-        validate_patch({"allowed_group_ids": "123"})
+        validate_patch({key: "123"})
+    with pytest.raises(SettingsError):
+        validate_patch({key: [True]})
 
 
 @pytest.mark.parametrize(

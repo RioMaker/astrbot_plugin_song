@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 
@@ -42,7 +43,7 @@ _JOB_ID = re.compile(r"[0-9a-f]{32}")
 MAX_TEST_JOBS = 20
 MAX_TEST_AUDIO_BYTES = 12 * 1024 * 1024
 LIBRARY_PAGE_SIZE = 12
-DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员把本群加入白名单。"
+DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 USAGE = (
     "🎤 AI 点歌\n"
     "/点歌 歌名 [音色名]　播放歌库成品或在线翻唱（音色可省略）\n"
@@ -139,7 +140,22 @@ class SongPlugin(Star):
         except SettingsError as exc:
             logger.warning("[点歌] 配置无效，插件暂停响应：%s", exc)
             return None
-        return settings if settings.allows(event.get_group_id()) else None
+        group_id = event.get_group_id()
+        is_admin = self._is_admin(settings, event)
+        admin_private = is_admin and not group_id
+        if not (admin_private or settings.allows(group_id)):
+            return None
+        if is_admin:
+            return replace(settings, library_only=False, allow_user_mix=True)
+        return settings
+
+    @staticmethod
+    def _is_admin(settings, event):
+        return (
+            bool(settings.admin_qq_ids)
+            and event.get_platform_name() == "aiocqhttp"
+            and str(event.get_sender_id()) in settings.admin_qq_ids
+        )
 
     @staticmethod
     def _keys(event):
@@ -161,18 +177,21 @@ class SongPlugin(Star):
             return "音色库还是空的，请管理员先在配置页添加音色。"
         if len(song) > 80:
             return "歌名太长了，请只写歌名和歌手。"
-        if self.singer.active + self._queued >= settings.max_concurrent:
-            return "正在生成的歌曲太多了，请稍后再点。"
-        user, group = self._keys(event)
-        refusal, ticket = await self.usage.consume(settings, user, group)
-        if refusal:
-            return refusal
+        is_admin = self._is_admin(settings, event)
+        ticket = None
+        if not is_admin:
+            if self.singer.active + self._queued >= settings.max_concurrent:
+                return "正在生成的歌曲太多了，请稍后再点。"
+            user, group = self._keys(event)
+            refusal, ticket = await self.usage.consume(settings, user, group)
+            if refusal:
+                return refusal
         # Counted until the task starts, so a burst cannot all pass the check
         # above before any of them reaches Singer.sing.
         self._queued += 1
         # Generation takes minutes; running it in the background keeps it clear
         # of AstrBot's tool_call_timeout.
-        self._spawn(self._generate(event, settings, song, voice, mix, ticket))
+        self._spawn(self._generate(event, settings, song, voice, mix, ticket, is_admin))
         return None
 
     def _play_stored(self, event, settings, songs, song, voice_name, mix):
@@ -203,12 +222,14 @@ class SongPlugin(Star):
         self._spawn(self._send_audio(event, track.path, full_song=track.full_song))
         return f"🎵 正在发送歌库里的{track.label}。"
 
-    async def _generate(self, event, settings, song, voice, mix, ticket):
+    async def _generate(self, event, settings, song, voice, mix, ticket, is_admin):
         user, group = self._keys(event)
         try:
             # No await between this and Singer.sing incrementing ``active``.
             self._queued -= 1
-            cover = await self.singer.sing(settings, song, voice, mix)
+            cover = await self.singer.sing(
+                settings, song, voice, mix, skip_concurrency_limit=is_admin
+            )
         except SingError as exc:
             await self.usage.release(user, group, ticket)
             await self._send_text(event, f"❌ 点歌失败：{exc}")

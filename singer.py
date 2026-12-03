@@ -104,13 +104,15 @@ class Singer:
                 except OSError:
                     pass
 
-    async def sing(self, settings, query, voice, mix=None):
+    async def sing(
+        self, settings, query, voice, mix=None, *, skip_concurrency_limit=False
+    ):
         token = settings.generation_key()
         if not token:
             raise SingError(f"管理员还没有配置 {settings.generation_key_label}。")
         if voice is None:
             raise SingError("音色库为空或音色不存在，请先在配置页添加音色。")
-        if self.busy(settings):
+        if not skip_concurrency_limit and self.busy(settings):
             raise SingError("正在生成的歌曲太多了，请稍后再点。")
         self.active += 1
         self.status["active"] = self.active

@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
@@ -27,7 +27,7 @@ GENDERS = {"female": "女声", "male": "男声", "other": "其他"}
 _VOICE_NAME = re.compile(r"[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}")
 _MODEL = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}/[a-z0-9][a-z0-9_.\-]{0,99}")
 _VERSION = re.compile(r"[0-9a-f]{64}")
-_GROUP = re.compile(r"[0-9]{1,30}")
+_QQ_ID = re.compile(r"[0-9]{1,30}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -69,6 +69,7 @@ class Settings:
     replicate_model_version: str = ""
     prediction_timeout_seconds: int = 900
     allowed_group_ids: list[str] = field(default_factory=list)
+    admin_qq_ids: list[str] = field(default_factory=list)
     allow_private: bool = False
     default_voice: str = ""
     voices: list[dict] = field(default_factory=list)
@@ -331,16 +332,19 @@ def validate_patch(values, strict_voices=True):
         result["replicate_model_version"] = version
     if "default_voice" in result:
         result["default_voice"] = _text(result["default_voice"], "默认音色", 32)
-    if "allowed_group_ids" in result:
-        groups = result["allowed_group_ids"]
-        if not isinstance(groups, list) or len(groups) > 500:
-            raise SettingsError("群白名单最多填写 500 个群号。")
-        groups = [str(g).strip() if type(g) is int else g for g in groups]
+    for key, label in (("allowed_group_ids", "群号"), ("admin_qq_ids", "管理员 QQ 号")):
+        if key not in result:
+            continue
+        ids = result[key]
+        if not isinstance(ids, list) or len(ids) > 500:
+            raise SettingsError(f"{label}最多填写 500 个。")
+        ids = [str(value) if type(value) is int else value for value in ids]
         if any(
-            not isinstance(g, str) or not _GROUP.fullmatch(g.strip()) for g in groups
+            not isinstance(value, str) or not _QQ_ID.fullmatch(value.strip())
+            for value in ids
         ):
-            raise SettingsError("群号必须是纯数字。")
-        result["allowed_group_ids"] = list(dict.fromkeys(g.strip() for g in groups))
+            raise SettingsError(f"{label}必须是纯数字。")
+        result[key] = list(dict.fromkeys(value.strip() for value in ids))
     if "voices" in result:
         result["voices"] = _voices(result["voices"], strict_voices)
     return result
