@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import uuid
+from contextlib import suppress
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
@@ -15,7 +16,7 @@ import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
-from astrbot.api.web import error_response, json_response, request
+from astrbot.api.web import PluginUploadFile, error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import flowbee, library, media, netease
@@ -40,6 +41,7 @@ from .settings import (
 )
 from .singer import Singer, SingError
 from .usage import UsageLog
+from .voice_files import MAX_VOICE_FILE_BYTES
 
 _EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
 LIBRARY_PAGE_SIZE = 12
@@ -118,6 +120,8 @@ class SongPlugin(Star):
             ("state", self.page_state, "GET"),
             ("groups/names", self.page_group_names, "GET"),
             ("settings/save", self.page_save, "POST"),
+            ("voices/upload", self.page_voice_upload, "POST"),
+            ("voices/upload/<model_id>", self.page_voice_upload, "POST"),
             ("library/list", self.page_library_list, "GET"),
             ("library/import", self.page_library_import, "POST"),
             ("library/generate", self.page_library_generate, "POST"),
@@ -857,6 +861,7 @@ class SongPlugin(Star):
             "pitch_range": [PITCH_MIN, PITCH_MAX],
             "genders": GENDERS,
             "volume_range": [VOLUME_MIN, VOLUME_MAX],
+            "voice_file_max_bytes": MAX_VOICE_FILE_BYTES,
             "runtime": {**self.singer.status, "ffmpeg": bool(media.ffmpeg_path())},
             "usage": await self.usage.summary(),
             "catalog_revision": self._catalog_revision,
@@ -1183,6 +1188,14 @@ class SongPlugin(Star):
                 except OSError as exc:
                     logger.warning("[点歌] 无法清理重新生成前的音频：%s", exc)
 
+    async def page_voice_upload(self, model_id=None):
+        uploads = (await request.files()).getlist("file")
+        if len(uploads) != 1 or not isinstance(uploads[0], PluginUploadFile):
+            raise SettingsError("每次请选择一个音色文件。")
+        async with self._config_lock:
+            model_id = await self.singer.voice_files.stage(uploads[0], model_id)
+        return {"local_model_id": model_id}
+
     async def page_save(self):
         payload = await self._body()
         async with self._config_lock:
@@ -1205,14 +1218,35 @@ class SongPlugin(Star):
             before = dict(self.config)
             updated = {**before, **changes}
             Settings.read(updated, strict=True)
+            voice_files = self.singer.voice_files
+            model_ids = {
+                voice["local_model_id"]
+                for voice in changes.get("voices", [])
+                if voice["local_model_id"]
+            }
+            staged = []
+            for model_id in sorted(model_ids):
+                path = await asyncio.to_thread(voice_files.pack, model_id)
+                if path is not None:
+                    staged.append(path)
+            published = []
             try:
+                for path in staged:
+                    archive = voice_files.archive(path.stem)
+                    path.replace(archive)
+                    published.append(archive)
                 self.config.clear()
                 self.config.update(updated)
                 self.config.save_config()
             except Exception:
                 self.config.clear()
                 self.config.update(before)
+                for archive in published:
+                    with suppress(OSError):
+                        archive.unlink(missing_ok=True)
                 raise
+            for archive in published:
+                voice_files.clear_upload(archive.stem)
         return await self._state()
 
     async def page_check(self):

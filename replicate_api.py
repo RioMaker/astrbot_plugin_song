@@ -3,6 +3,7 @@
 import asyncio
 import re
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import quote
 
@@ -90,19 +91,19 @@ class Replicate:
         session = await self._session()
         url = f"{self.base_url}{path}"
         for attempt in range(attempts):
-            data = form() if form else None
             try:
-                async with session.request(
-                    method, url, headers=self._headers(token), data=data, **kw
-                ) as response:
-                    if response.status in RETRY_STATUSES and attempt < attempts - 1:
-                        if idempotent or response.status == 429:
-                            await self._sleep(_retry_delay(response, attempt))
-                            continue
-                    text = await response.text()
-                    if response.status >= 400:
-                        raise _status_error(response.status, text)
-                    return await response.json(content_type=None)
+                with (form() if form else nullcontext()) as data:
+                    async with session.request(
+                        method, url, headers=self._headers(token), data=data, **kw
+                    ) as response:
+                        if response.status in RETRY_STATUSES and attempt < attempts - 1:
+                            if idempotent or response.status == 429:
+                                await self._sleep(_retry_delay(response, attempt))
+                                continue
+                        text = await response.text()
+                        if response.status >= 400:
+                            raise _status_error(response.status, text)
+                        return await response.json(content_type=None)
             except aiohttp.ClientConnectorError as exc:
                 if attempt == attempts - 1:
                     raise ReplicateError(
@@ -135,13 +136,17 @@ class Replicate:
         return str(latest)
 
     async def upload(self, token, path: Path):
-        content = path.read_bytes()
-        kind = "audio/wav" if path.suffix.lower() == ".wav" else "audio/mpeg"
+        kind = {
+            ".wav": "audio/wav",
+            ".zip": "application/zip",
+        }.get(path.suffix.lower(), "audio/mpeg")
 
+        @contextmanager
         def form():
-            data = aiohttp.FormData()
-            data.add_field("content", content, filename=path.name, content_type=kind)
-            return data
+            with path.open("rb") as content:
+                data = aiohttp.FormData()
+                data.add_field("content", content, filename=path.name, content_type=kind)
+                yield data
 
         data = await self._request("POST", "/files", token, form=form)
         url = (data.get("urls") or {}).get("get")

@@ -7,7 +7,7 @@ from string import Formatter
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
@@ -28,6 +28,7 @@ PITCH_OFFSETS = {
 GENDERS = {"female": "女声", "male": "男声", "other": "其他"}
 
 _VOICE_NAME = re.compile(r"[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}")
+_LOCAL_MODEL_ID = re.compile(r"[0-9a-f]{32}")
 _MODEL = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}/[a-z0-9][a-z0-9_.\-]{0,99}")
 _VERSION = re.compile(r"[0-9a-f]{64}")
 _QQ_ID = re.compile(r"[0-9]{1,30}")
@@ -53,6 +54,7 @@ class Voice:
     index_rate: float = 0.75
     protect: float = 0.33
     enabled: bool = True
+    local_model_id: str = ""
 
     def public(self):
         return {"__template_key": VOICE_TEMPLATE, **asdict(self)}
@@ -238,6 +240,10 @@ def validate_flowbee_voice(value):
     return _text(value, "FlowBee 音色名", FLOWBEE_VOICE_MAX_LENGTH)
 
 
+def is_local_model_id(value):
+    return isinstance(value, str) and _LOCAL_MODEL_ID.fullmatch(value) is not None
+
+
 def _number(value, label, minimum, maximum, integer=True):
     allowed = (int,) if integer else (int, float)
     if type(value) not in allowed or not minimum <= value <= maximum:
@@ -267,10 +273,18 @@ def validate_voice(item):
         raise SettingsError(f"音色「{name}」的性别选项无效。")
     if type(raw["enabled"]) is not bool:
         raise SettingsError(f"音色「{name}」的启用状态必须为开关值。")
+    local_model_id = raw["local_model_id"]
+    if local_model_id != "" and not is_local_model_id(local_model_id):
+        raise SettingsError(f"音色「{name}」的本地模型标识无效。")
+    model_url = _https(
+        raw["model_url"], f"音色「{name}」的模型 zip 链接", required=not local_model_id
+    )
+    if local_model_id and model_url:
+        raise SettingsError(f"音色「{name}」请只选一种模型来源。")
     voice = Voice(
         name=name,
         label=_text(raw["label"], f"音色「{name}」的显示名", 40) or name,
-        model_url=_https(raw["model_url"], f"音色「{name}」的模型 zip 链接", True),
+        model_url=model_url,
         gender=gender,
         description=_text(raw["description"], f"音色「{name}」的简介", 200),
         preview_url=_https(raw["preview_url"], f"音色「{name}」的试听音频链接"),
@@ -280,6 +294,7 @@ def validate_voice(item):
         ),
         protect=_number(raw["protect"], f"音色「{name}」的 protect", 0, 0.5, False),
         enabled=raw["enabled"],
+        local_model_id=local_model_id,
     )
     return voice.public()
 
@@ -301,8 +316,8 @@ def _voices(items, strict):
                 raise SettingsError(f"音色名「{voice['name']}」重复。")
             # The model caches each voice in a folder named after the zip file,
             # so two voices sharing a file name would sing with the same model.
-            zip_name = _zip_name(voice["model_url"])
-            if zip_name in files:
+            zip_name = _zip_name(voice["model_url"]) if voice["model_url"] else None
+            if zip_name is not None and zip_name in files:
                 raise SettingsError(
                     f"音色「{voice['name']}」和「{files[zip_name]}」的模型 zip 文件名相同，"
                     "Replicate 会把它们当成同一个模型，请给 zip 改成不同的文件名。"
@@ -314,7 +329,8 @@ def _voices(items, strict):
                 raise
             continue
         seen.add(key)
-        files[zip_name] = voice["name"]
+        if zip_name is not None:
+            files[zip_name] = voice["name"]
         result.append(voice)
     return result
 

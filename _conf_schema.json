@@ -21,7 +21,7 @@
   "voices": {
     "type": "template_list",
     "description": "Replicate 音色库",
-    "hint": "推荐在插件页面中管理音色，可直接试听。",
+    "hint": "在插件页面中上传本地音色、填写模型直链和管理试听。",
     "templates": {
       "voice": {
         "name": "RVC 音色",
@@ -30,6 +30,7 @@
           "name": {"type": "string", "description": "音色名（点歌时使用，不含空格）", "default": ""},
           "label": {"type": "string", "description": "显示名", "default": ""},
           "model_url": {"type": "string", "description": "RVC v2 模型 zip 直链（含 .pth，可含 .index）", "default": ""},
+          "local_model_id": {"type": "string", "description": "本地音色文件标识", "default": "", "invisible": true},
           "gender": {"type": "string", "description": "声线", "options": ["female", "male", "other"], "labels": ["女声", "男声", "其他"], "default": "other"},
           "description": {"type": "string", "description": "简介", "default": ""},
           "preview_url": {"type": "string", "description": "试听音频直链（可选）", "default": ""},

@@ -134,6 +134,7 @@ function voiceCard(v, index, defaultName) {
   head.append(el("span", `voice-icon ${v.gender}`, v.gender === "female" ? "♀" : v.gender === "male" ? "♂" : "♪"));
   const title = el("div", "voice-title");
   const tags = [v.name, GENDER[v.gender]];
+  if (v.local_model_id) tags.push("本地上传");
   if (v.name === defaultName) tags.push("默认");
   if (!v.enabled) tags.push("已停用");
   title.append(el("strong", null, v.label), el("small", null, tags.join(" · ")));
@@ -159,6 +160,8 @@ function voiceCard(v, index, defaultName) {
       return;
     }
     const keep = $("default-voice").value;
+    if (editing === index) closeEditor();
+    else if (editing > index) editing -= 1;
     voices.splice(index, 1);
     markDirty();
     renderLibrary(keep);
@@ -191,11 +194,30 @@ function renderLibrary(selectedDefault) {
   renderVoices();
 }
 
+function editorStatus(message, error = false) {
+  const status = $("v-editor-status");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+  status.hidden = !message;
+}
+function renderVoiceSource() {
+  const local = $("v-source").value === "local";
+  $("v-source-local").hidden = !local;
+  $("v-source-link").hidden = local;
+  $("v-local-current").hidden = !voices[editing]?.local_model_id;
+}
+
 function openEditor(index) {
+  if (busy) return;
   editing = index;
   const v = index >= 0 ? voices[index] : { name: "", label: "", model_url: "", gender: "female", description: "", preview_url: "", pitch: 0, index_rate: 0.75, protect: 0.33, enabled: true };
   for (const [id, key] of EDITOR) $(id).value = v[key];
   $("v-enabled").checked = v.enabled;
+  $("v-source").value = index < 0 || v.local_model_id ? "local" : "link";
+  $("v-pth").value = "";
+  $("v-index-file").value = "";
+  editorStatus("");
+  renderVoiceSource();
   $("editor-title").textContent = index >= 0 ? `编辑音色 · ${v.label}` : "添加音色";
   $("voice-editor").hidden = false;
   updateSaveState();
@@ -204,25 +226,60 @@ function openEditor(index) {
 function closeEditor() {
   editing = -1;
   for (const [id] of EDITOR) $(id).value = "";
+  $("v-pth").value = "";
+  $("v-index-file").value = "";
+  editorStatus("");
   $("voice-editor").hidden = true;
   updateSaveState();
 }
-function applyEditor() {
+async function applyEditor() {
+  if (busy) return;
+  const local = $("v-source").value === "local";
+  const weights = local ? $("v-pth").files[0] : null;
+  const indexFile = local ? $("v-index-file").files[0] : null;
   const v = { __template_key: "voice" };
   for (const [id, key] of EDITOR) v[key] = $(id).value.trim();
+  v.local_model_id = local ? voices[editing]?.local_model_id || "" : "";
+  if (local) v.model_url = "";
   v.pitch = Number(v.pitch || 0);
   v.index_rate = Number(v.index_rate === "" ? 0.75 : v.index_rate);
   v.protect = Number(v.protect === "" ? 0.33 : v.protect);
   v.enabled = $("v-enabled").checked;
   if (!v.label) v.label = v.name;
   const problem = !NAME_RE.test(v.name) ? "音色名只能包含中文、假名、英文、数字、_ 或 -，最多 32 字且不含空格。"
-    : !/^https:\/\/\S+$/.test(v.model_url) ? "模型 zip 链接必须是 https:// 开头的直链。"
+    : local && !weights && (!v.local_model_id || indexFile) ? "请选择 RVC v2 的 .pth 模型文件。"
+    : !local && !/^https:\/\/\S+$/.test(v.model_url) ? "模型 zip 链接必须是 https:// 开头的直链。"
     : v.preview_url && !/^https:\/\/\S+$/.test(v.preview_url) ? "试听音频链接必须是 https:// 开头的直链。"
     : !Number.isInteger(v.pitch) || v.pitch < -24 || v.pitch > 24 ? "升降调必须是 -24～24 的整数。"
     : !(v.index_rate >= 0 && v.index_rate <= 1) ? "index_rate 必须在 0～1 之间。"
     : !(v.protect >= 0 && v.protect <= 0.5) ? "protect 必须在 0～0.5 之间。"
     : voices.some((other, i) => i !== editing && other.name.toLowerCase() === v.name.toLowerCase()) ? `音色名「${v.name}」已存在。` : "";
-  if (problem) { notice(problem, true); return; }
+  if (problem) { editorStatus(problem, true); return; }
+
+  for (const [file, suffix] of [[weights, ".pth"], [indexFile, ".index"]]) {
+    if (!file) continue;
+    if (!file.name.toLowerCase().endsWith(suffix) || !file.size || file.size > state.voice_file_max_bytes) {
+      editorStatus(`请选择不超过 100 MB 的非空 ${suffix} 文件。`, true);
+      return;
+    }
+  }
+  if (weights) {
+    setBusy(true);
+    try {
+      editorStatus("正在上传 .pth 模型…");
+      const uploaded = await bridge.upload("voices/upload", weights);
+      v.local_model_id = uploaded.local_model_id;
+      if (indexFile) {
+        editorStatus("正在上传 .index 特征索引…");
+        await bridge.upload(`voices/upload/${v.local_model_id}`, indexFile);
+      }
+    } catch (error) {
+      editorStatus(error.message || "上传音色失败，请重试。", true);
+      return;
+    } finally {
+      setBusy(false);
+    }
+  }
   let keep = $("default-voice").value;
   if (editing >= 0) {
     if (keep === voices[editing].name) keep = v.name;
@@ -254,7 +311,6 @@ function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
   $("replicate-fields").hidden = useFlowBee;
   $("model").disabled = useFlowBee;
-  $("library").hidden = useFlowBee;
 }
 function credentialStatus(source) {
   if (source === "environment") return "来自环境变量";
@@ -409,6 +465,8 @@ function changes() {
     generation_provider: $("generation-provider").value,
     flowbee_api_key: $("flowbee-key").value.trim(),
     flowbee_voice: $("flowbee-voice").value.trim(),
+    default_voice: $("default-voice").value,
+    voices: voices.map((v) => ({ ...v })),
     full_song: $("singing-range").value === "full",
   };
   if ($("pitch").dataset.edited) result.pitch_semitones = $("pitch").valueAsNumber;
@@ -416,8 +474,6 @@ function changes() {
     result.replicate_api_token = $("token").value.trim();
     result.replicate_model = $("model").value.trim();
     result.replicate_model_version = $("model-version").value.trim();
-    result.default_voice = $("default-voice").value;
-    result.voices = voices.map((v) => ({ ...v }));
   }
   for (const [id, key] of NUMBERS) result[key] = Number($(id).value);
   return result;
@@ -440,17 +496,31 @@ $("usage-details").addEventListener("toggle", () => renderUsage());
 $("usage-period").addEventListener("change", () => renderUsage());
 $("voice-gender").addEventListener("change", renderVoices);
 $("voice-add").addEventListener("click", () => openEditor(-1));
+$("v-source").addEventListener("change", () => {
+  editorStatus("");
+  renderVoiceSource();
+});
+$("v-pth").addEventListener("change", () => {
+  const file = $("v-pth").files[0];
+  if (file && !$("v-name").value.trim()) {
+    $("v-name").value = file.name.replace(/\.pth$/i, "")
+      .replace(/[^0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]/g, "_").slice(0, 32);
+  }
+});
 $("editor-cancel").addEventListener("click", closeEditor);
 $("editor-apply").addEventListener("click", applyEditor);
 $("voice-editor").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") { event.preventDefault(); applyEditor(); }
-  if (event.key === "Escape") closeEditor();
+  if (event.key === "Enter" && event.target.matches('input:not([type="file"])')) {
+    event.preventDefault();
+    applyEditor();
+  }
+  if (event.key === "Escape" && !busy) closeEditor();
 });
 $("reload-settings").addEventListener("click", () => refreshSettings(true));
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy || !state) return;
-  if (!$("library").hidden && !$("voice-editor").hidden) {
+  if (!$("voice-editor").hidden) {
     notice("请先点击「确定」或「取消」完成音色编辑。", true);
     return;
   }

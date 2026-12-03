@@ -83,11 +83,11 @@
 1. 注册 Replicate 账号，并在账单设置中绑定付款方式。这个模型按运行时长计费，没有付款方式时接口会返回 402。
 2. 在账户设置的 API tokens 页面创建一个 Token（以 `r8_` 开头）。把它填进配置页，或者设置 AstrBot 进程的环境变量 `REPLICATE_API_TOKEN`。
 3. 模型保持默认的 `zsxkib/realistic-voice-cloning` 即可，不需要创建 Deployment。「固定版本」留空时会自动使用最新版本；如果不想受模型更新影响，可以填模型页 Versions 中的 64 位版本号。
-4. 每个音色是一个 RVC v2 模型的 zip 包：
-   - 链接必须是能匿名下载的 https 直链，例如 Hugging Face 的 `https://huggingface.co/用户/仓库/resolve/main/xxx.zip`。注意是 `resolve/`，不是 `blob/` 页面。
-   - zip 内要有 `.pth`，最好也有 `.index`。空的 `.index` 会导致生成失败。
-   - 每个音色的 zip 文件名必须不同，例如 `xiaoxue.zip`、`ayu.zip`，不要都叫 `model.zip`。模型按文件名缓存音色，文件名相同时会一直用先下载的那个。插件保存时会拒绝重复的文件名。
-   - 模型文件可以执行代码，只使用可信来源。
+4. 在「设置与音色库 → Replicate 音色库 → 添加音色」选择 RVC v2 模型来源。
+   - 「上传本地文件」需要 `.pth` 权重，可同时选同音色的 `.index`。点击「确定」上传，再点击「保存全部设置」。单个文件及打包后的 zip 均限 100 MB。
+   - 「HTTPS zip 直链」需要能匿名下载的 zip，例如 Hugging Face 的 `https://huggingface.co/用户/仓库/resolve/main/xxx.zip`。zip 内需有 `.pth`，可附带非空的 `.index`。各个直链的 zip 文件名须不同，模型会按文件名缓存音色。
+   - 本地上传的模型保存在 AstrBot 的 `data/plugin_data/astrbot_plugin_song/voices`，生成时上传到 Replicate。删除音色条目后，旧歌库版本仍可使用当时保存的模型。迁移插件时请同时复制此目录。
+   - 请使用可信来源的模型文件。
 5. 默认超时为 900 秒。超时后插件会主动取消预测，避免继续计费。
 
 ## 服务器要求

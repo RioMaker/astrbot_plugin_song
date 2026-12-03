@@ -148,8 +148,9 @@
           </details>
         </section>
 
-        <section class="panel" id="library" hidden>
+        <section class="panel" id="library">
           <div class="section-head"><div><span class="step">05</span><h3>Replicate 音色库</h3></div><span id="voice-count" class="small-status"></span></div>
+          <p class="help">用于选择 Replicate 的在线翻唱和歌库版本。</p>
           <div class="toolbar" data-nodirty>
             <input id="voice-search" type="search" placeholder="搜索音色名、显示名或简介">
             <select id="voice-gender" aria-label="按声线筛选"><option value="">全部声线</option><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select>
@@ -164,9 +165,25 @@
               <div><label class="label" for="v-label">显示名</label><input id="v-label" type="text" maxlength="40" placeholder="如 小雪"></div>
               <div><label class="label" for="v-gender">声线</label><select id="v-gender"><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select></div>
             </div>
-            <label class="label" for="v-url">RVC v2 模型 zip 直链</label>
-            <input id="v-url" type="text" maxlength="2000" spellcheck="false" placeholder="https://huggingface.co/用户/仓库/resolve/main/voice.zip">
-            <p class="help">zip 内需包含 .pth，最好同时有 .index；链接必须能匿名下载；每个音色的 zip 文件名不能相同。模型文件可执行代码，只使用可信来源。</p>
+            <label class="label" for="v-source">模型来源</label>
+            <select id="v-source">
+              <option value="local">上传本地文件</option>
+              <option value="link">HTTPS zip 直链</option>
+            </select>
+            <div id="v-source-local">
+              <p id="v-local-current" class="help" hidden>已上传本地音色。选择新的文件即可替换。</p>
+              <div class="grid two">
+                <div><label class="label" for="v-pth">RVC v2 权重（.pth）</label><input id="v-pth" type="file" accept=".pth"></div>
+                <div><label class="label" for="v-index-file">同音色特征索引（.index，可选）</label><input id="v-index-file" type="file" accept=".index"></div>
+              </div>
+              <p class="help">单个文件和打包后的模型包均限 100 MB。模型保存在 AstrBot，翻唱时发送给 Replicate。</p>
+            </div>
+            <div id="v-source-link" hidden>
+              <label class="label" for="v-url">RVC v2 模型 zip 直链</label>
+              <input id="v-url" type="text" maxlength="2000" spellcheck="false" placeholder="https://huggingface.co/用户/仓库/resolve/main/voice.zip">
+              <p class="help">zip 内需包含 .pth，可附带 .index。链接须能匿名下载，每个音色须用不同的 zip 文件名。</p>
+            </div>
+            <p class="help">请使用可信来源的模型文件。</p>
             <label class="label" for="v-preview">试听音频直链（可选）</label>
             <input id="v-preview" type="text" maxlength="2000" spellcheck="false" placeholder="https://…/sample.mp3">
             <label class="label" for="v-desc">简介</label>
@@ -181,6 +198,7 @@
               <div><label class="label" for="v-protect">protect（0～0.5）</label><input id="v-protect" type="number" min="0" max="0.5" step="0.01"></div>
             </div>
             <label class="check-row"><input id="v-enabled" type="checkbox">启用该音色</label>
+            <p id="v-editor-status" class="notice" role="status" hidden></p>
             <div class="inline-actions end"><button id="editor-cancel" class="quiet" type="button">取消</button><button id="editor-apply" class="secondary" type="button">确定</button></div>
           </div>
           <div id="voice-list" class="voice-list"></div>

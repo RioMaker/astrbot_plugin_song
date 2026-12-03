@@ -96,13 +96,30 @@ class Context:
         self.routes[route] = handler
 
 
+@dataclass
+class PluginUploadFile:
+    filename: str
+    content: bytes
+
+    async def save(self, path, *, max_bytes=None):
+        if max_bytes is not None and len(self.content) > max_bytes:
+            raise ValueError("file too large")
+        return path.write_bytes(self.content)
+
+
 class Request:
     username = "admin"
     payload = None
     query = {}
+    uploads = ()
 
     async def json(self, default=None):
         return self.payload
+
+    async def files(self):
+        return types.SimpleNamespace(
+            getlist=lambda key: self.uploads if key == "file" else []
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -148,6 +165,7 @@ def plugin(tmp_path, monkeypatch):
     module(
         "astrbot.api.web",
         request=req,
+        PluginUploadFile=PluginUploadFile,
         json_response=lambda data: data,
         error_response=lambda message, status_code=400: {
             "error": message,

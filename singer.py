@@ -12,6 +12,7 @@ import aiohttp
 from . import flowbee, media, netease
 from .replicate_api import Replicate, ReplicateError, ascii_url
 from .settings import PITCH_MAX, PITCH_MIN, PITCH_OFFSETS, VOLUME_MAX, VOLUME_MIN
+from .voice_files import VoiceFiles
 
 OUTPUT_TTL_SECONDS = 6 * 3600
 
@@ -68,6 +69,7 @@ class Singer:
     def __init__(self, data_dir: Path):
         self.work_dir = data_dir / "work"
         self.output_dir = data_dir / "output"
+        self.voice_files = VoiceFiles(data_dir / "voices")
         self._session = None
         self.replicate = Replicate(self.session)
         self.active = 0
@@ -181,6 +183,11 @@ class Singer:
     async def _sing_replicate(
         self, session, token, settings, query, voice, mix, target
     ):
+        voice_archive = None
+        if voice.local_model_id:
+            voice_archive = self.voice_files.archive(voice.local_model_id)
+            if not voice_archive.is_file():
+                raise ReplicateError("找不到已上传的音色文件，请在配置页重新上传。")
         self.work_dir.mkdir(parents=True, exist_ok=True)
         source = self.work_dir / target.name
         clip = source.with_suffix(".wav")
@@ -205,6 +212,9 @@ class Singer:
                 token, settings.replicate_model, settings.replicate_model_version
             )
             song_url = await self.replicate.upload(token, model_input)
+            if voice_archive is not None:
+                model_url = await self.replicate.upload(token, voice_archive)
+                voice = replace(voice, model_url=model_url)
             output_url = await self.replicate.predict(
                 token,
                 version,

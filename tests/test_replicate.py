@@ -37,7 +37,12 @@ async def api():
 
     async def files(request):
         form = await request.post()
-        state["upload"] = form["content"].file.read()
+        uploaded = form["content"]
+        state["upload"] = uploaded.file.read()
+        state["file_type"] = uploaded.content_type
+        failed = failure("files")
+        if failed is not None:
+            return failed
         return web.json_response({"urls": {"get": "https://api.replicate.com/f"}})
 
     async def create(request):
@@ -131,6 +136,16 @@ async def test_full_prediction_flow(api, tmp_path):
     target = tmp_path / "out.mp3"
     await api.client.download(output, target)
     assert target.read_bytes().startswith(b"ID3")
+
+
+async def test_zip_upload_reopens_file_on_retry(api, tmp_path):
+    path = tmp_path / "model.zip"
+    path.write_bytes(b"zip archive")
+    api.state["fail"]["files"] = [503]
+    assert await api.client.upload("r8_t", path) == "https://api.replicate.com/f"
+    assert api.state["file_type"] == "application/zip"
+    assert api.state["upload"] == b"zip archive"
+    assert len(api.sleeps) == 1
 
 
 async def test_failed_prediction_is_explained(api):
