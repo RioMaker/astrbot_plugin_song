@@ -9,7 +9,8 @@ import shutil
 import sqlite3
 import tempfile
 import unicodedata
-from contextlib import closing
+import uuid
+from contextlib import closing, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -40,6 +41,7 @@ VERSION_PARAMETERS = (
 _MODEL_PARAMETERS = ("replicate_model", "replicate_model_version")
 _MAX_BASE64_CHARS = ((MAX_AUDIO_BYTES + 2) // 3) * 4
 _ID = re.compile(r"[0-9a-f]{16}")
+_AUDIO_FILE = re.compile(r"audio(?:-[0-9a-f]{32})?\.mp3")
 _NUMBER_REFERENCE = re.compile(r"#[0-9]+")
 _NETEASE_ID = re.compile(r"[0-9]{1,20}")
 _SEPARATORS = re.compile(r"[\s\-—–·《》]+")
@@ -66,13 +68,24 @@ def _version_name(value):
     return name
 
 
-def version_parameters(settings):
+def version_parameters(settings, mix=None):
     keys = VERSION_PARAMETERS
     if settings.full_song:
         keys = tuple(key for key in keys if key not in ("clip_start", "clip_duration"))
     if settings.generation_provider == "replicate":
         keys += _MODEL_PARAMETERS
-    return {key: getattr(settings, key) for key in keys}
+    parameters = {key: getattr(settings, key) for key in keys}
+    if settings.allow_user_mix and mix:
+        parameters.update(mix)
+    return parameters
+
+
+def snapshot_voice(voice):
+    return replace(voice, gender="other", description="", preview_url="", enabled=True)
+
+
+def _mix_key(parameters):
+    return f"{parameters['instrumental_volume']},{parameters['backup_vocals_volume']}"
 
 
 def _metadata(data):
@@ -117,6 +130,7 @@ class StoredSong:
     parameters: dict | None = None
     replicate_voice: Voice | None = None
     is_default: bool = False
+    managed: bool = False
 
     @property
     def recording_key(self):
@@ -138,7 +152,7 @@ class StoredSong:
     def generated_clip(self):
         return (
             not self.full_song
-            and self.parameters is None
+            and not self.managed
             and self.origin in _GENERATED_ORIGINS
         )
 
@@ -152,6 +166,21 @@ class StoredSong:
         if not all(VOLUME_MIN <= gain <= VOLUME_MAX for gain in (instrumental, backup)):
             return {}
         return {"instrumental_volume": instrumental, "backup_vocals_volume": backup}
+
+    def with_generation(self, settings, voice, replicate_voice, version_name):
+        parameters = version_parameters(settings)
+        return replace(
+            self,
+            voice=voice,
+            full_song=settings.full_song,
+            origin=self.origin or "upload",
+            provider=settings.generation_provider,
+            mix_key=_mix_key(parameters),
+            version_name=_version_name(version_name),
+            parameters=parameters,
+            replicate_voice=replicate_voice,
+            managed=True,
+        )
 
     def display_title(self, *, include_voice=True):
         return "点播歌曲" if self.title_from_query and not include_voice else self.title
@@ -186,6 +215,7 @@ class StoredSong:
             "version_name": self.version_name,
             "provider": self.provider,
             "parameters": self.parameters,
+            "mix": self.mix(),
             "voice_name": self.replicate_voice.name if self.replicate_voice else "",
         }
 
@@ -241,7 +271,7 @@ def matches(songs, query, *, voices=(), default_voices=(), mix_key=""):
             for song in candidates
             if song.mix_key == mix_key
             or not mix_key
-            and (song.parameters is not None or song.recording_key in defaults)
+            and (song.managed or song.recording_key in defaults)
         ]
     if voices:
         requested = {text_key(voice) for voice in voices}
@@ -270,11 +300,16 @@ def matches(songs, query, *, voices=(), default_voices=(), mix_key=""):
 
 
 def same_version(first, second):
-    if (
-        first.parameters != second.parameters
-        or first.replicate_voice != second.replicate_voice
-    ):
+    if first.managed or second.managed:
         return False
+    if first.parameters is not None and second.parameters is not None:
+        keys = first.parameters.keys() | second.parameters.keys()
+        if first.full_song != second.full_song:
+            keys -= {"full_song", "clip_start", "clip_duration"}
+        if first.replicate_voice != second.replicate_voice or any(
+            first.parameters.get(key) != second.parameters.get(key) for key in keys
+        ):
+            return False
     if first.mix_key != second.mix_key or text_key(first.voice) != text_key(
         second.voice
     ):
@@ -300,62 +335,71 @@ class SongLibrary:
         songs = []
         for info in self.root.glob("*/track.json"):
             entry = info.parent
-            audio = entry / "audio.mp3"
             if not _ID.fullmatch(entry.name) or entry.is_symlink() or info.is_symlink():
                 continue
             try:
+                data = json.loads(info.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                filename = data.get("audio", "audio.mp3")
+                if not isinstance(filename, str) or not _AUDIO_FILE.fullmatch(filename):
+                    continue
+                audio = entry / filename
                 if (
                     audio.is_symlink()
                     or not audio.is_file()
                     or audio.stat().st_size == 0
                 ):
                     continue
-                data = json.loads(info.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    parameters = data.get("parameters")
-                    if isinstance(parameters, dict):
-                        parameters = validate_patch(
-                            {
+                parameters = data.get("parameters")
+                if isinstance(parameters, dict):
+                    parameters = validate_patch(
+                        {
+                            key: value
+                            for key, value in parameters.items()
+                            if key in VERSION_PARAMETERS + _MODEL_PARAMETERS
+                        }
+                    )
+                else:
+                    parameters = None
+                origin = data.get("origin")
+                voice = data.get("replicate_voice")
+                songs.append(
+                    StoredSong(
+                        entry.name,
+                        audio,
+                        full_song=data.get("full_song") is True,
+                        origin=origin
+                        if origin in ("online", "preload", "upload")
+                        else "",
+                        provider=data.get("provider")
+                        if data.get("provider") in ("replicate", "flowbee")
+                        else "",
+                        query=data.get("query")
+                        if isinstance(data.get("query"), str)
+                        else "",
+                        mix_key=data.get("mix_key")
+                        if isinstance(data.get("mix_key"), str)
+                        else "",
+                        title_from_query=data.get("title_from_query") is True,
+                        version_name=_version_name(data.get("version_name", "")),
+                        parameters=parameters,
+                        replicate_voice=Voice(
+                            **{
                                 key: value
-                                for key, value in parameters.items()
-                                if key in VERSION_PARAMETERS + _MODEL_PARAMETERS
+                                for key, value in validate_voice(voice).items()
+                                if key != "__template_key"
                             }
                         )
-                    else:
-                        parameters = None
-                    voice = data.get("replicate_voice")
-                    songs.append(
-                        StoredSong(
-                            entry.name,
-                            audio,
-                            full_song=data.get("full_song") is True,
-                            origin=data.get("origin")
-                            if data.get("origin") in ("online", "preload", "upload")
-                            else "",
-                            provider=data.get("provider")
-                            if data.get("provider") in ("replicate", "flowbee")
-                            else "",
-                            query=data.get("query")
-                            if isinstance(data.get("query"), str)
-                            else "",
-                            mix_key=data.get("mix_key")
-                            if isinstance(data.get("mix_key"), str)
-                            else "",
-                            title_from_query=data.get("title_from_query") is True,
-                            version_name=_version_name(data.get("version_name", "")),
-                            parameters=parameters,
-                            replicate_voice=Voice(
-                                **{
-                                    key: value
-                                    for key, value in validate_voice(voice).items()
-                                    if key != "__template_key"
-                                }
-                            )
-                            if isinstance(voice, dict)
-                            else None,
-                            **_metadata(data),
+                        if isinstance(voice, dict)
+                        else None,
+                        managed=data.get(
+                            "managed", origin == "preload" and parameters is not None
                         )
+                        is True,
+                        **_metadata(data),
                     )
+                )
             except (OSError, ValueError):
                 continue
         songs.sort(
@@ -490,18 +534,11 @@ class SongLibrary:
         identity = [text_key(field) for field in fields.values()]
         if full_song:
             identity.append("full_song")
-        if parameters is not None:
-            identity = [
-                "preload",
-                _recording_key(fields["title"], fields["artist"], fields["netease_id"]),
-                provider,
-                fields["voice"],
-                parameters,
-                asdict(replicate_voice) if replicate_voice else None,
-            ]
-        track_id = hashlib.sha256(
-            json.dumps(identity, sort_keys=True).encode()
-        ).hexdigest()[:16]
+        track_id = (
+            uuid.uuid4().hex[:16]
+            if parameters is not None
+            else hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        )
         target = self.root / track_id
         if target.exists():
             raise SettingsError("这首歌的同一版本已经入库。", 409)
@@ -517,43 +554,46 @@ class SongLibrary:
             )
             if origin == "preload"
             else "",
-            mix_key=f"{parameters['instrumental_volume']},{parameters['backup_vocals_volume']}"
-            if parameters is not None
-            else "",
+            mix_key=_mix_key(parameters) if parameters is not None else "",
             title_from_query=source.title_from_query if source else False,
             version_name=version_name,
             parameters=parameters,
             replicate_voice=replicate_voice,
+            managed=parameters is not None,
             **fields,
         )
 
-    def online_song(self, cover, query, voice, mix_key, *, full_song, provider):
+    def online_song(self, cover, query, voice, mix_key, settings, mix):
         title = _CONTROL.sub(" ", cover.title).strip()[:80].strip()
         if not text_key(title):
             title = "点播歌曲"
         artist = _CONTROL.sub(" ", cover.artist).strip()[:80].strip()
         source = cover.netease_id or song_id_from_url(query) or ""
-        query_key = text_key(query)
-        if source:
-            recording = ["netease", source]
-        elif artist and not cover.title_from_query:
-            recording = ["title", text_key(title), text_key(artist)]
-        else:
-            recording = ["query", query_key]
-        identity = ["online", provider, recording, text_key(voice), mix_key, full_song]
-        track_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        track_id = uuid.uuid4().hex[:16]
+        replicate_voice = (
+            snapshot_voice(voice)
+            if settings.generation_provider == "replicate"
+            else None
+        )
         fields = _metadata(
-            {"title": title, "artist": artist, "voice": voice, "netease_id": source}
+            {
+                "title": title,
+                "artist": artist,
+                "voice": voice.label if replicate_voice else voice,
+                "netease_id": source,
+            }
         )
         return StoredSong(
             track_id,
             self.root / track_id / "audio.mp3",
-            full_song=full_song,
+            full_song=settings.full_song,
             origin="online",
-            provider=provider,
-            query=query_key,
+            provider=settings.generation_provider,
+            query=text_key(query),
             mix_key=mix_key,
             title_from_query=cover.title_from_query,
+            parameters=version_parameters(settings, mix),
+            replicate_voice=replicate_voice,
             **fields,
         )
 
@@ -579,9 +619,7 @@ class SongLibrary:
             raise SettingsError("上传的 MP3 最大为 10 MiB。", 413)
         return await self.save_mp3(song, audio)
 
-    async def save_mp3(
-        self, song, audio, *, expected_seconds=None, replace_existing=False
-    ):
+    async def save_mp3(self, song, audio, *, expected_seconds=None, previous=None):
         if len(audio) > MAX_STORED_AUDIO_BYTES:
             raise SettingsError("歌库 MP3 最大为 50 MiB。", 413)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -590,9 +628,9 @@ class SongLibrary:
             mp3 = stage / "audio.mp3"
             mp3.write_bytes(audio)
             await media.validate_mp3(mp3, expected_seconds=expected_seconds)
-            return await self._save_audio(song, stage, replace_existing)
+            return await self._save_audio(song, stage, previous)
 
-    async def save_generated(self, song, audio_path, *, replace_existing=False):
+    async def save_generated(self, song, audio_path, *, previous=None):
         """Store the validated output from Singer before it can be reused."""
         if not 0 < audio_path.stat().st_size <= MAX_STORED_AUDIO_BYTES:
             raise SettingsError("生成音频为空或超过 50 MiB。")
@@ -600,16 +638,29 @@ class SongLibrary:
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-") as temp:
             stage = Path(temp)
             shutil.copyfile(audio_path, stage / "audio.mp3")
-            return await self._save_audio(song, stage, replace_existing)
+            return await self._save_audio(song, stage, previous)
 
-    async def _save_audio(self, song, stage, replace_existing):
-        if replace_existing:
-            self._existing_directory(song)
-            (stage / "audio.mp3").replace(song.path)
+    async def _save_audio(self, song, stage, previous):
+        if previous is None:
+            return await self._publish(song, stage)
+        target = self._existing_directory(previous)
+        if song.parameters is None:
+            (stage / "audio.mp3").replace(previous.path)
             return song
-        return await self._publish(song, stage)
 
-    async def _publish(self, song, stage):
+        # Publish the new audio and its parameters together through the track index.
+        updated = replace(song, path=target / f"audio-{uuid.uuid4().hex}.mp3")
+        self._write_track(updated, stage)
+        (stage / "audio.mp3").replace(updated.path)
+        try:
+            (stage / "track.json").replace(target / "track.json")
+        except OSError:
+            with suppress(OSError):
+                updated.path.unlink()
+            raise
+        return updated
+
+    def _write_track(self, song, stage):
         fields = {
             key: getattr(song, key)
             for key in (
@@ -625,18 +676,23 @@ class SongLibrary:
                 "title_from_query",
                 "version_name",
                 "parameters",
+                "managed",
             )
         }
+        fields["audio"] = song.path.name
         if song.replicate_voice:
             fields["replicate_voice"] = asdict(song.replicate_voice)
-        try:
-            (song,) = await asyncio.to_thread(self._assign_numbers, [song])
-        except sqlite3.Error as exc:
-            raise SettingsError("无法保存歌库序号。", 500) from exc
         (stage / "track.json").write_text(
             json.dumps(fields, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+
+    async def _publish(self, song, stage):
+        try:
+            (song,) = await asyncio.to_thread(self._assign_numbers, [song])
+        except sqlite3.Error as exc:
+            raise SettingsError("无法保存歌库序号。", 500) from exc
+        self._write_track(song, stage)
         target = song.path.parent
         try:
             stage.rename(target)

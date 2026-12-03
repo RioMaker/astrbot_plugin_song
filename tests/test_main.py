@@ -1101,6 +1101,199 @@ async def test_library_delete_validates_reference_and_reserves_numbers(
     assert (await add_stored(plugin, title="新歌"))["song"]["number"] == 3
 
 
+async def test_group_song_can_regenerate_edit_and_select_another_version(
+    plugin, monkeypatch, tmp_path
+):
+    instance = plugin.instance
+    calls = []
+
+    async def sing(settings, query, voice, mix=None, *, skip_concurrency_limit=False):
+        calls.append((settings, query, voice, mix))
+        output = tmp_path / f"take-{len(calls)}.mp3"
+        output.write_bytes(f"ID3take-{len(calls)}".encode())
+        return plugin.singer.Cover(
+            output, "晴天", "周杰伦", voice.label, 20, False, netease_id="123"
+        )
+
+    monkeypatch.setattr(instance.singer, "sing", sing)
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    plugin.config.update(clip_start=8, clip_duration=18, pitch=-2)
+    assert "已开始" in await instance.sing_song_tool(
+        Event(group="123"), "晴天", instrumental_volume=-9
+    )
+    await drain(instance)
+    (original,) = (await plugin.route("library/list")())["songs"]
+    reference = original["reference"]
+    assert original["online"] and original["voice_name"] == "xue"
+    assert original["parameters"]["instrumental_volume"] == -9
+    assert original["parameters"]["clip_start"] == 8
+    assert original["parameters"]["pitch"] == -2
+    plugin.request.payload = {"reference": reference}
+    assert (await plugin.route("library/default")())["is_default"]
+
+    plugin.config.update(
+        generation_provider="flowbee", voices=[], pitch=10, full_song=True
+    )
+    job = (await plugin.route("library/regenerate")())["job"]
+    await drain(instance)
+    assert job["status"] == "succeeded" and job["provider"] == "Replicate"
+    settings, query, voice, mix = calls[1]
+    assert query == "https://music.163.com/song?id=123"
+    assert voice.name == "xue" and mix is None
+    assert (settings.full_song, settings.pitch, settings.instrumental_volume) == (
+        False,
+        -2,
+        -9,
+    )
+    previous = await instance.library.get(reference)
+
+    sending, finish = asyncio.Event(), asyncio.Event()
+
+    async def hold_playback(chain):
+        sending.set()
+        await finish.wait()
+        assert Path(chain.chain[-1].file).read_bytes() == b"ID3take-2"
+
+    event = Event("/点歌 晴天")
+    event.send = hold_playback
+    assert "歌库" in (await collect(instance.command_sing(event)))[0]
+    await asyncio.wait_for(sending.wait(), timeout=3)
+    try:
+        plugin.request.payload = {
+            "reference": reference,
+            "version_name": "新版整首",
+            "parameters": {"full_song": True, "pitch": 3, "instrumental_volume": -6},
+        }
+        edited = (await plugin.route("library/regenerate")())["job"]
+
+        async def wait_for_publish():
+            while edited["status"] == "running":
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_publish(), timeout=5)
+        updated = edited["song"]
+        assert (updated["reference"], updated["number"]) == (
+            reference,
+            original["number"],
+        )
+        assert updated["is_default"] and updated["full_song"] and updated["online"]
+        assert updated["parameters"]["pitch"] == 3
+        assert updated["parameters"]["instrumental_volume"] == -6
+        assert previous.path.is_file()
+        plugin.request.query = {"reference": reference}
+        audio = await plugin.route("library/audio")()
+        assert base64.b64decode(audio["audio_base64"]) == b"ID3take-3"
+    finally:
+        finish.set()
+        await drain(instance)
+    assert not previous.path.exists()
+
+    plugin.request.payload = {
+        "reference": reference,
+        "version_name": "另存片段",
+        "parameters": {"full_song": False, "clip_start": 14, "clip_duration": 20},
+    }
+    copied = (await plugin.route("library/generate")())["job"]
+    await drain(instance)
+    alternate = copied["song"]
+    assert alternate["recording"] == original["recording"]
+    assert alternate["reference"] != reference and not alternate["full_song"]
+    assert alternate["parameters"]["clip_start"] == 14
+    plugin.request.payload = {"reference": alternate["reference"]}
+    assert (await plugin.route("library/default")())["is_default"]
+
+    for text, contents in (
+        ("/点歌 晴天", b"ID3take-4"),
+        (f"/点歌 #{original['number']}", b"ID3take-3"),
+    ):
+        event = Event(text)
+        assert "歌库" in (await collect(instance.command_sing(event)))[0]
+        await drain(instance)
+        assert Path(event.sent[-1].file).read_bytes() == contents
+    assert (await plugin.route("library/delete")())["reference"] == alternate[
+        "reference"
+    ]
+    assert len(calls) == 4 and (await instance.usage.summary())["total_24h"] == 1
+
+
+async def test_old_online_version_keeps_audio_and_parameters_if_publication_fails(
+    plugin, monkeypatch
+):
+    instance = plugin.instance
+    catalog = instance.library
+    validate = AsyncMock()
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", validate)
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(instance.singer, "session", AsyncMock())
+    result = plugin.main.flowbee.RenderedSong(b"ID3new", "晴天", "周杰伦", 20)
+    generate = AsyncMock(return_value=result)
+    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    plugin.config.update(
+        flowbee_api_key="fake-flowbee", full_song=True, pitch=7, instrumental_volume=-40
+    )
+    legacy = await catalog.save_mp3(
+        catalog.new_song(
+            {"title": "晴天", "artist": "周杰伦", "voice": "冰精", "netease_id": "123"},
+            origin="online",
+            provider="flowbee",
+        ),
+        b"ID3old",
+    )
+    track = legacy.path.with_name("track.json")
+    track.write_text(
+        json.dumps(
+            {
+                "title": legacy.title,
+                "artist": legacy.artist,
+                "voice": legacy.voice,
+                "netease_id": legacy.netease_id,
+                "origin": "online",
+                "provider": "flowbee",
+                "mix_key": "-12,-26",
+            }
+        ),
+        encoding="utf-8",
+    )
+    original = await catalog.get(legacy.reference)
+    original_index = track.read_bytes()
+    real_replace = Path.replace
+
+    def fail_track_rename(path, target):
+        if Path(target) == track:
+            raise OSError("cannot replace track index")
+        return real_replace(path, target)
+
+    plugin.request.payload = {
+        "reference": legacy.reference,
+        "version_name": "替换失败的版本",
+        "parameters": {"pitch": -3},
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_track_rename)
+        job = (await plugin.route("library/regenerate")())["job"]
+        await drain(instance)
+        assert job["status"] == "failed"
+    assert (await catalog.get(legacy.reference)) == original
+    assert (
+        track.read_bytes() == original_index and legacy.path.read_bytes() == b"ID3old"
+    )
+    assert list(legacy.path.parent.glob("*.mp3")) == [legacy.path]
+
+    plugin.request.payload = {"reference": legacy.reference}
+    succeeded = (await plugin.route("library/regenerate")())["job"]
+    await drain(instance)
+    assert succeeded["status"] == "succeeded"
+    saved = await catalog.get(legacy.reference)
+    assert saved.number == legacy.number and saved.managed and saved.origin == "online"
+    assert saved.parameters["pitch"] == 7 and not saved.full_song
+    assert saved.parameters["instrumental_volume"] == -12
+    assert saved.parameters["backup_vocals_volume"] == -26
+    _, _, source, settings = generate.await_args.args
+    assert source.netease_id == "123" and source.voice == legacy.voice
+    assert settings.instrumental_volume == -12 and not settings.full_song
+    assert saved.path.read_bytes() == b"ID3new" and not legacy.path.exists()
+
+
 async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkeypatch):
     checked = []
 

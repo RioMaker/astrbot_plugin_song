@@ -203,7 +203,7 @@ class SongPlugin(Star):
                 and reference
                 and track.scope == "clip"
                 and not track.is_default
-                and track.parameters is None
+                and not track.managed
             ):
                 track = next(
                     (
@@ -219,7 +219,7 @@ class SongPlugin(Star):
             if track and (
                 track.full_song
                 or track.is_default
-                or track.parameters is not None
+                or track.managed
                 or settings.library_only
                 or not settings.full_song
                 or track.scope == "unknown"
@@ -426,10 +426,10 @@ class SongPlugin(Star):
             entry = self.library.online_song(
                 cover,
                 alias,
-                voice if settings.generation_provider == "flowbee" else voice.label,
+                voice,
                 mix_key,
-                full_song=settings.full_song,
-                provider=settings.generation_provider,
+                settings,
+                mix,
             )
             whole = await self._save_cover(entry, cover.path)
             await self.usage.commit(ticket)
@@ -448,7 +448,12 @@ class SongPlugin(Star):
         if error:
             playback = None
             async with self._library_lock:
-                if clip and clip.path.is_file():
+                if clip and not clip.path.is_file():
+                    try:
+                        clip = await self.library.get(clip.reference)
+                    except SettingsError:
+                        clip = None
+                if clip:
                     playback = self._schedule_playback(
                         event, clip, before=f"{error}\n先播放已保存的片段。"
                     )
@@ -488,10 +493,8 @@ class SongPlugin(Star):
         async with self._library_lock:
             songs = await self.library.songs()
             for song in songs:
-                if (
-                    song.id == entry.id
-                    or library.same_version(song, entry)
-                    and (song.full_song or not entry.full_song and song.generated_clip)
+                if library.same_version(song, entry) and (
+                    song.full_song or not entry.full_song and song.generated_clip
                 ):
                     return song if entry.full_song else None
             stored = await self.library.save_generated(entry, path)
@@ -502,7 +505,8 @@ class SongPlugin(Star):
         while True:
             async with self._library_lock:
                 songs = await self.library.songs()
-                if not any(song.id == whole.id for song in songs):
+                current = next((song for song in songs if song.id == whole.id), None)
+                if not current or not current.full_song or current.managed:
                     return
                 active = self._library_job or {}
                 playing = []
@@ -510,7 +514,7 @@ class SongPlugin(Star):
                     if (
                         clip.is_default
                         or not clip.generated_clip
-                        or not library.same_version(clip, whole)
+                        or not library.same_version(clip, current)
                     ):
                         continue
                     if (
@@ -863,54 +867,76 @@ class SongPlugin(Star):
         return {"names": names}
 
     async def page_library_list(self):
-        revision = self._catalog_revision
-        return {
-            "songs": [song.dashboard() for song in await self.library.songs()],
-            "job": self._library_job,
-            "revision": revision,
-        }
+        async with self._library_lock:
+            revision = self._catalog_revision
+            return {
+                "songs": [song.dashboard() for song in await self.library.songs()],
+                "job": self._library_job,
+                "revision": revision,
+            }
 
     async def page_library_import(self):
         song = await self.library.import_mp3(await self._body())
         self._catalog_revision = uuid.uuid4().hex
         return {"song": song.dashboard()}
 
-    async def page_library_generate(self):
-        payload = await self._body()
+    def _library_generation(self, payload, source):
         parameters = payload.get("parameters", {})
         if not isinstance(parameters, dict) or set(parameters).difference(
             library.VERSION_PARAMETERS
         ):
             raise SettingsError("版本生成参数无效。")
-        settings = replace(
-            self.settings(),
-            **validate_patch(
-                {
-                    **parameters,
-                    "generation_provider": payload.get("provider", "flowbee"),
-                }
-            ),
+        current = self.settings()
+        source_provider = source.provider if source else ""
+        if source and source.origin == "online" and not source_provider:
+            source_provider = current.generation_provider
+        inherited = {}
+        if source:
+            inherited = source.parameters or {
+                "full_song": source.full_song,
+                **source.mix(),
+            }
+        changes = validate_patch(
+            {
+                **parameters,
+                "generation_provider": payload.get(
+                    "provider", source_provider or "flowbee"
+                ),
+            }
         )
+        settings = replace(current, **{**inherited, **changes})
         provider = settings.generation_provider
-        voice_name = payload.get("voice", "")
-        if not isinstance(voice_name, str):
+        same_provider = source and (source_provider or "flowbee") == provider
+        requested = payload.get("voice")
+        if "voice" in payload and not isinstance(requested, str):
             raise SettingsError("音色名必须是文本。")
-        replicate_voice = None
         if provider == "flowbee":
-            voice_name = validate_flowbee_voice(voice_name) or settings.flowbee_voice
+            if (
+                same_provider
+                and requested is None
+                and (
+                    source.voice
+                    or source.parameters is not None
+                    or source.origin == "online"
+                )
+            ):
+                return settings, source.voice, None
+            voice = validate_flowbee_voice(requested or "") or settings.flowbee_voice
+            return settings, voice, None
+        if same_provider and requested is None and source.replicate_voice:
+            return settings, source.voice, source.replicate_voice
+        if same_provider and requested is None:
+            requested = source.voice
+        if requested and requested.strip():
+            voice = settings.find_voice(requested, include_disabled=True)
         else:
-            voice_name = voice_name.strip()
-            voice = (
-                settings.find_voice(voice_name, include_disabled=True)
-                if voice_name
-                else settings.resolve_voice()
-            )
-            if voice is None:
-                raise SettingsError("请选择音色库中已保存的 Replicate 音色。")
-            voice_name = voice.label
-            replicate_voice = replace(
-                voice, gender="other", description="", preview_url="", enabled=True
-            )
+            voice = settings.resolve_voice()
+        if voice is None:
+            raise SettingsError("请在「调整参数」中选择一个已保存的 Replicate 音色。")
+        return settings, voice.label, library.snapshot_voice(voice)
+
+    async def page_library_generate(self):
+        payload = await self._body()
         async with self._library_lock:
             source = None
             if "reference" in payload:
@@ -921,30 +947,49 @@ class SongPlugin(Star):
                     "artist": source.artist,
                     "netease_id": source.netease_id,
                 }
+            settings, voice_name, replicate_voice = self._library_generation(
+                payload, source
+            )
             song = self.library.new_song(
                 {**payload, "voice": voice_name},
                 full_song=settings.full_song,
                 origin="preload",
-                provider=provider,
+                provider=settings.generation_provider,
                 parameters=library.version_parameters(settings),
                 replicate_voice=replicate_voice,
                 source=source,
             )
+            if any(
+                item.managed
+                and item.recording_key == song.recording_key
+                and item.provider == song.provider
+                and item.voice == song.voice
+                and item.replicate_voice == song.replicate_voice
+                and item.parameters == song.parameters
+                for item in await self.library.songs()
+            ):
+                raise SettingsError("同一组参数已经入库，可直接重新生成该版本。", 409)
             return self._start_library_job(song, settings)
 
     async def page_library_regenerate(self):
-        reference = (await self._body()).get("reference")
+        payload = await self._body()
         async with self._library_lock:
-            song = await self.library.get(reference)
-            if song.origin == "online":
-                raise SettingsError("请选择「生成新版本」为在线点歌成品生成另一版。")
-            parameters = song.parameters or {"full_song": song.full_song}
-            settings = replace(
-                self.settings(),
-                generation_provider=song.provider or "flowbee",
-                **parameters,
+            previous = await self.library.get(payload.get("reference"))
+            settings, voice_name, replicate_voice = self._library_generation(
+                payload, previous
             )
-            return self._start_library_job(song, settings, replacing=True)
+            song = previous
+            if previous.origin == "online" or any(
+                key in payload
+                for key in ("parameters", "voice", "provider", "version_name")
+            ):
+                song = previous.with_generation(
+                    settings,
+                    voice_name,
+                    replicate_voice,
+                    payload.get("version_name", previous.version_name),
+                )
+            return self._start_library_job(song, settings, previous=previous)
 
     async def page_library_default(self):
         payload = await self._body()
@@ -978,7 +1023,7 @@ class SongPlugin(Star):
                 self._library_job = None
         return {"reference": song.reference}
 
-    def _start_library_job(self, song, settings, *, replacing=False):
+    def _start_library_job(self, song, settings, *, previous=None):
         key = settings.generation_key()
         if not key:
             raise SettingsError(
@@ -997,16 +1042,16 @@ class SongPlugin(Star):
             "version_name": song.version_name,
             "full_song": song.full_song,
             "reference": song.reference,
-            "replacing": replacing,
+            "replacing": previous is not None,
         }
         self._library_job = job
-        self._spawn(self._generate_library(job, song, key, settings))
+        self._spawn(self._generate_library(job, song, key, settings, previous))
         return {"job": job}
 
     async def page_library_progress(self):
         return {"job": self._library_job}
 
-    async def _generate_library(self, job, song, key, settings):
+    async def _generate_library(self, job, song, key, settings, previous):
         try:
             if settings.generation_provider == "flowbee":
                 session = await self.singer.session()
@@ -1018,7 +1063,7 @@ class SongPlugin(Star):
                     song,
                     result.audio,
                     expected_seconds=result.expected_seconds,
-                    replace_existing=job["replacing"],
+                    previous=previous,
                 )
             else:
                 query = (
@@ -1030,8 +1075,18 @@ class SongPlugin(Star):
                     settings, query, song.replicate_voice, skip_concurrency_limit=True
                 )
                 song = await self.library.save_generated(
-                    song, cover.path, replace_existing=job["replacing"]
+                    song, cover.path, previous=previous
                 )
+            readers = []
+            async with self._library_lock:
+                if previous and song.path != previous.path:
+                    readers = [
+                        task
+                        for task, track_id in self._playing.items()
+                        if track_id == song.id
+                    ]
+                self._catalog_revision = uuid.uuid4().hex
+                job.update(status="succeeded", song=song.dashboard())
         except (
             flowbee.FlowBeeError,
             SingError,
@@ -1043,8 +1098,13 @@ class SongPlugin(Star):
             logger.warning("[点歌] 生成入库失败：%s", type(exc).__name__, exc_info=True)
             job.update(status="failed", error="生成入库失败，请查看 AstrBot 日志。")
         else:
-            self._catalog_revision = uuid.uuid4().hex
-            job.update(status="succeeded", song=song.dashboard())
+            if previous and song.path != previous.path:
+                if readers:
+                    await asyncio.gather(*readers, return_exceptions=True)
+                try:
+                    previous.path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("[点歌] 无法清理重新生成前的音频：%s", exc)
 
     async def page_save(self):
         payload = await self._body()
