@@ -596,8 +596,8 @@ function updateStoredControls() {
   if ($("version-dialog").open) renderVersionFields();
 }
 
-function storedNumber(song) {
-  return song.number == null ? song.reference : `#${song.number}`;
+function storedVersionNumber(song) {
+  return song.version_number == null ? "" : `#${song.number}.${song.version_number}`;
 }
 
 function recordingTitle(song, title = song.title) {
@@ -611,11 +611,15 @@ function formatAudioSize(bytes) {
 
 function storedRecordings() {
   const recordings = new Map();
-  for (const song of [...storedSongs].sort((a, b) => a.number - b.number)) {
+  for (const song of [...storedSongs].sort((a, b) => a.number - b.number || a.version_number - b.version_number)) {
     if (!recordings.has(song.recording)) recordings.set(song.recording, []);
     recordings.get(song.recording).push(song);
   }
   return recordings;
+}
+
+function preferredVersion(versions) {
+  return versions.find((song) => song.is_default) || versions.find((song) => song.full_song) || versions[0];
 }
 
 function versionDetails(song) {
@@ -637,9 +641,9 @@ function versionDetails(song) {
 function storedVersionRow(song) {
   const entry = el("li", "stored-version");
   const label = el("div");
-  const reference = storedNumber(song);
+  const reference = storedVersionNumber(song);
   const version = [song.version_name, STORED_SCOPE[song.scope]].filter(Boolean).join(" · ");
-  label.append(el("strong", "", version), el("code", "", `/点歌 ${reference}`));
+  label.append(el("strong", "", version), el("code", "", reference));
   if (song.is_default) label.append(el("span", "stored-default", "默认"));
   label.append(el("small", "muted", versionDetails(song)));
   const play = button("试听", () => {
@@ -675,14 +679,15 @@ function renderStoredSongs() {
   const content = document.createDocumentFragment();
   for (const versions of recordings.values()) {
     if (query && !versions.some((song) => [
-      song.title, song.original_title, song.artist, song.netease_id, song.voice, song.version_name, storedNumber(song), song.reference,
+      song.title, song.original_title, song.artist, song.netease_id, song.voice, song.version_name,
+      `#${song.number}`, storedVersionNumber(song), song.reference,
     ].join(" ").toLowerCase().includes(query))) continue;
-    const seed = versions.find((song) => song.is_default) || versions[0];
+    const seed = preferredVersion(versions);
     const recording = el("li", "stored-recording");
     const header = el("div", "stored-heading");
     const identity = el("div");
-    identity.append(el("h4", "", recordingTitle(seed)));
-    if (seed.netease_id) identity.append(el("span", "muted", `网易云 ${seed.netease_id}`));
+    identity.append(el("h4", "", recordingTitle(seed)), el("code", "", `/点歌 #${seed.number}`));
+    if (seed.netease_id) identity.append(el("span", "muted", ` · 网易云 ${seed.netease_id}`));
     const actions = el("div", "stored-actions");
     const remark = button("编辑备注", () => openStoredRemark(seed));
     remark.setAttribute("aria-label", `编辑《${seed.title}》的备注`);
@@ -733,7 +738,7 @@ function storedAdded(song) {
   storedSongs.push(song);
   renderCatalog();
   const detail = song.version_name ? ` · ${song.version_name}` : "";
-  storedStatus(`《${song.title}》${detail} ${storedNumber(song)} 已入库。`);
+  storedStatus(`《${song.title}》${detail} ${storedVersionNumber(song)} 已入库。`);
 }
 
 function openStoredRemark(song) {
@@ -783,7 +788,7 @@ $("stored-remark-form").addEventListener("submit", async (event) => {
 function confirmStoredDelete(song) {
   const dialog = $("stored-delete-dialog");
   const name = song.version_name ? ` · ${song.version_name}` : "";
-  $("stored-delete-message").textContent = `删除《${song.title}》${name} ${storedNumber(song)} 及其音频文件？`;
+  $("stored-delete-message").textContent = `删除《${song.title}》${name} ${storedVersionNumber(song)} 及其音频文件？`;
   dialog.returnValue = "cancel";
   dialog.addEventListener("close", () => {
     if (dialog.returnValue === "delete") deleteStoredSong(song);
@@ -799,7 +804,7 @@ async function deleteStoredSong(song) {
     const result = await bridge.apiPost("library/delete", { reference: song.reference });
     storedSongs = storedSongs.filter((entry) => entry.reference !== result.reference);
     renderCatalog();
-    storedStatus(`《${song.title}》 ${storedNumber(song)} 已删除。`);
+    storedStatus(`《${song.title}》 ${storedVersionNumber(song)} 已删除。`);
   } catch (error) {
     storedStatus(error.message || "删除失败。", true);
   } finally {
@@ -818,7 +823,7 @@ async function setDefaultVersion(song) {
       return entry;
     });
     renderCatalog();
-    storedStatus(`《${song.title}》 ${storedNumber(song)} ${result.is_default ? "已设为默认点播版本。" : "已取消默认。"}`);
+    storedStatus(`《${song.title}》 ${storedVersionNumber(song)} ${result.is_default ? "已设为默认点播版本。" : "已取消默认。"}`);
   } catch (error) {
     storedStatus(error.message || "保存默认版本失败。", true);
   } finally {
@@ -867,8 +872,7 @@ function renderStoredJobs() {
   $("stored-job-count").textContent = `正在生成 ${running.length} / ${storedJobLimit} 首`;
   $("stored-jobs").replaceChildren(...[...running, ...finished].map((job) => {
     const action = job.replacing ? "重新生成" : "生成";
-    const number = job.song?.number ?? job.number;
-    const details = [`《${job.title}》`, job.version_name, number == null ? "" : `#${number}`, job.provider];
+    const details = [`《${job.title}》`, job.version_name, storedVersionNumber(job.song || job), job.provider];
     let status = `正在${action}…`;
     if (job.status === "succeeded") status = job.replacing ? "已重新生成" : "已入库";
     const failed = job.status === "failed";
@@ -942,7 +946,7 @@ function openVersionDialog(fields, source = null, replacing = false) {
   versionDraft = { fields, source, replacing, pitchParameters };
   $("version-heading").textContent = replacing ? "调整版本参数" : "生成新版本";
   $("version-song").textContent = replacing
-    ? `${recordingTitle(source)} · ${storedNumber(source)}` : recordingTitle(source || fields);
+    ? `${recordingTitle(source)} · ${storedVersionNumber(source)}` : recordingTitle(source || fields);
   $("version-name").value = replacing ? source.version_name : "";
   $("version-generate").textContent = replacing ? "重新生成此版本" : "生成并入库";
   $("version-save-copy").hidden = !replacing;
@@ -1029,16 +1033,16 @@ function resetPreview() {
 }
 
 function previewVersionLabel(song) {
-  return [storedNumber(song), song.version_name || song.voice, STORED_SCOPE[song.scope], song.is_default ? "默认" : ""].filter(Boolean).join(" · ");
+  return [storedVersionNumber(song), song.version_name || song.voice, STORED_SCOPE[song.scope], song.is_default ? "默认" : ""].filter(Boolean).join(" · ");
 }
 
 function renderPreviewVersions(reference = $("preview-version").value) {
   const select = $("preview-version");
   const previous = select.value;
   const versions = storedSongs.filter((song) => song.recording === $("preview-song").value)
-    .sort((a, b) => a.number - b.number);
+    .sort((a, b) => a.version_number - b.version_number);
   const chosen = versions.find((song) => song.reference === reference)
-    || versions.find((song) => song.is_default) || versions[0];
+    || preferredVersion(versions);
   select.replaceChildren(...versions.map((song) => new Option(previewVersionLabel(song), song.reference)));
   select.value = chosen?.reference || "";
   if (previous !== select.value) resetPreview();
@@ -1051,7 +1055,7 @@ function renderPreview() {
   const previous = select.value;
   const recordings = storedRecordings();
   const options = [...recordings].map(([key, versions]) => {
-    const song = versions.find((entry) => entry.is_default) || versions[0];
+    const song = preferredVersion(versions);
     const id = song.netease_id ? ` · 网易云 ${song.netease_id}` : "";
     return new Option(`${recordingTitle(song)}${id}`, key);
   });
@@ -1086,7 +1090,7 @@ async function previewAudio(song) {
     previewURL = URL.createObjectURL(new Blob([decodePreview(result.audio_base64)], { type: "audio/mpeg" }));
     player.src = previewURL;
     $("preview-download").href = previewURL;
-    $("preview-download").download = `${song.title}-${storedNumber(song)}.mp3`;
+    $("preview-download").download = `${song.title}-${storedVersionNumber(song)}.mp3`;
     $("preview-player-area").hidden = false;
     previewStatus(versionDetails(song));
     player.play().catch(() => {});

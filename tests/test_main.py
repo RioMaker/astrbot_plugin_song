@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -540,6 +542,8 @@ async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):
     assert isinstance(event.sent[-1], Record)
 
     imported = (await add_stored(plugin))["song"]
+    plugin.request.payload = {"reference": imported["reference"]}
+    assert (await plugin.route("library/default")())["is_default"]
     assert await collect(
         instance.command_sing(Event(f"/点歌 #{imported['number']}"))
     ) == ["歌库播放 《晴天》 — 周杰伦"]
@@ -761,7 +765,7 @@ async def test_song_remark_updates_playback_and_lists_until_cleared(
 
     for keyword in ("晴天", "晚安", "晚安曲 周杰伦"):
         assert await collect(instance.command_library(Event(f"/歌库 {keyword}"))) == [
-            "#1 晚安曲（整首）\n#2 晚安曲（片段）"
+            "#1 晚安曲（整首）"
         ]
         listed = json.loads(await instance.list_stored_songs_tool(Event(), keyword))
         assert [song["title"] for song in listed["songs"]] == ["晚安曲", "晚安曲"]
@@ -781,7 +785,7 @@ async def test_song_remark_updates_playback_and_lists_until_cleared(
     plugin.request.payload = {"reference": whole["reference"], "remark": "  "}
     assert (await remark())["remark"] == ""
     assert await collect(instance.command_library(Event("/歌库 晴天"))) == [
-        "#1 晴天（整首）\n#2 晴天（片段）"
+        "#1 晴天（整首）"
     ]
     assert await collect(instance.command_sing(Event("/点歌 #1"))) == [
         "晴天 · 《晴天》 — 周杰伦 · 整首"
@@ -818,6 +822,51 @@ async def test_legacy_songs_get_persistent_numbers_concurrently(plugin, monkeypa
     assert "《1989》" in (await collect(plugin.instance.command_sing(numeric_title)))[0]
     await drain(plugin.instance)
     assert isinstance(numeric_title.sent[-1], Record)
+
+
+async def test_migrate_legacy_version_numbers_before_the_first_import(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    instance = plugin.instance
+    catalog = instance.library
+    fields = {"title": "晴天", "artist": "周杰伦", "netease_id": "123"}
+    clip = catalog.new_song(fields, origin="upload")
+    whole = catalog.new_song(fields, origin="upload", full_song=True)
+    other = catalog.new_song({"title": "雨天"})
+    for track in (clip, whole, other):
+        track.path.parent.mkdir(parents=True)
+        track.path.write_bytes(b"ID3fake")
+        catalog._write_track(track, track.path.parent)
+    db_path = catalog.root / "song_numbers.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "CREATE TABLE song_numbers (number INTEGER PRIMARY KEY, song_id TEXT NOT NULL UNIQUE)"
+        )
+        db.executemany(
+            "INSERT INTO song_numbers VALUES (?, ?)",
+            [(3, clip.id), (7, whole.id), (5, other.id), (9, "0000000000000000")],
+        )
+
+    new_version = (await add_stored(plugin, **fields, full_song=True))["song"]
+    new_recording = (await add_stored(plugin, title="稻香"))["song"]
+    assert (new_version["number"], new_version["version_number"]) == (3, 3)
+    assert (new_recording["number"], new_recording["version_number"]) == (10, 1)
+
+    instance.library = type(catalog)(catalog.root)
+    recordings = {
+        song.reference: (song.number, song.version_number)
+        for song in await instance.library.songs()
+    }
+    assert recordings[clip.reference] == (3, 1)
+    assert recordings[whole.reference] == (3, 2)
+    assert recordings[other.reference] == (5, 1)
+    assert await collect(instance.command_library(Event("/歌库"))) == [
+        "#3 晴天（整首）\n#5 雨天\n#10 稻香"
+    ]
+    assert await collect(instance.command_sing(Event("/点歌 #7"))) == [
+        plugin.main.LIBRARY_MISS
+    ]
 
 
 async def test_library_only_blocks_online_generation_on_a_miss(plugin):
@@ -1038,14 +1087,22 @@ async def test_replicate_library_version_reuses_saved_parameters(plugin, monkeyp
     assert (repeated_query, repeated_voice) == (query, voice)
 
 
-async def test_library_default_persists_and_keeps_explicit_version_playback(
-    plugin, monkeypatch
-):
+async def test_library_main_number_plays_the_selected_default(plugin, monkeypatch):
     monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
     instance = plugin.instance
     clip = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
     whole = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
+    assert (clip["number"], clip["version_number"]) == (1, 1)
+    assert (whole["number"], whole["version_number"]) == (1, 2)
     plugin.config["full_song"] = True
+    assert await collect(instance.command_library(Event("/歌库"))) == [
+        "#1 晴天（整首）"
+    ]
+    first_play = Event("/点歌 #1")
+    assert "整首" in (await collect(instance.command_sing(first_play)))[0]
+    await drain(instance)
+    assert whole["reference"][1:] in first_play.sent[-1].file
+
     plugin.request.payload = {"reference": clip["reference"], "enabled": "true"}
     assert (await plugin.route("library/default")())["status"] == 400
     plugin.request.payload["enabled"] = True
@@ -1055,23 +1112,30 @@ async def test_library_default_persists_and_keeps_explicit_version_playback(
     assert [song["reference"] for song in catalog["songs"] if song["is_default"]] == [
         clip["reference"]
     ]
+    for command in ("/歌库", "/歌库 #1"):
+        assert await collect(instance.command_library(Event(command))) == [
+            "#1 晴天（片段）"
+        ]
 
-    for query, version in (
-        ("晴天", clip),
-        ("晴天 周杰伦", clip),
-        ("https://music.163.com/song?id=123", clip),
-        (f"#{whole['number']}", whole),
-    ):
+    for query in ("晴天", "晴天 周杰伦", "https://music.163.com/song?id=123", "#1"):
         event = Event(f"/点歌 {query}")
         assert "歌库" in (await collect(instance.command_sing(event)))[0]
         await drain(instance)
-        assert version["reference"][1:] in event.sent[-1].file
+        assert clip["reference"][1:] in event.sent[-1].file
+    for query in ("#1.2", whole["reference"]):
+        assert await collect(instance.command_sing(Event(f"/点歌 {query}"))) == [
+            plugin.main.LIBRARY_MISS
+        ]
+        assert await collect(instance.command_library(Event(f"/歌库 {query}"))) == [
+            "歌库没有匹配的歌曲。"
+        ]
     assert not plugin.fake.calls
 
     unrelated = (await add_stored(plugin, netease_id="987", full_song=True))["song"]
     assert unrelated["recording"] != clip["recording"]
     reply = (await collect(instance.command_sing(Event("/点歌 晴天"))))[0]
-    assert "多个版本" in reply and f"#{unrelated['number']}" in reply
+    assert "多首歌曲" in reply and f"#{unrelated['number']}" in reply
+    assert unrelated["number"] == 2
 
     plugin.request.payload = {"reference": whole["reference"]}
     assert (await plugin.route("library/default")())["is_default"]
@@ -1081,11 +1145,19 @@ async def test_library_default_persists_and_keeps_explicit_version_playback(
     assert [song["reference"] for song in catalog["songs"] if song["is_default"]] == [
         whole["reference"]
     ]
+    playback = Event("/点歌 #1")
+    assert "整首" in (await collect(instance.command_sing(playback)))[0]
+    await drain(instance)
+    assert whole["reference"][1:] in playback.sent[-1].file
 
     plugin.request.payload = {"reference": whole["reference"]}
     assert (await plugin.route("library/delete")())["reference"] == whole["reference"]
+    assert await collect(instance.command_library(Event("/歌库 #1"))) == [
+        "#1 晴天（片段）"
+    ]
     readded = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
     assert readded["reference"] == whole["reference"] and not readded["is_default"]
+    assert (readded["number"], readded["version_number"]) == (1, 2)
 
 
 async def test_library_regeneration_replaces_only_the_selected_audio(
@@ -1264,7 +1336,8 @@ async def test_library_generations_overlap_and_release_the_failed_slot(
 
     assert first_job["status"] == copy["status"] == "succeeded"
     assert first_job["song"]["number"] == first["number"]
-    assert copy["song"]["number"] != third["number"]
+    assert copy["song"]["number"] == third["number"]
+    assert copy["song"]["version_number"] == third["version_number"] + 1
     for song, audio in ((first, b"ID3new"), (second, b"ID3fake"), (third, b"ID3fake")):
         track = await plugin.instance.library.get(song["reference"])
         assert track.path.read_bytes() == audio
@@ -1359,9 +1432,10 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
 
         await asyncio.wait_for(wait_for_publish(), timeout=5)
         updated = edited["song"]
-        assert (updated["reference"], updated["number"]) == (
+        assert (updated["reference"], updated["number"], updated["version_number"]) == (
             reference,
             original["number"],
+            original["version_number"],
         )
         assert updated["is_default"] and updated["full_song"] and updated["online"]
         assert updated["parameters"]["pitch"] == 3
@@ -1384,6 +1458,8 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
     await drain(instance)
     alternate = copied["song"]
     assert alternate["recording"] == original["recording"]
+    assert alternate["number"] == original["number"]
+    assert alternate["version_number"] == original["version_number"] + 1
     assert alternate["reference"] != reference and not alternate["full_song"]
     assert alternate["parameters"]["clip_start"] == 14
     plugin.request.payload = {"reference": alternate["reference"]}
@@ -1391,12 +1467,16 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
 
     for text, contents in (
         ("/点歌 晴天", b"ID3take-4"),
-        (f"/点歌 #{original['number']}", b"ID3take-3"),
+        (f"/点歌 #{original['number']}", b"ID3take-4"),
     ):
         event = Event(text)
         assert "歌库" in (await collect(instance.command_sing(event)))[0]
         await drain(instance)
         assert Path(event.sent[-1].file).read_bytes() == contents
+    exact = Event()
+    assert "歌库" in await instance.sing_song_tool(exact, reference)
+    await drain(instance)
+    assert Path(exact.sent[-1].file).read_bytes() == b"ID3take-3"
     assert (await plugin.route("library/delete")())["reference"] == alternate[
         "reference"
     ]
@@ -1613,7 +1693,11 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
     assert [row["id"] for row in counts["users"]] == ["42"]
 
     now += 86400
-    upgrade = Event(f"/点歌 {clip.command_reference}")
+    numbered = Event(f"/点歌 {clip.command_reference}")
+    assert "片段" in (await collect(instance.command_sing(numbered)))[0]
+    await drain(instance)
+    assert Path(numbered.sent[-1].file) == clip.path
+    upgrade = Event("/点歌 晴天")
     assert "收到" in (await collect(instance.command_sing(upgrade)))[0]
     await drain(instance)
     assert calls[-1] == ("https://music.163.com/song?id=22", True, 12, 18, False)
@@ -1622,6 +1706,7 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
         song for song in await instance.library.songs() if song.title == "晴天"
     )
     assert replacement.full_song and replacement.path.read_bytes() == b"ID3whole"
+    assert replacement.command_reference == clip.command_reference
     assert "整首" in await instance.sing_song_tool(Event(), "晴天")
     await drain(instance)
     assert len(calls) == 4
@@ -1675,6 +1760,11 @@ async def test_song_remark_follows_an_upgrade_that_adds_a_source_id(
     (whole,) = await instance.library.songs()
     assert whole.full_song and whole.netease_id == "123"
     assert (whole.title, whole.remark) == ("晴天", "晚安曲")
+    assert whole.command_reference == clip.command_reference
+    assert whole.version_number == clip.version_number + 1
+    assert await collect(
+        instance.command_library(Event(f"/歌库 {clip.command_reference}"))
+    ) == [f"{clip.command_reference} 晚安曲（整首）"]
     assert not clip.path.exists()
 
 

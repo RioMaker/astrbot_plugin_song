@@ -117,11 +117,11 @@ async def test_library_recovers_old_titles_by_exact_id(plugin, monkeypatch, tmp_
     monkeypatch.setattr(music, "_json", detail)
 
     assert [reply async for reply in instance.command_library(Event("/歌库"))] == [
-        "#1 海色（整首）\n#2 晴天（整首）\n#3 晴天（片段）\n#4 雨天（整首）\n#5 歌名待确认（整首）"
+        "#1 海色（整首）\n#2 晴天（整首）\n#3 雨天（整首）\n#4 歌名待确认（整首）"
     ]
     assert [
         reply async for reply in instance.command_library(Event("/歌库 周杰伦"))
-    ] == ["#2 晴天（整首）\n#3 晴天（片段）"]
+    ] == ["#2 晴天（整首）"]
 
     instance.library = type(catalog)(catalog.root)
     stored = await instance.library.get(whole.reference)

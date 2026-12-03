@@ -45,6 +45,7 @@ _MAX_BASE64_CHARS = ((MAX_AUDIO_BYTES + 2) // 3) * 4
 _ID = re.compile(r"[0-9a-f]{16}")
 _AUDIO_FILE = re.compile(r"audio(?:-[0-9a-f]{32})?\.mp3")
 _NUMBER_REFERENCE = re.compile(r"#[0-9]+")
+_VERSION_REFERENCE = re.compile(r"#[0-9]+\.[0-9]+")
 _NETEASE_ID = re.compile(r"[0-9]{1,20}")
 _SEPARATORS = re.compile(r"[\s\-—–·《》]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -135,6 +136,7 @@ class StoredSong:
     netease_id: str
     full_song: bool = False
     number: int | None = None
+    version_number: int | None = None
     origin: str = ""
     provider: str = ""
     query: str = ""
@@ -147,15 +149,18 @@ class StoredSong:
     managed: bool = False
     size_bytes: int = 0
     remark: str = ""
+    recording_group: str = ""
 
     @property
     def recording_key(self):
-        return _recording_key(self.title, self.artist, self.netease_id)
+        return self.recording_group or _recording_key(
+            self.title, self.artist, self.netease_id
+        )
 
     @property
     def version_signature(self):
         return (
-            self.recording_key,
+            _recording_key(self.title, self.artist, self.netease_id),
             self.provider,
             self.voice,
             self.replicate_voice,
@@ -245,6 +250,7 @@ class StoredSong:
             "original_title": self.title,
             "remark": self.remark,
             "recording": self.recording_key,
+            "version_number": self.version_number,
             "size_bytes": self.size_bytes,
             "is_default": self.is_default,
             "version_name": self.version_name,
@@ -257,11 +263,27 @@ class StoredSong:
 
 def is_reference(query):
     return query.startswith("#") and bool(
-        _NUMBER_REFERENCE.fullmatch(query) or _ID.fullmatch(query[1:].lower())
+        _NUMBER_REFERENCE.fullmatch(query)
+        or _VERSION_REFERENCE.fullmatch(query)
+        or _ID.fullmatch(query[1:].lower())
     )
 
 
-def search(songs, keyword, *, include_voice=True):
+def primary_versions(songs):
+    selected = {}
+    for song in sorted(
+        songs,
+        key=lambda song: (not song.is_default, not song.full_song, song.version_number),
+    ):
+        selected.setdefault(song.recording_key, song)
+    return sorted(selected.values(), key=lambda song: song.number)
+
+
+def search(songs, keyword, *, include_voice=True, recordings_only=False):
+    if recordings_only:
+        songs = primary_versions(songs)
+        if is_reference(keyword):
+            return [song for song in songs if song.command_reference == keyword]
     key = text_key(keyword)
     return [
         song
@@ -269,16 +291,22 @@ def search(songs, keyword, *, include_voice=True):
         if key
         in text_key(
             f"{song.title} {song.artist} {song.voice if include_voice else ''} "
-            f"{song.reference}"
+            f"{'' if recordings_only else song.reference}"
         )
         or key in text_key(f"{song.remark} {song.artist}")
     ]
 
 
-def matches(songs, query, *, voices=(), default_voices=(), mix_key=""):
+def matches(
+    songs, query, *, voices=(), default_voices=(), mix_key="", recordings_only=False
+):
     reference = is_reference(query)
     if reference:
-        candidates = [song for song in songs if song.command_reference == query]
+        candidates = primary_versions(
+            song for song in songs if song.command_reference == query
+        )
+        if recordings_only:
+            return candidates
         if not candidates:
             candidates = [song for song in songs if song.reference == query.lower()]
     elif source := song_id_from_url(query):
@@ -302,6 +330,11 @@ def matches(songs, query, *, voices=(), default_voices=(), mix_key=""):
                 if title
             )
         ]
+    if recordings_only:
+        recordings = {song.recording_key for song in candidates}
+        return primary_versions(
+            song for song in songs if song.recording_key in recordings
+        )
     defaults = {}
     if not (reference or voices or mix_key):
         defaults = {song.recording_key: song for song in songs if song.is_default}
@@ -371,7 +404,7 @@ class SongLibrary:
     def __init__(self, root: Path):
         self.root = root
 
-    def _read(self):
+    def _read(self, *, pending=None):
         songs = []
         for info in self.root.glob("*/track.json"):
             entry = info.parent
@@ -448,30 +481,93 @@ class SongLibrary:
                 song.id,
             ),
         )
+        if pending is not None:
+            songs.append(pending)
         return self._assign_numbers(songs)
 
+    def _catalog_numbers(self, db, songs):
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS song_numbers ("
+            "number INTEGER PRIMARY KEY, song_id TEXT NOT NULL UNIQUE)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recording_numbers ("
+            "number INTEGER PRIMARY KEY, recording_key TEXT NOT NULL UNIQUE)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recording_aliases ("
+            "recording_key TEXT PRIMARY KEY, recording_number INTEGER NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recording_versions ("
+            "recording_number INTEGER NOT NULL, song_id TEXT NOT NULL, "
+            "version_number INTEGER NOT NULL, PRIMARY KEY (recording_number, song_id), "
+            "UNIQUE (recording_number, version_number))"
+        )
+        legacy = dict(db.execute("SELECT song_id, number FROM song_numbers"))
+        recordings = dict(
+            db.execute("SELECT recording_key, number FROM recording_numbers")
+        )
+        keys_by_number = {number: key for key, number in recordings.items()}
+        recordings.update(
+            db.execute("SELECT recording_key, recording_number FROM recording_aliases")
+        )
+        last_number = max(set(keys_by_number).union(legacy.values()), default=0)
+        versions, last_versions = {}, {}
+        for number, song_id, version in db.execute(
+            "SELECT recording_number, song_id, version_number FROM recording_versions"
+        ):
+            versions[number, song_id] = version
+            last_versions[number] = max(last_versions.get(number, 0), version)
+
+        # Migrate old audio numbers in order. The first version keeps its old
+        # number for the recording, and retired numbers stay reserved.
+        numbers = {}
+        for song in sorted(
+            songs, key=lambda song: (song.id not in legacy, legacy.get(song.id, 0))
+        ):
+            key = song.recording_key
+            if key not in recordings:
+                if song.number in keys_by_number:
+                    # A confirmed source ID can be added when upgrading a clip.
+                    number = song.number
+                    db.execute(
+                        "INSERT INTO recording_aliases VALUES (?, ?)", (key, number)
+                    )
+                else:
+                    number = legacy.get(song.id)
+                    if number is None or number in keys_by_number:
+                        last_number += 1
+                        number = last_number
+                    db.execute(
+                        "INSERT INTO recording_numbers (number, recording_key) VALUES (?, ?)",
+                        (number, key),
+                    )
+                    keys_by_number[number] = key
+                recordings[key] = number
+
+            number = recordings[key]
+            version_key = (number, song.id)
+            if version_key not in versions:
+                version = last_versions.get(number, 0) + 1
+                db.execute(
+                    "INSERT INTO recording_versions VALUES (?, ?, ?)",
+                    (number, song.id, version),
+                )
+                last_versions[number] = versions[version_key] = version
+            numbers[song.id] = (number, versions[version_key], keys_by_number[number])
+        return numbers
+
     def _assign_numbers(self, songs):
-        """Keep old numbers reserved even when a track is unavailable."""
         if not songs:
             return []
         with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS song_numbers ("
-                "number INTEGER PRIMARY KEY, song_id TEXT NOT NULL UNIQUE)"
-            )
+            db.execute("BEGIN IMMEDIATE")
+            numbers = self._catalog_numbers(db, songs)
             db.execute(
                 "CREATE TABLE IF NOT EXISTS song_defaults ("
                 "recording_key TEXT PRIMARY KEY, song_id TEXT NOT NULL)"
             )
-            numbers = dict(db.execute("SELECT song_id, number FROM song_numbers"))
-            missing = [song.id for song in songs if song.id not in numbers]
-            if missing:
-                db.executemany(
-                    "INSERT INTO song_numbers (song_id) VALUES (?) "
-                    "ON CONFLICT(song_id) DO NOTHING",
-                    ((song_id,) for song_id in missing),
-                )
-                numbers = dict(db.execute("SELECT song_id, number FROM song_numbers"))
             defaults = dict(
                 db.execute("SELECT recording_key, song_id FROM song_defaults")
             )
@@ -488,6 +584,7 @@ class SongLibrary:
                 }
         numbered = []
         for song in songs:
+            number, version_number, recording_key = numbers[song.id]
             if song.title_from_query and song.netease_id in titles:
                 title, artist = titles[song.netease_id]
                 song = replace(
@@ -496,11 +593,12 @@ class SongLibrary:
                     artist=song.artist or artist,
                     title_from_query=False,
                 )
-            recording_key = song.recording_key
             numbered.append(
                 replace(
                     song,
-                    number=numbers[song.id],
+                    number=number,
+                    version_number=version_number,
+                    recording_group=recording_key,
                     is_default=defaults.get(recording_key) == song.id,
                     remark=remarks.get(recording_key, ""),
                 )
@@ -793,7 +891,7 @@ class SongLibrary:
 
     async def _publish(self, song, stage):
         try:
-            (song,) = await asyncio.to_thread(self._assign_numbers, [song])
+            *_, song = await asyncio.to_thread(self._read, pending=song)
         except sqlite3.Error as exc:
             raise SettingsError("无法保存歌库序号。", 500) from exc
         self._write_track(song, stage)

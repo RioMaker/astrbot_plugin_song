@@ -50,9 +50,9 @@ LIBRARY_JOB_HISTORY = 5
 LIBRARY_TITLE_RETRY_SECONDS = 30
 GROUP_LIST_TIMEOUT = 3
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
-SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看序号。"
+SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看歌曲编号。"
 SING_FAILED = "❌ 点歌失败，请稍后再试。"
-LIBRARY_MISS = "歌库里没有匹配的成品。可以用 /歌库 查看序号。"
+LIBRARY_MISS = "歌库里没有匹配的成品。可以用 /歌库 查看歌曲编号。"
 SELECTION_UNAVAILABLE = "当前无法按所选设置点歌，请使用默认设置重试。"
 
 
@@ -204,17 +204,22 @@ class SongPlugin(Star):
                 voices=(voice_name, *aliases) if voice_name else (),
                 default_voices=aliases if not voice_name else (),
                 mix_key=mix_key,
+                recordings_only=command_request,
             )
             if len(matches) > 1:
+                if not command_request:
+                    return "歌库匹配到多个结果，请调用 confirm_song 获取候选，再用对应的 reference 点播。"
                 listed = "\n".join(
                     f"{item.command_reference} {item.label(include_voice=include_voice)}"
                     for item in matches[:5]
                 )
-                return f"歌库匹配到多个版本，可用 /点歌 #编号 选中一首。\n{listed}"
+                return f"歌库匹配到多首歌曲，可用 /点歌 #编号 选择一首。\n{listed}"
             track = matches[0] if matches else None
+            by_number = track is not None and track.command_reference == song
             if (
                 track
                 and reference
+                and not by_number
                 and track.scope == "clip"
                 and not track.is_default
                 and not track.managed
@@ -231,7 +236,8 @@ class SongPlugin(Star):
                 mix = track.mix()
                 mix_key = track.mix_key if mix else ""
             if track and (
-                track.full_song
+                by_number
+                or track.full_song
                 or track.is_default
                 or track.managed
                 or settings.library_only
@@ -516,6 +522,13 @@ class SongPlugin(Star):
                     stored = song
                     break
             else:
+                if (
+                    clip
+                    and not clip.netease_id
+                    and entry.netease_id
+                    and library.same_version(clip, entry)
+                ):
+                    entry = replace(entry, number=clip.number)
                 stored = await self.library.save_generated(entry, path)
                 self._catalog_revision = uuid.uuid4().hex
             if clip and not stored.remark:
@@ -649,13 +662,13 @@ class SongPlugin(Star):
             await self._library_songs_with_titles(),
             keyword,
             include_voice=include_voice,
+            recordings_only=True,
         )
         if not matches:
             yield event.plain_result(
                 "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
             )
             return
-        matches.sort(key=lambda song: song.number)
         for start in range(0, len(matches), LIBRARY_PAGE_SIZE):
             page = matches[start : start + LIBRARY_PAGE_SIZE]
             tags = {"full": "（整首）", "clip": "（片段）", "unknown": ""}
@@ -780,7 +793,7 @@ class SongPlugin(Star):
             (keyword or "").strip(),
             include_voice=include_voice,
         )
-        matches.sort(key=lambda song: song.number)
+        matches.sort(key=lambda song: (song.number, song.version_number))
         start = (page - 1) * LIBRARY_PAGE_SIZE
         end = start + LIBRARY_PAGE_SIZE
         return json.dumps(
@@ -1119,6 +1132,7 @@ class SongPlugin(Star):
             "full_song": song.full_song,
             "reference": reference,
             "number": song.number,
+            "version_number": song.version_number,
             "replacing": replacing,
         }
         self._library_jobs.pop(reference, None)
