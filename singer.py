@@ -1,14 +1,15 @@
-"""Find a source recording and turn it into a Replicate RVC cover."""
+"""Generate covers with the configured online singing provider."""
 
 import asyncio
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
 
-from . import media, netease
+from . import flowbee, media, netease
 from .replicate_api import Replicate, ReplicateError, ascii_url
 from .settings import VOLUME_MAX, VOLUME_MIN
 
@@ -82,7 +83,12 @@ class Singer:
     def busy(self, settings):
         return self.active >= settings.max_concurrent
 
-    async def candidates(self, query, limit=3):
+    async def candidates(self, settings, query, limit=3):
+        if settings.generation_provider == "flowbee":
+            key = settings.flowbee_key()
+            if not key:
+                raise SingError("管理员还没有配置 FlowBee API Key。")
+            return await flowbee.search(await self.session(), key, query, limit)
         songs = await netease.search(await self.session(), query, 8)
         return [song.public() for song in netease.rank(query, songs)[:limit]]
 
@@ -99,9 +105,9 @@ class Singer:
                     pass
 
     async def sing(self, settings, query, voice, mix=None):
-        token = settings.token()
+        token = settings.generation_key()
         if not token:
-            raise SingError("管理员还没有配置 Replicate API Token。")
+            raise SingError(f"管理员还没有配置 {settings.generation_key_label}。")
         if voice is None:
             raise SingError("音色库为空或音色不存在，请先在配置页添加音色。")
         if self.busy(settings):
@@ -109,13 +115,63 @@ class Singer:
         self.active += 1
         self.status["active"] = self.active
         job = uuid.uuid4().hex
-        source = self.work_dir / f"{job}.mp3"
-        clip = self.work_dir / f"{job}.wav"
+        target = self.output_dir / f"{job}.mp3"
+        cover = None
         try:
-            self.work_dir.mkdir(parents=True, exist_ok=True)
             self.output_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(self._cleanup)
             session = await self.session()
+            if settings.generation_provider == "flowbee":
+                cover = await self._sing_flowbee(
+                    session, token, settings, query, voice, mix, target
+                )
+            else:
+                cover = await self._sing_replicate(
+                    session, token, settings, query, voice, mix, target
+                )
+        except (
+            netease.MusicError,
+            media.MediaError,
+            ReplicateError,
+            flowbee.FlowBeeError,
+        ) as exc:
+            self.status["last_error"] = str(exc)
+            raise SingError(str(exc)) from exc
+        finally:
+            self.active -= 1
+            self.status["active"] = self.active
+            if cover is None:
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
+        self.status["last_error"] = ""
+        self.status["last_success_at"] = int(time.time())
+        return cover
+
+    async def _sing_flowbee(self, session, key, settings, query, voice, mix, target):
+        song = flowbee.SongQuery(
+            query, voice, netease_id=netease.song_id_from_url(query)
+        )
+        if not media.ffmpeg_path():
+            raise media.MediaError("服务器未安装 ffmpeg，无法校验生成的 MP3。")
+        result = await flowbee.generate(session, key, song, settings, mix)
+        target.write_bytes(result.audio)
+        await media.validate_mp3(target, expected_seconds=result.expected_seconds)
+        return Cover(
+            path=target,
+            title=result.title,
+            artist=result.artist,
+            voice=voice or "FlowBee 默认音色",
+            seconds=result.seconds,
+            preview_only=False,
+        )
+
+    async def _sing_replicate(
+        self, session, token, settings, query, voice, mix, target
+    ):
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        source = self.work_dir / target.name
+        clip = source.with_suffix(".wav")
+        try:
             pick = await netease.pick(
                 session,
                 query,
@@ -142,23 +198,13 @@ class Singer:
                 build_payload(settings, voice, song_url, mix),
                 settings.prediction_timeout_seconds,
             )
-            target = self.output_dir / f"{job}.mp3"
             await self.replicate.download(output_url, target)
             if settings.full_song:
                 await media.validate_mp3(target, expected_seconds=pick.duration)
-        except (netease.MusicError, media.MediaError, ReplicateError) as exc:
-            self.status["last_error"] = str(exc)
-            raise SingError(str(exc)) from exc
         finally:
-            self.active -= 1
-            self.status["active"] = self.active
             for path in (source, clip):
-                try:
+                with suppress(OSError):
                     path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        self.status["last_error"] = ""
-        self.status["last_success_at"] = int(time.time())
         return Cover(
             path=target,
             title=pick.song.title,

@@ -8,6 +8,8 @@ let state = null;
 let voices = [];
 let storedSongs = [];
 let busy = false;
+let storedBusy = false;
+let testBusy = false;
 let dirty = false;
 let editing = -1;
 let testURL = null;
@@ -57,12 +59,25 @@ function renderDefaultOptions(selected) {
   select.value = voices.some((v) => v.name === selected) ? selected : "";
 }
 function renderTestVoices() {
+  const settings = state.settings;
+  const useFlowBee = settings.generation_provider === "flowbee";
   const select = $("test-voice");
   const current = select.value;
   select.replaceChildren();
-  for (const v of state.settings.voices) select.add(new Option(`${v.label}（${v.name}）`, v.name));
-  if (state.settings.voices.some((v) => v.name === current)) select.value = current;
-  $("test-start").disabled = state.settings.library_only || !state.settings.voices.length;
+  for (const v of settings.voices) select.add(new Option(`${v.label}（${v.name}）`, v.name));
+  if (settings.voices.some((v) => v.name === current)) select.value = current;
+  $("test-replicate-field").hidden = useFlowBee;
+  $("test-flowbee-field").hidden = !useFlowBee;
+  $("test-flowbee-voice").placeholder = settings.flowbee_voice || "留空使用平台默认音色";
+  const platform = useFlowBee ? "FlowBee" : "Replicate";
+  $("test-platform").textContent = `${platform} · 使用已保存的设置，生成会计费`;
+  setTestBusy(testBusy);
+}
+function setTestBusy(value) {
+  testBusy = value;
+  const settings = state.settings;
+  const noVoice = settings.generation_provider === "replicate" && !settings.voices.length;
+  $("test-start").disabled = value || settings.library_only || noVoice;
 }
 
 function voiceCard(v, index, defaultName) {
@@ -176,7 +191,7 @@ function applyEditor() {
 function renderWarnings() {
   const lines = [];
   if (state.config_error) lines.push(`当前配置无效：${state.config_error} 页面显示的是默认值，保存后将覆盖。`);
-  if (!state.runtime.ffmpeg) lines.push("服务器未检测到 ffmpeg，无法校验导入音频或截取歌曲片段。请安装 ffmpeg 并加入 PATH 后重启 AstrBot。");
+  if (!state.runtime.ffmpeg) lines.push("服务器未检测到 ffmpeg，无法校验音频或截取歌曲片段。请安装 ffmpeg 并加入 PATH 后重启 AstrBot。");
   if (state.runtime.last_error) lines.push(`最近一次生成失败：${state.runtime.last_error}`);
   $("warnings").textContent = lines.join("\n");
   $("warnings").hidden = !lines.length;
@@ -189,7 +204,18 @@ function renderSingingRange() {
   }
   $("range-help").textContent = full
     ? "从原曲开头生成到结束。需要完整音源，FlowBee 单首上限为 10 分钟。"
-    : "默认从第 60 秒截取 25 秒。歌曲较短时，开始时间会自动前移。";
+    : "默认从第 60 秒开始生成 25 秒，起点和时长可调整。";
+}
+function renderProviderFields() {
+  const useFlowBee = $("generation-provider").value === "flowbee";
+  $("flowbee-fields").hidden = !useFlowBee;
+  $("replicate-fields").hidden = useFlowBee;
+  $("model").disabled = useFlowBee;
+  $("library").hidden = useFlowBee;
+}
+function credentialStatus(source) {
+  if (source === "environment") return "来自环境变量";
+  return source === "config" ? "已保存" : "尚未配置";
 }
 function render(next) {
   state = next;
@@ -201,10 +227,16 @@ function render(next) {
   $("library-only").checked = s.library_only;
   $("allow-user-mix").checked = s.allow_user_mix;
   $("groups").value = s.allowed_group_ids.join("\n");
+  $("generation-provider").value = s.generation_provider;
+  $("flowbee-key").value = "";
+  $("clear-flowbee-key").checked = false;
+  $("flowbee-key").placeholder = s.flowbee_key_configured ? "已配置，留空保留" : "输入 FlowBee API Key";
+  $("flowbee-key-state").textContent = credentialStatus(s.flowbee_key_source);
+  $("flowbee-voice").value = s.flowbee_voice;
   $("token").value = "";
   $("clear-token").checked = false;
-  $("token").placeholder = s.key_configured ? "已配置；留空保留，输入新 Token 以替换" : "r8_ 开头的 Replicate API Token";
-  $("key-state").textContent = s.key_source === "environment" ? "来自环境变量" : s.key_configured ? "已保存" : "尚未配置";
+  $("token").placeholder = s.key_configured ? "已配置，留空保留" : "r8_ 开头的 Replicate API Token";
+  $("key-state").textContent = credentialStatus(s.key_source);
   $("model").value = s.replicate_model;
   $("model-version").value = s.replicate_model_version;
   const mode = $("pitch-mode");
@@ -213,9 +245,12 @@ function render(next) {
   for (const [id, key] of NUMBERS) $(id).value = s[key];
   $("singing-range").value = s.full_song ? "full" : "clip";
   renderSingingRange();
+  renderProviderFields();
   $("stored-flowbee-help").textContent = state.flowbee_key_configured
     ? `按已保存的设置生成${s.full_song ? "整首歌曲" : "自选片段"}，费用计入你的 FlowBee 账户。`
-    : "设置 AstrBot 进程的 FLOWBEE_API_KEY 后，可从这里预生成并直接入库。";
+    : "配置 FlowBee API Key 后，可从这里预生成并直接入库。";
+  $("stored-voice").placeholder = s.flowbee_voice ? `预生成默认使用 ${s.flowbee_voice}` : "";
+  setStoredBusy(storedBusy);
   voices = s.voices.map((v) => ({ ...v }));
   closeEditor();
   renderLibrary(s.default_voice);
@@ -232,7 +267,10 @@ function render(next) {
 function renderConnection() {
   const s = state.settings;
   const groups = s.allowed_group_ids.length;
-  const canPlay = storedSongs.length || (!s.library_only && s.key_configured && s.voices.some((v) => v.enabled));
+  const onlineReady = s.generation_provider === "flowbee"
+    ? s.flowbee_key_configured
+    : s.key_configured && s.voices.some((v) => v.enabled);
+  const canPlay = storedSongs.length || (!s.library_only && onlineReady);
   const badge = $("connection");
   badge.className = "badge";
   if (!s.enabled) badge.textContent = "插件已停用";
@@ -250,14 +288,20 @@ function changes() {
     allow_private: $("allow-private").checked,
     allow_user_mix: $("allow-user-mix").checked,
     allowed_group_ids: groupList(),
-    replicate_api_token: $("token").value.trim(),
-    replicate_model: $("model").value.trim(),
-    replicate_model_version: $("model-version").value.trim(),
+    generation_provider: $("generation-provider").value,
     full_song: $("singing-range").value === "full",
     pitch_mode: $("pitch-mode").value,
-    default_voice: $("default-voice").value,
-    voices: voices.map((v) => ({ ...v })),
   };
+  if (result.generation_provider === "flowbee") {
+    result.flowbee_api_key = $("flowbee-key").value.trim();
+    result.flowbee_voice = $("flowbee-voice").value.trim();
+  } else {
+    result.replicate_api_token = $("token").value.trim();
+    result.replicate_model = $("model").value.trim();
+    result.replicate_model_version = $("model-version").value.trim();
+    result.default_voice = $("default-voice").value;
+    result.voices = voices.map((v) => ({ ...v }));
+  }
   for (const [id, key] of NUMBERS) {
     if (result.full_song && (key === "clip_start" || key === "clip_duration")) continue;
     result[key] = Number($(id).value);
@@ -271,6 +315,7 @@ $("settings-form").addEventListener("input", (event) => {
   if (event.target.id === "groups") updateGroupCount();
   if (event.target.id === "default-voice") renderVoices();
   if (event.target.id === "singing-range") renderSingingRange();
+  if (event.target.id === "generation-provider") renderProviderFields();
 });
 $("voice-search").addEventListener("input", renderVoices);
 $("voice-gender").addEventListener("change", renderVoices);
@@ -284,9 +329,19 @@ $("voice-editor").addEventListener("keydown", (event) => {
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy || !state) return;
-  if (!$("voice-editor").hidden) { notice("请先点击「确定」或「取消」完成音色编辑。", true); return; }
+  if (!$("library").hidden && !$("voice-editor").hidden) {
+    notice("请先点击「确定」或「取消」完成音色编辑。", true);
+    return;
+  }
   if (!$("settings-form").reportValidity()) return;
-  const payload = { revision: state.revision, changes: changes(), clear_token: $("clear-token").checked };
+  const updated = changes();
+  const useFlowBee = updated.generation_provider === "flowbee";
+  const payload = {
+    revision: state.revision,
+    changes: updated,
+    clear_token: !useFlowBee && $("clear-token").checked,
+    clear_flowbee_key: useFlowBee && $("clear-flowbee-key").checked,
+  };
   setBusy(true);
   $("save").textContent = "保存中…";
   try {
@@ -319,6 +374,7 @@ function storedStatus(message, error = false) {
 }
 
 function setStoredBusy(value) {
+  storedBusy = value;
   $("stored-import").disabled = value;
   $("stored-generate").disabled = value || !state.flowbee_key_configured;
 }
@@ -451,7 +507,7 @@ async function showTestAudio(job) {
   $("test-download").href = testURL;
   $("test-player-area").hidden = false;
   const artist = job.artist ? ` — ${job.artist}` : "";
-  testStatus(`《${job.title}》${artist} · ${job.voice} · ${job.seconds} 秒${job.preview_only ? "（VIP 歌曲，仅试听片段）" : ""}`);
+  testStatus(`《${job.title}》${artist} · ${job.provider} · ${job.voice} · ${job.seconds} 秒${job.preview_only ? "（VIP 歌曲，仅试听片段）" : ""}`);
   try { await $("test-player").play(); } catch { /* autoplay may need another gesture */ }
 }
 function pollTest(id) {
@@ -460,34 +516,41 @@ function pollTest(id) {
     try {
       const job = await bridge.apiGet(`test/${id}`);
       if (job.status === "running") {
-        testStatus(`生成中… 已等待 ${Math.round((Date.now() - started) / 1000)} 秒（模型冷启动时最长约 4 分钟）`);
+        testStatus(`${job.provider} 正在生成，已等待 ${Math.round((Date.now() - started) / 1000)} 秒。`);
         setTimeout(tick, 3000);
         return;
       }
-      $("test-start").disabled = state.settings.library_only;
-      if (job.status === "failed") { testStatus(job.error || "试唱失败。", true); return; }
-      await showTestAudio(job);
+      if (job.status === "failed") testStatus(job.error || "试唱失败。", true);
+      else await showTestAudio(job);
     } catch (error) {
-      $("test-start").disabled = state.settings.library_only;
       testStatus(error.message || "查询试唱状态失败。", true);
     }
+    setTestBusy(false);
   };
   setTimeout(tick, 2000);
 }
 $("test-start").addEventListener("click", async () => {
-  const voice = $("test-voice").value;
+  const settings = state.settings;
+  const useFlowBee = settings.generation_provider === "flowbee";
+  const voice = useFlowBee ? $("test-flowbee-voice").value.trim() : $("test-voice").value;
   const song = $("test-song").value.trim();
-  if (!voice) { testStatus("请先添加并保存音色。", true); return; }
   if (!song) { testStatus("请输入歌名。", true); return; }
-  if (!state.settings.key_configured) { testStatus("请先配置并保存 Replicate Token。", true); return; }
-  $("test-start").disabled = true;
+  if (useFlowBee && !settings.flowbee_key_configured) {
+    testStatus("请先配置并保存 FlowBee API Key。", true);
+    return;
+  }
+  if (!useFlowBee && !settings.key_configured) {
+    testStatus("请先配置并保存 Replicate Token。", true);
+    return;
+  }
+  setTestBusy(true);
   $("test-player").pause();
   testStatus("正在提交试唱任务…");
   try {
     const job = await bridge.apiPost("test/start", { voice, song });
     pollTest(job.id);
   } catch (error) {
-    $("test-start").disabled = false;
+    setTestBusy(false);
     testStatus(error.message || "提交失败。", true);
   }
 });

@@ -1,8 +1,8 @@
 name: astrbot_plugin_song
 display_name: AI 点歌
 short_desc: 预生成歌库与网易云 AI 翻唱，按群白名单开放。
-desc: 播放预生成翻唱成品，也支持用自定义 RVC 音色在线翻唱网易云歌曲。配置页支持导入 MP3、用 FlowBee 预生成及管理音色。
-version: "0.3.0"
+desc: 播放预生成翻唱成品，支持用 FlowBee 或 Replicate 在线翻唱。配置页支持导入 MP3、用 FlowBee 预生成和管理音色。
+version: "0.4.0"
 author: Rio
 repo: ""
 astrbot_version: ">=4.29.4,<5"

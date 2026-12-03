@@ -21,7 +21,9 @@ from . import flowbee, library, media
 from .netease import MusicError
 from .replicate_api import ReplicateError
 from .settings import (
+    FLOWBEE_VOICE_PLAZA,
     GENDERS,
+    GENERATION_PROVIDERS,
     PITCH_MODES,
     PLUGIN_NAME,
     TOKEN_ENV,
@@ -46,6 +48,7 @@ USAGE = (
     "/点歌 歌名 [音色名]　播放歌库成品或在线翻唱（音色可省略）\n"
     "/歌库 [关键词]　查看已入库的成品，可用编号直接点歌\n"
     "/点歌 歌名 [音色名] 伴奏[±dB]　带伴奏，如 伴奏、伴奏-6、伴奏+3\n"
+    "FlowBee 音色可用 /点歌 歌名 | 音色名 指定\n"
     "/音色　查看可用音色\n"
     "也可以直接对我说「用某某的声音唱一首《歌名》」。"
 )
@@ -64,9 +67,17 @@ def parse_request(settings, text, stored_voices=()):
         gain = int(match.group(2) or 0)
         mix["instrumental_volume"] = max(VOLUME_MIN, min(VOLUME_MAX, gain))
         text = text[: match.start()].strip()
+    flowbee_voice = ""
+    if settings.generation_provider == "flowbee":
+        song, separator, voice = text.replace("｜", "|").rpartition("|")
+        if separator and song.strip() and voice.strip():
+            return song.strip(), voice.strip(), mix
+        flowbee_voice = settings.flowbee_voice.casefold()
     parts = text.rsplit(maxsplit=1)
     if len(parts) == 2 and (
-        settings.find_voice(parts[1]) or parts[1].casefold() in stored_voices
+        settings.find_voice(parts[1])
+        or parts[1].casefold() in stored_voices
+        or parts[1].casefold() == flowbee_voice
     ):
         return parts[0], parts[1], mix
     return text, "", mix
@@ -79,6 +90,12 @@ def _gain(value):
         return max(VOLUME_MIN, min(VOLUME_MAX, int(value)))
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _voice_label(settings, voice):
+    if settings.generation_provider == "flowbee":
+        return voice or "FlowBee 默认音色"
+    return voice.label
 
 
 class SongPlugin(Star):
@@ -138,8 +155,8 @@ class SongPlugin(Star):
         """Book a slot and start generation; returns a refusal text or ``None``."""
         if settings.library_only:
             return "歌库里没有匹配的成品。可以用 /歌库 查看已入库歌曲。"
-        if not settings.token():
-            return "管理员还没有配置 Replicate API Token。"
+        if not settings.generation_key():
+            return f"管理员还没有配置 {settings.generation_key_label}。"
         if voice is None:
             return "音色库还是空的，请管理员先在配置页添加音色。"
         if len(song) > 80:
@@ -164,8 +181,11 @@ class SongPlugin(Star):
             if reference or settings.library_only:
                 return "歌库音频按成品播放，去掉伴奏或和声参数即可点播。"
             return None
-        voice = settings.resolve_voice(voice_name)
-        aliases = (voice.name, voice.label) if voice else ()
+        if voice_name or settings.generation_provider == "replicate":
+            voice = settings.resolve_voice(voice_name)
+            aliases = (voice.name, voice.label) if voice else ()
+        else:
+            aliases = (settings.flowbee_voice,) if settings.flowbee_voice else ()
         matches = library.matches(
             songs,
             song,
@@ -254,14 +274,22 @@ class SongPlugin(Star):
         if response:
             yield event.plain_result(response)
             return
-        voice = settings.resolve_voice(voice_name)
+        try:
+            voice = settings.singing_voice(voice_name)
+        except SettingsError as exc:
+            yield event.plain_result(str(exc))
+            return
         if voice_name and voice is None and not settings.library_only:
             yield event.plain_result(f"歌库没有「{voice_name}」的这个版本。")
             return
         refusal = await self._submit(event, settings, song, voice, mix)
+        if refusal:
+            yield event.plain_result(refusal)
+            return
+        platform = GENERATION_PROVIDERS[settings.generation_provider]
+        label = _voice_label(settings, voice)
         yield event.plain_result(
-            refusal
-            or f"🎤 收到，正在用「{voice.label}」生成《{song}》……（冷启动最长约 4 分钟）"
+            f"🎤 收到，{platform} 正在用「{label}」生成《{song}》。"
         )
 
     @filter.command("歌库")
@@ -289,6 +317,14 @@ class SongPlugin(Star):
     async def command_voices(self, event: AstrMessageEvent):
         settings = self._session_settings(event)
         if settings is None:
+            return
+        if settings.generation_provider == "flowbee":
+            default = settings.flowbee_voice or "平台默认音色"
+            yield event.plain_result(
+                f"FlowBee 音色广场 {FLOWBEE_VOICE_PLAZA}\n"
+                f"默认音色为「{default}」。\n"
+                "在广场复制音色名，用 /点歌 歌名 | 音色名 指定。"
+            )
             return
         lines = self._voice_lines(settings)
         if not lines:
@@ -348,7 +384,10 @@ class SongPlugin(Star):
         )
         if response:
             return response
-        chosen = settings.resolve_voice(voice_name)
+        try:
+            chosen = settings.singing_voice(voice_name)
+        except SettingsError as exc:
+            return str(exc)
         if voice_name and chosen is None and not settings.library_only:
             names = "、".join(v.name for v in settings.voice_list()) or "无"
             return f"没有名为「{voice_name}」的音色。可用在线音色：{names}"
@@ -373,12 +412,10 @@ class SongPlugin(Star):
         except (TypeError, ValueError, OverflowError):
             count = 3
         query = (song or "").strip()
+        if not query:
+            return "缺少歌曲名。"
         songs = await self.library.songs()
-        stored = (
-            (library.matches(songs, query) or library.search(songs, query))
-            if query
-            else []
-        )
+        stored = library.matches(songs, query) or library.search(songs, query)
         if stored:
             return json.dumps(
                 {
@@ -390,8 +427,8 @@ class SongPlugin(Star):
         if settings.library_only:
             return "歌库没有匹配的歌曲。"
         try:
-            candidates = await self.singer.candidates(query, count)
-        except MusicError as exc:
+            candidates = await self.singer.candidates(settings, query, count)
+        except (MusicError, flowbee.FlowBeeError, SingError) as exc:
             return str(exc)
         if not candidates:
             return f"没有搜到《{song}》，请让用户换个歌名或加上歌手名。"
@@ -437,6 +474,16 @@ class SongPlugin(Star):
         settings = self._session_settings(event)
         if settings is None:
             return DENIED_TOOL
+        if settings.generation_provider == "flowbee":
+            return json.dumps(
+                {
+                    "voices": [],
+                    "default": settings.flowbee_voice,
+                    "plaza_url": FLOWBEE_VOICE_PLAZA,
+                    "next": "请用户从音色广场复制音色名，再把它作为 voice 传给 sing_song。",
+                },
+                ensure_ascii=False,
+            )
         default = settings.resolve_voice()
         return json.dumps(
             {
@@ -493,13 +540,14 @@ class SongPlugin(Star):
             settings = self.settings()
         except SettingsError as exc:
             settings, config_error = Settings(), str(exc)
+        public_settings = settings.public()
         return {
-            "settings": settings.public(),
+            "settings": public_settings,
             "revision": self._revision(),
             "config_error": config_error,
             "version": VERSION,
             "token_env": TOKEN_ENV,
-            "flowbee_key_configured": bool(flowbee.api_key()),
+            "flowbee_key_configured": public_settings["flowbee_key_configured"],
             "pitch_modes": PITCH_MODES,
             "genders": GENDERS,
             "volume_range": [VOLUME_MIN, VOLUME_MAX],
@@ -522,10 +570,14 @@ class SongPlugin(Star):
 
     async def page_library_generate(self):
         settings = self.settings()
-        song = self.library.new_song(await self._body(), full_song=settings.full_song)
-        key = flowbee.api_key()
+        payload = await self._body()
+        voice = payload.get("voice", "")
+        if isinstance(voice, str) and not voice.strip():
+            payload = {**payload, "voice": settings.flowbee_voice}
+        song = self.library.new_song(payload, full_song=settings.full_song)
+        key = settings.flowbee_key()
         if not key:
-            raise SettingsError(f"请配置 AstrBot 进程的 {flowbee.KEY_ENV} 环境变量。")
+            raise SettingsError("请先在插件设置中填写 FlowBee API Key。")
         if self._library_job and self._library_job["status"] == "running":
             raise SettingsError("已有一首歌在预生成，请等待入库。", 409)
         if not media.ffmpeg_path():
@@ -545,20 +597,10 @@ class SongPlugin(Star):
     async def _generate_library(self, job, song, key, settings):
         try:
             session = await self.singer.session()
-            if song.full_song:
-                payload, seconds = await flowbee.build_full_payload(
-                    session, key, song, settings
-                )
-            else:
-                payload = flowbee.build_payload(song, settings)
-                seconds = None
-            audio = await flowbee.generate(
-                session,
-                key,
-                payload,
-                settings.prediction_timeout_seconds,
+            result = await flowbee.generate(session, key, song, settings)
+            await self.library.save_mp3(
+                song, result.audio, expected_seconds=result.expected_seconds
             )
-            await self.library.save_mp3(song, audio, expected_seconds=seconds)
         except (flowbee.FlowBeeError, media.MediaError, SettingsError) as exc:
             job.update(status="failed", error=str(exc))
         except Exception as exc:
@@ -573,15 +615,19 @@ class SongPlugin(Star):
             if payload.get("revision") != self._revision():
                 raise SettingsError("配置已在别处变更，请刷新页面后重新修改。", 409)
             changes = validate_patch(payload.get("changes"))
-            clear_token = payload.get("clear_token", False)
-            if type(clear_token) is not bool:
-                raise SettingsError("清除密钥选项无效。")
-            if clear_token and changes.get("replicate_api_token"):
-                raise SettingsError("不能同时填写新 Token 和清除 Token。")
-            if not changes.get("replicate_api_token"):
-                changes.pop("replicate_api_token", None)
-            if clear_token:
-                changes["replicate_api_token"] = ""
+            for field, flag, label in (
+                ("replicate_api_token", "clear_token", "Replicate Token"),
+                ("flowbee_api_key", "clear_flowbee_key", "FlowBee API Key"),
+            ):
+                clear = payload.get(flag, False)
+                if type(clear) is not bool:
+                    raise SettingsError("清除密钥选项无效。")
+                if clear and changes.get(field):
+                    raise SettingsError(f"不能同时填写和清除 {label}。")
+                if clear:
+                    changes[field] = ""
+                elif not changes.get(field):
+                    changes.pop(field, None)
             before = dict(self.config)
             updated = {**before, **changes}
             Settings.read(updated, strict=True)
@@ -610,9 +656,14 @@ class SongPlugin(Star):
         song = payload.get("song")
         if not isinstance(song, str) or not 0 < len(song.strip()) <= 80:
             raise SettingsError("试唱歌名需为 1～80 个字符。")
-        voice = settings.find_voice(
-            str(payload.get("voice") or ""), include_disabled=True
-        )
+        if not settings.generation_key():
+            raise SettingsError(f"请先配置 {settings.generation_key_label}。")
+        if settings.generation_provider == "flowbee":
+            voice = settings.singing_voice(payload.get("voice", ""))
+        else:
+            voice = settings.find_voice(
+                str(payload.get("voice") or ""), include_disabled=True
+            )
         if voice is None:
             raise SettingsError("请选择音色库中已保存的音色。")
         if any(job["status"] == "running" for job in self._tests.values()):
@@ -621,7 +672,8 @@ class SongPlugin(Star):
         job = {
             "id": job_id,
             "status": "running",
-            "voice": voice.label,
+            "voice": _voice_label(settings, voice),
+            "provider": GENERATION_PROVIDERS[settings.generation_provider],
             "song": song.strip(),
             "started_at": int(time.time()),
         }

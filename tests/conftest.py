@@ -100,8 +100,9 @@ class Request:
 
 
 @pytest.fixture(autouse=True)
-def no_env_token(monkeypatch):
+def no_env_keys(monkeypatch):
     monkeypatch.delenv("REPLICATE_API_TOKEN", raising=False)
+    monkeypatch.delenv("FLOWBEE_API_KEY", raising=False)
 
 
 @pytest.fixture

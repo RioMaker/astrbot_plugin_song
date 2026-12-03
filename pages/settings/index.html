@@ -28,17 +28,38 @@
         </section>
 
         <section class="panel">
-          <div class="section-head"><div><span class="step">02</span><h3>Replicate</h3></div><span id="key-state" class="small-status">尚未配置</span></div>
-          <label class="label" for="token">API Token</label>
-          <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="256" placeholder="r8_ 开头的 Replicate API Token">
-          <p class="help">保存后不会再显示。已配置时留空即保留原值。也可以设置 AstrBot 进程的 <code id="token-env">REPLICATE_API_TOKEN</code> 环境变量。</p>
-          <label class="check-row"><input id="clear-token" type="checkbox">清除已保存的 Token<span class="muted">（不影响环境变量）</span></label>
-          <div class="grid three">
-            <div><label class="label" for="model">模型</label><input id="model" type="text" required maxlength="170" spellcheck="false"></div>
-            <div><label class="label" for="model-version">固定版本（可选）</label><input id="model-version" type="text" maxlength="64" spellcheck="false" placeholder="留空用最新版本"></div>
+          <div class="section-head"><div><span class="step">02</span><h3>在线生成</h3></div></div>
+          <div class="grid four">
+            <div>
+              <label class="label" for="generation-provider">生成平台</label>
+              <select id="generation-provider" aria-describedby="provider-help">
+                <option value="flowbee">FlowBee</option>
+                <option value="replicate">Replicate</option>
+              </select>
+            </div>
             <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
           </div>
-          <div class="inline-actions"><button id="check" class="secondary" type="button">检查连接</button><span id="check-result" class="small-status"></span></div>
+          <p id="provider-help" class="help">歌库未命中时的在线翻唱和面板试唱使用已保存的平台。</p>
+          <div id="flowbee-fields" hidden>
+            <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
+            <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+            <p class="help">在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
+            <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
+            <label class="label" for="flowbee-voice">FlowBee 默认音色名（可选）</label>
+            <input id="flowbee-voice" type="text" maxlength="40" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
+            <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制音色名。</p>
+          </div>
+          <div id="replicate-fields" hidden>
+            <label class="label" for="token">Replicate API Token <span id="key-state" class="small-status"></span></label>
+            <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+            <p class="help">留空保留已保存的 Token，也可以设置 AstrBot 进程的 <code id="token-env">REPLICATE_API_TOKEN</code> 环境变量。</p>
+            <label class="check-row"><input id="clear-token" type="checkbox">清除已保存的 Token<span class="muted">（不影响环境变量）</span></label>
+            <div class="grid four">
+              <div><label class="label" for="model">模型</label><input id="model" type="text" required maxlength="170" spellcheck="false" disabled></div>
+              <div><label class="label" for="model-version">固定版本（可选）</label><input id="model-version" type="text" maxlength="64" spellcheck="false" placeholder="留空用最新版本"></div>
+            </div>
+            <div class="inline-actions"><button id="check" class="secondary" type="button">检查连接</button><span id="check-result" class="small-status"></span></div>
+          </div>
         </section>
 
         <section class="panel">
@@ -77,8 +98,8 @@
           <p class="help">0 表示不限制。生成失败会退还额度。</p>
         </section>
 
-        <section class="panel" id="library">
-          <div class="section-head"><div><span class="step">05</span><h3>音色库</h3></div><span id="voice-count" class="small-status"></span></div>
+        <section class="panel" id="library" hidden>
+          <div class="section-head"><div><span class="step">05</span><h3>Replicate 音色库</h3></div><span id="voice-count" class="small-status"></span></div>
           <div class="toolbar" data-nodirty>
             <input id="voice-search" type="search" placeholder="搜索音色名、显示名或简介">
             <select id="voice-gender" aria-label="按声线筛选"><option value="">全部声线</option><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select>
@@ -140,11 +161,12 @@
     </section>
 
     <section class="panel test-panel">
-      <div class="section-head"><div><span class="step">06</span><h3>试唱</h3></div><span class="small-status">使用已保存的设置，会产生 Replicate 费用</span></div>
+      <div class="section-head"><div><span class="step">06</span><h3>试唱</h3></div><span id="test-platform" class="small-status"></span></div>
       <div class="grid test-grid">
-        <div><label class="label" for="test-voice">音色</label><select id="test-voice"></select></div>
+        <div id="test-replicate-field" hidden><label class="label" for="test-voice">音色</label><select id="test-voice"></select></div>
+        <div id="test-flowbee-field" hidden><label class="label" for="test-flowbee-voice">FlowBee 音色名（可选）</label><input id="test-flowbee-voice" type="text" maxlength="40" spellcheck="false"></div>
         <div><label class="label" for="test-song">歌名</label><input id="test-song" type="text" maxlength="80" placeholder="如 晴天 周杰伦"></div>
-        <div class="test-button"><button id="test-start" class="primary" type="button">▶ 生成试唱</button></div>
+        <div class="test-button"><button id="test-start" class="primary" type="button" disabled>▶ 生成试唱</button></div>
       </div>
       <p id="test-status" class="help"></p>
       <div id="test-player-area" hidden><audio id="test-player" controls></audio><a id="test-download" download="song-test.mp3">下载音频</a></div>

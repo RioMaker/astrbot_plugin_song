@@ -41,6 +41,9 @@ def test_group_ids_are_normalised_and_validated():
         {"replicate_model": "no-slash"},
         {"replicate_model_version": "abc"},
         {"replicate_api_token": "r8 x"},
+        {"generation_provider": []},
+        {"generation_provider": "other"},
+        {"flowbee_api_key": "sk x"},
     ],
 )
 def test_unknown_and_mistyped_fields_rejected(bad):
@@ -114,3 +117,17 @@ def test_token_from_env_and_never_public(monkeypatch):
     assert "replicate_api_token" not in public
     assert public["key_source"] == "config"
     assert "r8_cfg" not in repr(settings)
+
+
+def test_flowbee_uses_its_own_key_and_default_voice(monkeypatch):
+    monkeypatch.setenv("FLOWBEE_API_KEY", "sk_flowbee_env")
+    old = Settings.read({"replicate_api_token": "r8_saved"})
+    assert old.generation_provider == "replicate" and old.generation_key() == "r8_saved"
+
+    settings = Settings.read(
+        {"generation_provider": "flowbee", "flowbee_voice": " cirno "}
+    )
+    assert settings.generation_key() == "sk_flowbee_env"
+    assert settings.public()["flowbee_key_source"] == "environment"
+    assert settings.singing_voice() == "cirno"
+    assert settings.singing_voice("keine") == "keine"

@@ -6,9 +6,12 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
+FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
+FLOWBEE_VOICE_PLAZA = "https://voice-models.flowbee.top"
+GENERATION_PROVIDERS = {"flowbee": "FlowBee", "replicate": "Replicate"}
 VOICE_TEMPLATE = "voice"
 MAX_VOICES = 100
 VOLUME_MIN = -60
@@ -57,6 +60,9 @@ VOICE_FIELDS = tuple(Voice.__dataclass_fields__)
 class Settings:
     enabled: bool = True
     library_only: bool = False
+    generation_provider: str = "replicate"
+    flowbee_api_key: str = field(default="", repr=False)
+    flowbee_voice: str = ""
     replicate_api_token: str = field(default="", repr=False)
     replicate_model: str = DEFAULT_MODEL
     replicate_model_version: str = ""
@@ -94,17 +100,33 @@ class Settings:
     def token(self):
         return self.replicate_api_token or os.environ.get(TOKEN_ENV, "").strip()
 
+    def flowbee_key(self):
+        return self.flowbee_api_key or os.environ.get(FLOWBEE_KEY_ENV, "").strip()
+
+    def generation_key(self):
+        return (
+            self.flowbee_key()
+            if self.generation_provider == "flowbee"
+            else self.token()
+        )
+
+    @property
+    def generation_key_label(self):
+        if self.generation_provider == "flowbee":
+            return "FlowBee API Key"
+        return "Replicate API Token"
+
     def public(self):
         values = asdict(self)
-        values.pop("replicate_api_token")
-        values["key_configured"] = bool(self.token())
-        values["key_source"] = (
-            "config"
-            if self.replicate_api_token
-            else "environment"
-            if self.token()
-            else "none"
-        )
+        for field_name, prefix, configured_key in (
+            ("replicate_api_token", "key", self.token()),
+            ("flowbee_api_key", "flowbee_key", self.flowbee_key()),
+        ):
+            saved_key = values.pop(field_name)
+            values[f"{prefix}_configured"] = bool(configured_key)
+            values[f"{prefix}_source"] = (
+                "config" if saved_key else "environment" if configured_key else "none"
+            )
         return values
 
     def allows(self, group_id):
@@ -136,6 +158,11 @@ class Settings:
             iter(self.voice_list()), None
         )
 
+    def singing_voice(self, name=""):
+        if self.generation_provider == "flowbee":
+            return validate_flowbee_voice(name) or self.flowbee_voice
+        return self.resolve_voice(name)
+
 
 def _text(value, label, limit, required=False):
     if not isinstance(value, str):
@@ -153,6 +180,10 @@ def _https(value, label, required=False):
     if value and not re.match(r"https://[^\s/]+\.[^\s/]+/\S*$", value):
         raise SettingsError(f"{label} 必须是 https:// 开头的公开直链。")
     return value
+
+
+def validate_flowbee_voice(value):
+    return _text(value, "FlowBee 音色名", 40)
 
 
 def _number(value, label, minimum, maximum, integer=True):
@@ -269,11 +300,22 @@ def validate_patch(values, strict_voices=True):
             _number(result[key], key, minimum, maximum)
     if "pitch_mode" in result and result["pitch_mode"] not in PITCH_MODES:
         raise SettingsError("pitch_mode 的选项无效。")
-    if "replicate_api_token" in result:
-        token = _text(result["replicate_api_token"], "Replicate API Token", 256)
-        if token and not re.fullmatch(r"[\x21-\x7e]+", token):
-            raise SettingsError("Replicate API Token 不能包含空白或非英文字符。")
-        result["replicate_api_token"] = token
+    if "generation_provider" in result:
+        provider = _text(result["generation_provider"], "在线生成平台", 16, True)
+        if provider not in GENERATION_PROVIDERS:
+            raise SettingsError("在线生成平台必须选择 FlowBee 或 Replicate。")
+        result["generation_provider"] = provider
+    for key, label in (
+        ("replicate_api_token", "Replicate API Token"),
+        ("flowbee_api_key", "FlowBee API Key"),
+    ):
+        if key in result:
+            token = _text(result[key], label, 256)
+            if token and not re.fullmatch(r"[\x21-\x7e]+", token):
+                raise SettingsError(f"{label} 不能包含空白或非英文字符。")
+            result[key] = token
+    if "flowbee_voice" in result:
+        result["flowbee_voice"] = validate_flowbee_voice(result["flowbee_voice"])
     if "replicate_model" in result:
         model = _text(result["replicate_model"], "Replicate 模型", 170, True)
         if not _MODEL.fullmatch(model):

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+from unittest.mock import AsyncMock
 
 from conftest import TOKEN, Event, File, Plain, Record
 
@@ -92,7 +93,7 @@ async def test_odd_gain_values_do_not_crash(plugin):
         await drain(plugin.instance)
     seen = []
 
-    async def candidates(query, limit):
+    async def candidates(settings, query, limit):
         seen.append(limit)
         return []
 
@@ -166,6 +167,45 @@ async def test_save_rejects_bad_input_and_clears_token(plugin):
     assert saved["settings"]["key_configured"] is False
 
 
+async def test_switching_providers_preserves_and_hides_both_keys(plugin, monkeypatch):
+    monkeypatch.setenv("FLOWBEE_API_KEY", "environment-flowbee-key")
+    state = await plugin.route("state")()
+    assert state["settings"]["generation_provider"] == "replicate"
+    assert state["settings"]["flowbee_key_source"] == "environment"
+
+    plugin.request.payload = {
+        "revision": state["revision"],
+        "changes": {
+            "generation_provider": "flowbee",
+            "flowbee_api_key": "saved-flowbee-key",
+        },
+    }
+    state = await plugin.route("settings/save")()
+    assert state["settings"]["generation_provider"] == "flowbee"
+    assert state["settings"]["flowbee_key_source"] == "config"
+    assert "flowbee_api_key" not in state["settings"]
+    assert "saved-flowbee-key" not in json.dumps(state)
+    assert plugin.instance.settings().generation_key() == "saved-flowbee-key"
+
+    plugin.request.payload = {
+        "revision": state["revision"],
+        "changes": {"generation_provider": "replicate", "flowbee_api_key": ""},
+    }
+    state = await plugin.route("settings/save")()
+    assert plugin.instance.settings().generation_key() == TOKEN
+    assert plugin.instance.settings().flowbee_key() == "saved-flowbee-key"
+    assert state["settings"]["voices"][0]["name"] == "xue"
+
+    plugin.request.payload = {
+        "revision": state["revision"],
+        "changes": {},
+        "clear_flowbee_key": True,
+    }
+    state = await plugin.route("settings/save")()
+    assert state["settings"]["flowbee_key_source"] == "environment"
+    assert plugin.instance.settings().flowbee_key() == "environment-flowbee-key"
+
+
 async def test_saving_whole_song_mode_keeps_previous_clip_controls(plugin):
     plugin.config.update(clip_start=42, clip_duration=50)
     state = await plugin.route("state")()
@@ -215,6 +255,67 @@ async def add_stored(plugin, **fields):
 
 async def check_test_audio(path, *, expected_seconds=None):
     assert path.read_bytes() == b"ID3fake"
+
+
+async def test_flowbee_handles_chat_confirmation_and_dashboard_tests(
+    plugin, monkeypatch
+):
+    music = plugin.main.flowbee
+    patch = monkeypatch.setattr
+    singer = plugin.instance.singer
+    patch(singer, "sing", plugin.singer.Singer.sing.__get__(singer))
+    patch(singer, "session", AsyncMock(return_value=None))
+    patch(
+        singer.replicate,
+        "version",
+        AsyncMock(side_effect=AssertionError("用了 Replicate")),
+    )
+    patch(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    patch(plugin.main.media, "validate_mp3", check_test_audio)
+    patch(music, "_download", AsyncMock(return_value=b"ID3fake"))
+    render = AsyncMock(
+        return_value={"title": "晴天", "artist": "周杰伦", "duration_seconds": 25}
+    )
+    patch(music, "_wait_for_result", render)
+    choice = {"title": "晴天", "url": "https://music.163.com/song?id=123"}
+    search = AsyncMock(return_value=[choice])
+    patch(music, "search", search)
+
+    plugin.config.update(generation_provider="flowbee", voices=[])
+    event = Event("/点歌 晴天 周杰伦 | cirno 伴奏-6")
+    assert "FlowBee API Key" in (await collect(plugin.instance.command_sing(event)))[0]
+    render.assert_not_called()
+
+    plugin.config["flowbee_api_key"] = "fake-flowbee"
+    replies = await collect(plugin.instance.command_sing(event))
+    assert "FlowBee" in replies[0] and "cirno" in replies[0]
+    await drain(plugin.instance)
+    assert isinstance(event.sent[-1], Record)
+    _, headers, payload = render.await_args.args
+    assert headers["Authorization"] == "Bearer fake-flowbee"
+    assert (payload["song"], payload["voice"], payload["instrumental_volume"]) == (
+        "晴天 周杰伦",
+        "cirno",
+        -6,
+    )
+
+    candidates = json.loads(await plugin.instance.confirm_song_tool(event, "晴天"))
+    assert candidates["candidates"] == [choice]
+    search.assert_awaited_once_with(None, "fake-flowbee", "晴天", 3)
+    assert "已开始生成" in await plugin.instance.sing_song_tool(
+        event, choice["url"], "keine"
+    )
+    await drain(plugin.instance)
+    payload = render.await_args.args[-1]
+    assert payload["url"] == choice["url"] and payload["voice"] == "keine"
+
+    plugin.request.payload = {"song": "晴天"}
+    job = await plugin.route("test/start")()
+    assert job["provider"] == "FlowBee" and job["voice"] == "FlowBee 默认音色"
+    await drain(plugin.instance)
+    assert "voice" not in render.await_args.args[-1]
+    audio = await plugin.route("test/<job_id>/audio")(job_id=job["id"])
+    assert base64.b64decode(audio["audio_base64"]) == b"ID3fake"
 
 
 async def test_library_replays_the_import_without_an_online_token(plugin, monkeypatch):
@@ -297,22 +398,27 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     started = asyncio.Event()
     finish = asyncio.Event()
 
-    async def generate(session, key, payload, timeout):
-        received.append((key, payload, timeout))
+    async def wait_for_result(session, headers, payload):
+        received.append((headers, payload))
         started.set()
         await finish.wait()
-        return b"ID3fake"
+        return {}
 
     async def session():
         return None
 
     monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
     monkeypatch.setattr(plugin.instance.singer, "session", session)
-    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    monkeypatch.setattr(plugin.main.flowbee, "_wait_for_result", wait_for_result)
+    monkeypatch.setattr(
+        plugin.main.flowbee, "_download", AsyncMock(return_value=b"ID3fake")
+    )
     monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
-    plugin.config.update(library_only=True, clip_start=0, clip_duration=180)
-    plugin.request.payload = {"title": "晴天", "voice": "cirno", "netease_id": "123"}
+    plugin.config.update(
+        library_only=True, flowbee_voice="cirno", clip_start=0, clip_duration=180
+    )
+    plugin.request.payload = {"title": "晴天", "netease_id": "123"}
     assert (await plugin.route("library/generate")())["job"]["status"] == "running"
     await started.wait()
     assert (await plugin.route("library/generate")())["status"] == 409
@@ -323,6 +429,7 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     catalog = await plugin.route("library/list")()
     assert catalog["job"]["status"] == "succeeded"
     assert catalog["songs"] == [catalog["job"]["song"]]
+    assert catalog["songs"][0]["voice"] == "cirno"
     assert received[0][1]["model"] == "sing-song"
     assert received[0][1]["duration"] == 180
     assert received[0][1]["url"] == "https://music.163.com/song?id=123"
@@ -340,23 +447,21 @@ async def test_full_song_is_a_separate_version_and_sends_as_a_file(plugin, monke
     async def session():
         return None
 
-    async def full_payload(session, key, song, settings):
-        assert song.full_song and settings.full_song
-        return {
-            "model": "sing-song",
-            "url": "https://music.163.com/song?id=123",
-            "start": 0,
-            "duration": 241,
-        }, 240
+    async def full_source(session, key, song):
+        assert song.full_song
+        return "https://music.163.com/song?id=123", 240
 
-    async def generate(session, key, payload, timeout):
+    async def wait_for_result(session, headers, payload):
         assert payload["start"] == 0 and payload["duration"] == 241
-        return b"ID3fake"
+        return {}
 
     monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
     monkeypatch.setattr(plugin.instance.singer, "session", session)
-    monkeypatch.setattr(plugin.main.flowbee, "build_full_payload", full_payload)
-    monkeypatch.setattr(plugin.main.flowbee, "generate", generate)
+    monkeypatch.setattr(plugin.main.flowbee, "_full_source", full_source)
+    monkeypatch.setattr(plugin.main.flowbee, "_wait_for_result", wait_for_result)
+    monkeypatch.setattr(
+        plugin.main.flowbee, "_download", AsyncMock(return_value=b"ID3fake")
+    )
     monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(plugin.main.media, "validate_mp3", validate)
     clip = (await add_stored(plugin, netease_id="123"))["song"]

@@ -16,14 +16,28 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
     async def submit(request):
         methods.append(request.method)
         assert request.headers["Authorization"] == "Bearer fake-key"
-        assert await request.json() == {"model": "sing-song", "song": "晴天"}
+        body = await request.json()
+        assert (body["model"], body["song"], body["voice"]) == (
+            "sing-song",
+            "晴天",
+            "cirno",
+        )
+        assert body["instrumental_volume"] == -6
         return web.json_response({"id": "job_1", "status": "queued"})
 
     async def poll(request):
         methods.append(request.method)
         assert request.headers["Authorization"] == "Bearer fake-key"
         assert request.match_info["job"] == "job_1"
-        return web.json_response({"status": "succeeded", "audio_url": result_url})
+        return web.json_response(
+            {
+                "status": "succeeded",
+                "audio_url": result_url,
+                "title": "晴天",
+                "artist": "周杰伦",
+                "duration_seconds": 24,
+            }
+        )
 
     async def download(session, url):
         assert url == result_url
@@ -36,11 +50,16 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch):
         monkeypatch.setattr(flowbee, "JOBS_URL", str(server.make_url("/jobs")))
         monkeypatch.setattr(flowbee, "POLL_SECONDS", 0)
         monkeypatch.setattr(flowbee, "_download", download)
-        audio = await flowbee.generate(
-            session, "fake-key", {"model": "sing-song", "song": "晴天"}, 5
+        cover = await flowbee.generate(
+            session,
+            "fake-key",
+            flowbee.SongQuery("晴天", "cirno"),
+            Settings(),
+            {"instrumental_volume": -6},
         )
     assert methods == ["POST", "GET"]
-    assert audio == b"MP3"
+    assert cover.audio == b"MP3"
+    assert (cover.title, cover.artist, cover.seconds) == ("晴天", "周杰伦", 24)
 
 
 async def test_flowbee_reports_failure_without_resubmitting(monkeypatch):
@@ -56,7 +75,9 @@ async def test_flowbee_reports_failure_without_resubmitting(monkeypatch):
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         monkeypatch.setattr(flowbee, "JOBS_URL", str(server.make_url("/jobs")))
         with pytest.raises(flowbee.FlowBeeError, match="HTTP 503"):
-            await flowbee.generate(session, "fake-key", {"model": "sing-song"}, 5)
+            await flowbee.generate(
+                session, "fake-key", flowbee.SongQuery("晴天", ""), Settings()
+            )
     assert calls == 1
 
 
@@ -68,7 +89,8 @@ async def test_full_song_resolves_a_direct_recording_before_rendering(
         assert request.headers["Authorization"] == "Bearer fake-key"
         body = await request.json()
         assert body["model"] == "sing-search"
-        assert json.loads(body["messages"][0]["content"])["query"] == "晴天 周杰伦"
+        params = json.loads(body["messages"][0]["content"])
+        assert params["query"] == "晴天 周杰伦" and params["source"] == "netease"
         block = {
             "data": [
                 {"url": "https://music.163.com/song?id=1", "duration_seconds": seconds}

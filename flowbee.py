@@ -1,10 +1,10 @@
-"""Submit an explicitly requested preload to FlowBee and fetch its MP3."""
+"""Search for songs and render covers using the FlowBee singing gateway."""
 
 import asyncio
 import json
 import math
-import os
 import re
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -12,7 +12,6 @@ import aiohttp
 from . import netease
 from .library import MAX_STORED_AUDIO_BYTES
 
-KEY_ENV = "FLOWBEE_API_KEY"
 JOBS_URL = "https://flowbee.top/sing/v1/jobs"
 CHAT_URL = "https://flowbee.top/v1/chat/completions"
 POLL_SECONDS = 3
@@ -23,22 +22,40 @@ _AUDIO_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=15)
 
 
 class FlowBeeError(Exception):
-    """An error safe to present in the admin page."""
+    """An error safe to present in chat and the admin page."""
 
 
-def api_key():
-    return os.environ.get(KEY_ENV, "").strip()
+@dataclass(frozen=True)
+class SongQuery:
+    title: str
+    voice: str
+    artist: str = ""
+    netease_id: str | None = None
 
 
-def build_payload(song, settings):
+@dataclass(frozen=True)
+class RenderedSong:
+    audio: bytes | bytearray
+    title: str
+    artist: str
+    seconds: int
+    expected_seconds: int | float | None = None
+
+
+def build_payload(song, settings, mix=None):
+    mix = mix if settings.allow_user_mix and mix else {}
     payload = {
         "model": "sing-song",
         "start": settings.clip_start,
         "duration": settings.clip_duration,
         "pitch": settings.pitch,
         "pitch_mode": settings.pitch_mode,
-        "instrumental_volume": settings.instrumental_volume,
-        "backup_vocals_volume": settings.backup_vocals_volume,
+        "instrumental_volume": mix.get(
+            "instrumental_volume", settings.instrumental_volume
+        ),
+        "backup_vocals_volume": mix.get(
+            "backup_vocals_volume", settings.backup_vocals_volume
+        ),
     }
     if song.netease_id:
         payload["url"] = f"https://music.163.com/song?id={song.netease_id}"
@@ -61,7 +78,11 @@ async def _json_request(session, method, url, headers, **kwargs):
         if response.status in (401, 403):
             raise FlowBeeError("FlowBee API Key 无效或没有唱歌权限。")
         if response.status in (404, 405, 501) and url == JOBS_URL:
-            raise FlowBeeError("FlowBee 的预生成任务接口不可用，可上传已生成的 MP3。")
+            raise FlowBeeError("FlowBee 的唱歌任务接口暂不可用。")
+        if response.status == 400 and url == JOBS_URL:
+            detail = await response.content.read(4096)
+            if b"unknown voice" in detail.lower():
+                raise FlowBeeError("FlowBee 找不到该音色，请到音色广场核对音色名。")
         if not 200 <= response.status < 300:
             operation = "提交" if method == "POST" else "查询"
             raise FlowBeeError(f"FlowBee {operation}返回 HTTP {response.status}。")
@@ -72,6 +93,54 @@ async def _json_request(session, method, url, headers, **kwargs):
         if not isinstance(data, dict):
             raise FlowBeeError("FlowBee 返回了无法识别的数据。")
         return data
+
+
+async def search(session, token, query, limit=5):
+    params = {"query": query, "limit": limit, "source": "netease"}
+    try:
+        response = await _json_request(
+            session,
+            "POST",
+            CHAT_URL,
+            {"Authorization": f"Bearer {token}"},
+            json={
+                "model": "sing-search",
+                "stream": False,
+                "messages": [
+                    {"role": "user", "content": json.dumps(params, ensure_ascii=False)}
+                ],
+            },
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise FlowBeeError("连接 FlowBee 搜歌失败。") from exc
+    try:
+        content = response["choices"][0]["message"]["content"]
+        block = json.loads(content) if isinstance(content, str) else content
+        candidates = block["data"]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise FlowBeeError("FlowBee 未返回有效的歌曲候选。") from exc
+    if not isinstance(candidates, list):
+        raise FlowBeeError("FlowBee 未返回有效的歌曲候选。")
+    songs = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        url = candidate.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            continue
+        song_id = netease.song_id_from_url(url)
+        if not song_id:
+            continue
+        songs.append(
+            {
+                "id": song_id,
+                "url": f"https://music.163.com/song?id={song_id}",
+                "title": str(candidate.get("title") or ""),
+                "artist": str(candidate.get("artist") or ""),
+                "duration_seconds": candidate.get("duration_seconds"),
+            }
+        )
+    return songs[:limit]
 
 
 async def _full_source(session, token, song):
@@ -87,61 +156,31 @@ async def _full_source(session, token, song):
             if direct and trial is None and math.isfinite(total) and total > 0:
                 return f"https://music.163.com/song?id={exact_id}", total
 
-    search = {"query": " ".join(filter(None, (song.title, song.artist))), "limit": 5}
-    if exact_id:
-        search["source"] = "netease"
-    response = await _json_request(
-        session,
-        "POST",
-        CHAT_URL,
-        {"Authorization": f"Bearer {token}"},
-        json={
-            "model": "sing-search",
-            "stream": False,
-            "messages": [
-                {"role": "user", "content": json.dumps(search, ensure_ascii=False)}
-            ],
-        },
-    )
-    try:
-        content = response["choices"][0]["message"]["content"]
-        block = json.loads(content) if isinstance(content, str) else content
-        candidates = block["data"]
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise FlowBeeError("FlowBee 未返回歌曲候选，无法确认原曲时长。") from exc
-    for candidate in candidates if isinstance(candidates, list) else []:
-        if not isinstance(candidate, dict):
-            continue
-        url = candidate.get("url")
-        if not isinstance(url, str) or not url.startswith("https://"):
-            continue
-        if exact_id and netease.song_id_from_url(url) != exact_id:
+    query = " ".join(filter(None, (song.title, song.artist)))
+    for candidate in await search(session, token, query):
+        if exact_id and candidate["id"] != exact_id:
             continue
         seconds = candidate.get("duration_seconds")
         if type(seconds) in (int, float) and 0 < seconds < float("inf"):
-            return url, seconds
-        break
+            return candidate["url"], seconds
     raise FlowBeeError("无法确认这首歌的原曲时长，请核对歌名、原唱或网易云链接。")
 
 
-async def build_full_payload(session, token, song, settings):
-    try:
-        url, seconds = await _full_source(session, token, song)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        raise FlowBeeError("连接 FlowBee 搜歌失败，未提交整首生成任务。") from exc
+async def build_full_payload(session, token, song, settings, mix=None):
+    url, seconds = await _full_source(session, token, song)
     if seconds > MAX_SONG_SECONDS:
         raise FlowBeeError(
             "该原曲超过 FlowBee 的 10 分钟上限，请改为生成片段或上传完整 MP3。"
         )
     # The gateway rounds candidate lengths down to seconds. Request the last fraction too.
     duration = max(5, min(MAX_SONG_SECONDS, int(seconds) + 1))
-    payload = build_payload(song, settings)
+    payload = build_payload(song, settings, mix)
     payload.pop("song", None)
     payload.update(url=url, start=0, duration=duration)
     return payload, seconds
 
 
-async def _wait_for_audio(session, headers, payload):
+async def _wait_for_result(session, headers, payload):
     job = await _json_request(session, "POST", JOBS_URL, headers, json=payload)
     job_id = job.get("id")
     if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
@@ -149,7 +188,7 @@ async def _wait_for_audio(session, headers, payload):
     while True:
         status = job.get("status")
         if status == "succeeded":
-            return job.get("audio_url")
+            return job
         if status in ("failed", "canceled", "cancelled", "expired"):
             raise FlowBeeError(f"FlowBee 生成未完成，可在 FlowBee 查看任务 {job_id}。")
         await asyncio.sleep(POLL_SECONDS)
@@ -175,20 +214,37 @@ async def _download(session, url):
         async for chunk in response.content.iter_chunked(65536):
             audio.extend(chunk)
             if len(audio) > MAX_STORED_AUDIO_BYTES:
-                raise FlowBeeError("FlowBee 生成的 MP3 超过歌库的 50 MiB 容量限制。")
+                raise FlowBeeError("FlowBee 生成的 MP3 超过 50 MiB 容量限制。")
     if not audio:
         raise FlowBeeError("FlowBee 生成的 MP3 为空。")
     return audio
 
 
-async def generate(session, token, payload, timeout):
+async def generate(session, token, song, settings, mix=None):
+    if settings.full_song:
+        payload, expected_seconds = await build_full_payload(
+            session, token, song, settings, mix
+        )
+    else:
+        payload, expected_seconds = build_payload(song, settings, mix), None
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        url = await asyncio.wait_for(
-            _wait_for_audio(session, headers, payload), timeout
+        result = await asyncio.wait_for(
+            _wait_for_result(session, headers, payload),
+            settings.prediction_timeout_seconds,
         )
-        return await _download(session, url)
+        audio = await _download(session, result.get("audio_url"))
     except asyncio.TimeoutError as exc:
         raise FlowBeeError("等待 FlowBee 超时，请先在 FlowBee 确认任务结果。") from exc
     except aiohttp.ClientError as exc:
         raise FlowBeeError("与 FlowBee 的连接中断，请先确认任务状态。") from exc
+    seconds = result.get("duration_seconds")
+    return RenderedSong(
+        audio=audio,
+        title=str(result.get("title") or song.title),
+        artist=str(result.get("artist") or song.artist),
+        seconds=seconds
+        if type(seconds) is int and seconds > 0
+        else payload["duration"],
+        expected_seconds=expected_seconds,
+    )
