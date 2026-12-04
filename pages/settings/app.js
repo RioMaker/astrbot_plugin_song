@@ -132,6 +132,16 @@ function findFlowbeeVoice(name, entries) {
 function flowbeeVoiceLabel(voice) {
   return voice.label ? `${voice.label}（${voice.name}）` : voice.name;
 }
+function flowbeeGenerationOptions(settings, platformDefault = false) {
+  const entries = settings.flowbee_voice_ranges || [];
+  const defaultName = platformDefault ? "" : settings.flowbee_voice;
+  const defaultLabel = findFlowbeeVoice(defaultName, entries)?.label || defaultName;
+  return [
+    new Option(defaultLabel ? `默认音色（${defaultLabel}）` : "FlowBee 平台默认音色", ""),
+    ...entries.filter((voice) => voice.enabled)
+      .map((voice) => new Option(flowbeeVoiceLabel(voice), FLOWBEE_VOICE_PREFIX + voice.name)),
+  ];
+}
 function pitchModeHelp(prefix, low, high) {
   const automatic = $(prefix + "pitch-strategy").value === "auto";
   $(prefix + "pitch-label").textContent = automatic ? "回退移调（半音）" : "手动移调（半音）";
@@ -590,6 +600,7 @@ function render(next) {
   closeFlowbeeEditor();
   renderLibrary(s.default_voice);
   renderFlowbeeLibrary(s.flowbee_voice);
+  renderStoredFlowbeeChoices(s);
   renderUsage(state.usage);
   renderConnection();
   renderWarnings();
@@ -979,11 +990,18 @@ function readAudioBase64(file) {
   });
 }
 
+function renderStoredFlowbeeChoices(settings) {
+  const choice = $("stored-flowbee-choice");
+  const selected = choice.value;
+  const options = flowbeeGenerationOptions(settings);
+  choice.replaceChildren(...options);
+  if (options.some((option) => option.value === selected)) choice.value = selected;
+}
+
 function storedFields() {
   return {
     title: $("stored-title").value.trim(),
     artist: $("stored-artist").value.trim(),
-    voice: $("stored-voice").value.trim(),
     netease_id: $("stored-source").value.trim(),
   };
 }
@@ -1134,6 +1152,7 @@ $("stored-form").addEventListener("submit", async (event) => {
   try {
     const result = await bridge.apiPost("library/import", {
       ...fields,
+      voice: $("stored-voice").value.trim(),
       full_song: $("stored-scope").value === "full",
       audio_base64: await readAudioBase64(file),
     });
@@ -1273,18 +1292,11 @@ function openVersionDialog(fields, source = null, replacing = false) {
   const flowbeeVoice = source?.provider === "replicate" ? "" : inputVoice;
   versionDraft.platformVoice = source?.provider === "flowbee" && !source.voice && Boolean(source.online || source.parameters);
   const choice = $("version-flowbee-choice");
-  const entries = settings.flowbee_voice_ranges || [];
-  const defaultName = versionDraft.platformVoice ? "" : settings.flowbee_voice;
-  const defaultVoiceEntry = findFlowbeeVoice(defaultName, entries);
-  const defaultLabel = defaultVoiceEntry?.label || defaultName;
-  choice.replaceChildren(new Option(defaultLabel ? `默认音色（${defaultLabel}）` : "FlowBee 平台默认音色", ""));
-  for (const voice of entries) {
-    if (voice.enabled) choice.add(new Option(flowbeeVoiceLabel(voice), FLOWBEE_VOICE_PREFIX + voice.name));
-  }
-  choice.add(new Option("手动输入完整音色名", CUSTOM_FLOWBEE_VOICE));
+  const options = flowbeeGenerationOptions(settings, versionDraft.platformVoice);
+  choice.replaceChildren(...options, new Option("手动输入完整音色名", CUSTOM_FLOWBEE_VOICE));
   const savedVoiceValue = FLOWBEE_VOICE_PREFIX + flowbeeVoice;
   if (flowbeeVoice) {
-    choice.value = entries.some((voice) => voice.enabled && voice.name === flowbeeVoice)
+    choice.value = options.some((option) => option.value === savedVoiceValue)
       ? savedVoiceValue : CUSTOM_FLOWBEE_VOICE;
   }
   $("version-flowbee-voice").value = flowbeeVoice;
@@ -1311,7 +1323,8 @@ $("stored-generate").addEventListener("click", () => {
     storedStatus("请填写歌名。", true);
     return;
   }
-  openVersionDialog(fields);
+  const voice = $("stored-flowbee-choice").value.slice(FLOWBEE_VOICE_PREFIX.length);
+  openVersionDialog({ ...fields, voice });
 });
 $("version-provider").addEventListener("change", renderVersionFields);
 $("version-scope").addEventListener("change", renderVersionFields);

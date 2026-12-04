@@ -111,7 +111,7 @@
                 <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
                 <p id="flowbee-provider-help" class="help" hidden>保存设置后，在线点歌将使用 FlowBee。</p>
                 <div id="online-flowbee-voice-field">
-                  <label class="label" for="online-flowbee-voice">在线生成音色</label>
+                  <label class="label" for="online-flowbee-voice">在线点歌默认音色</label>
                   <select id="online-flowbee-voice" aria-describedby="online-flowbee-voice-help"></select>
                   <p id="online-flowbee-voice-help" class="help"><a href="#settings-voices">管理默认音色和擅长音域</a></p>
                 </div>
@@ -347,13 +347,14 @@
         <details class="stored-add">
           <summary>添加歌曲</summary>
           <form id="stored-form">
-            <div class="grid three">
+            <div class="grid four">
               <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
               <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
-              <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
+              <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
+              <div><label class="label" for="stored-flowbee-choice">本次生成音色</label><select id="stored-flowbee-choice"></select></div>
             </div>
             <div class="grid stored-fields">
-              <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
+              <div><label class="label" for="stored-voice">上传成品音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
               <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
               <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
             </div>

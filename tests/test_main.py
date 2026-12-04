@@ -714,15 +714,21 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_generation(
     assert base64.b64decode(audio["audio_base64"]) == b"ID3fake"
 
     alternate = f"{LONG_FLOWBEE_VOICE}-2"
+    plugin.config.update(
+        flowbee_voice=LONG_FLOWBEE_VOICE,
+        flowbee_voice_ranges=[{"name": LONG_FLOWBEE_VOICE}, {"name": alternate}],
+    )
     plugin.request.payload = {"reference": job["reference"], "voice": alternate}
     assert (await plugin.route("library/generate")())["job"]["status"] == "running"
     await drain(plugin.instance)
     assert render.await_args.args[-1]["voice"] == alternate
+    assert plugin.config["flowbee_voice"] == LONG_FLOWBEE_VOICE
 
     render.return_value = {}
     no_title = Event("/点歌 晴天 音色示例")
     await collect(plugin.instance.command_sing(no_title))
     await drain(plugin.instance)
+    assert render.await_args.args[-1]["voice"] == LONG_FLOWBEE_VOICE
     assert "点播歌曲" in no_title.sent[0].text and "音色" not in no_title.sent[0].text
 
 
