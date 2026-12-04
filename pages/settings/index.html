@@ -110,7 +110,11 @@
                 <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
                 <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
                 <p id="flowbee-provider-help" class="help" hidden>保存设置后，在线点歌将使用 FlowBee。</p>
-                <p class="help"><a href="#settings-voices">管理默认音色和擅长音域</a></p>
+                <div id="online-flowbee-voice-field">
+                  <label class="label" for="online-flowbee-voice">在线生成音色</label>
+                  <select id="online-flowbee-voice" aria-describedby="online-flowbee-voice-help"></select>
+                  <p id="online-flowbee-voice-help" class="help"><a href="#settings-voices">管理默认音色和擅长音域</a></p>
+                </div>
               </div>
               <div id="replicate-fields" class="setting-block" hidden>
                 <h3>Replicate</h3>

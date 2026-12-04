@@ -266,19 +266,26 @@ function renderLibrary(selectedDefault) {
   renderOnlinePitchHelp();
 }
 
-function renderFlowbeeLibrary(selectedDefault) {
-  const select = $("flowbee-voice");
-  select.replaceChildren(new Option("使用 FlowBee 平台默认音色", ""));
-  const defaultVoice = findFlowbeeVoice(selectedDefault, flowbeeVoices);
-  if (selectedDefault && !defaultVoice) {
-    select.add(new Option(`${selectedDefault}（原有默认音色）`, selectedDefault));
-  }
-  for (const voice of flowbeeVoices) {
-    if (voice.enabled) select.add(new Option(flowbeeVoiceLabel(voice), voice.name));
-  }
-  select.value = defaultVoice ? (defaultVoice.enabled ? defaultVoice.name : "") : selectedDefault;
+function selectFlowbeeDefault(name) {
+  $("flowbee-voice").value = name;
+  $("online-flowbee-voice").value = name;
   renderFlowbeeVoices();
   renderOnlinePitchHelp();
+}
+
+function renderFlowbeeLibrary(selectedDefault) {
+  const options = [["使用 FlowBee 平台默认音色", ""]];
+  const defaultVoice = findFlowbeeVoice(selectedDefault, flowbeeVoices);
+  if (selectedDefault && !defaultVoice) {
+    options.push([`${selectedDefault}（原有默认音色）`, selectedDefault]);
+  }
+  for (const voice of flowbeeVoices) {
+    if (voice.enabled) options.push([flowbeeVoiceLabel(voice), voice.name]);
+  }
+  for (const id of ["flowbee-voice", "online-flowbee-voice"]) {
+    $(id).replaceChildren(...options.map(([label, name]) => new Option(label, name)));
+  }
+  selectFlowbeeDefault(defaultVoice ? (defaultVoice.enabled ? defaultVoice.name : "") : selectedDefault);
 }
 
 function renderFlowbeeVoices() {
@@ -299,10 +306,8 @@ function renderFlowbeeVoices() {
     if (details.length) card.append(el("p", "voice-meta", details.join(" · ")));
     const actions = el("div", "voice-actions");
     const makeDefault = button("设为默认", () => {
-      select.value = voice.name;
       markDirty();
-      renderFlowbeeVoices();
-      renderOnlinePitchHelp();
+      selectFlowbeeDefault(voice.name);
     });
     makeDefault.disabled = isDefault || !voice.enabled;
     actions.append(
@@ -493,6 +498,7 @@ function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
   $("online-provider-field").hidden = !SHOW_REPLICATE;
   $("provider-help").hidden = !SHOW_REPLICATE;
+  $("online-flowbee-voice-field").hidden = !useFlowBee;
   $("replicate-fields").hidden = useFlowBee;
   $("model").disabled = useFlowBee;
   $("flowbee-library").hidden = !useFlowBee;
@@ -696,10 +702,10 @@ $("settings-form").addEventListener("input", (event) => {
   markDirty();
   if (event.target.id === "groups") renderGroupWhitelist();
   if (event.target.id === "default-voice") renderVoices();
-  if (event.target.id === "flowbee-voice") renderFlowbeeVoices();
+  if (["flowbee-voice", "online-flowbee-voice"].includes(event.target.id)) selectFlowbeeDefault(event.target.value);
   if (event.target.id === "singing-range") renderSingingRange();
   if (event.target.id === "generation-provider") renderProviderFields();
-  if (["pitch-strategy", "flowbee-voice", "generation-provider", "default-voice"].includes(event.target.id)) renderOnlinePitchHelp();
+  if (["pitch-strategy", "generation-provider", "default-voice"].includes(event.target.id)) renderOnlinePitchHelp();
 });
 $("flowbee-voice-add").addEventListener("click", () => openFlowbeeEditor());
 $("flowbee-voice-search").addEventListener("input", renderFlowbeeVoices);
