@@ -20,6 +20,25 @@
   "generation_provider": {"type": "string", "description": "在线生成平台", "default": "replicate", "options": ["flowbee", "replicate"], "hint": "用于歌库未命中时的在线翻唱。生成歌库版本时可单独选平台。"},
   "flowbee_api_key": {"type": "string", "description": "FlowBee API Key", "secret": true, "default": "", "hint": "从 https://flowbee.top 获取，用于 FlowBee 在线翻唱和歌库预生成。留空时读取 AstrBot 进程的 FLOWBEE_API_KEY 环境变量。"},
   "flowbee_voice": {"type": "string", "description": "FlowBee 默认音色名", "default": "", "hint": "从 https://voice-models.flowbee.top 复制完整音色名。FlowBee 在线翻唱与歌库预生成共用，留空使用 FlowBee 平台默认音色。"},
+  "flowbee_voice_ranges": {
+    "type": "template_list",
+    "description": "FlowBee 音色擅长音域",
+    "hint": "按音色广场的完整音色名匹配。音名带八度，例如 F3 到 D5。Misaki 的初始音域可按试听调整。",
+    "templates": {
+      "voice_range": {
+        "name": "音色音域",
+        "display_item": "name",
+        "items": {
+          "name": {"type": "string", "description": "FlowBee 完整音色名", "default": ""},
+          "vocal_low": {"type": "string", "description": "最低音", "default": ""},
+          "vocal_high": {"type": "string", "description": "最高音", "default": ""}
+        }
+      }
+    },
+    "default": [
+      {"__template_key": "voice_range", "name": "misaki-suzuhara-angelic-layer-500epochs-japanese", "vocal_low": "F3", "vocal_high": "D5"}
+    ]
+  },
   "replicate_api_token": {"type": "string", "description": "Replicate API Token", "secret": true, "default": "", "hint": "r8_ 开头。留空时读取 AstrBot 进程的 REPLICATE_API_TOKEN 环境变量。"},
   "replicate_model": {"type": "string", "description": "Replicate 模型", "default": "zsxkib/realistic-voice-cloning", "hint": "owner/name 形式，需兼容 AICoverGen 的输入参数。"},
   "replicate_model_version": {"type": "string", "description": "固定模型版本（可选）", "default": "", "hint": "64 位版本号；留空使用模型最新版本。"},
@@ -42,6 +61,8 @@
           "description": {"type": "string", "description": "简介", "default": ""},
           "preview_url": {"type": "string", "description": "试听音频直链（可选）", "default": ""},
           "pitch": {"type": "int", "description": "该音色额外升降调（半音）", "default": 0, "hint": "-24 到 +24。"},
+          "vocal_low": {"type": "string", "description": "擅长的最低音", "default": "", "hint": "自动移调使用，例如 F3。与最高音一起填写。"},
+          "vocal_high": {"type": "string", "description": "擅长的最高音", "default": "", "hint": "自动移调使用，例如 D5。"},
           "index_rate": {"type": "float", "description": "index_rate（0～1）", "default": 0.75},
           "protect": {"type": "float", "description": "protect（0～0.5）", "default": 0.33},
           "enabled": {"type": "bool", "description": "启用", "default": true}
@@ -53,7 +74,8 @@
   "full_song": {"type": "bool", "description": "在线生成优先整首", "default": false, "hint": "开启后整首额度用完会改为生成片段。生成歌库版本时可单独选择整首或片段。"},
   "clip_start": {"type": "int", "description": "片段开始时间（秒）", "default": 60, "hint": "0～3600。也用于整首额度用完后的片段生成。"},
   "clip_duration": {"type": "int", "description": "片段时长（秒）", "default": 25, "hint": "5～300。也用于整首额度用完后的片段生成。"},
-  "pitch_semitones": {"type": "int", "description": "全局升降调（半音）", "default": null, "obvious_hint": true, "hint": "-24 到 +24，负数降调，正数升调，0 不调整。"},
+  "auto_pitch": {"type": "bool", "description": "在线生成使用自动移调", "default": false, "obvious_hint": true, "hint": "生成前按原唱和音色擅长音域选择半音数。分析失败时使用手动设置。"},
+  "pitch_semitones": {"type": "int", "description": "手动或回退移调（半音）", "default": null, "obvious_hint": true, "hint": "-24 到 +24，负数降调，正数升调，0 不调整。"},
   "pitch": {"type": "int", "description": "旧版升降调", "default": 0, "invisible": true},
   "pitch_mode": {"type": "string", "description": "旧版跨性别变调", "default": "no-change", "invisible": true},
   "instrumental_volume": {"type": "int", "description": "默认伴奏音量（dB）", "default": -60, "hint": "-60 为静音（纯人声），0 为原始音量，最大 12。"},

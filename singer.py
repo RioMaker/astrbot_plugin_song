@@ -10,8 +10,9 @@ from pathlib import Path
 import aiohttp
 
 from . import flowbee, media, netease
+from .pitch import PitchAnalyzer, PitchError, PitchResult, manual_shift
 from .replicate_api import Replicate, ReplicateError, ascii_url
-from .settings import PITCH_MAX, PITCH_MIN, PITCH_OFFSETS, VOLUME_MAX, VOLUME_MIN
+from .settings import VOLUME_MAX, VOLUME_MIN
 from .voice_files import VoiceFiles
 
 OUTPUT_TTL_SECONDS = 6 * 3600
@@ -31,6 +32,7 @@ class Cover:
     preview_only: bool
     title_from_query: bool = False
     netease_id: str = ""
+    pitch_result: PitchResult | None = None
 
 
 def _clamp(value, minimum, maximum):
@@ -40,7 +42,6 @@ def _clamp(value, minimum, maximum):
 def build_payload(settings, voice, song_url, mix=None):
     """Build AICoverGen input with the total semitone shift."""
     mix = mix if settings.allow_user_mix and mix else {}
-    pitch = settings.pitch + voice.pitch + PITCH_OFFSETS.get(settings.pitch_mode, 0)
     instrumental = mix.get("instrumental_volume", settings.instrumental_volume)
     backup = mix.get("backup_vocals_volume", settings.backup_vocals_volume)
     return {
@@ -48,7 +49,7 @@ def build_payload(settings, voice, song_url, mix=None):
         "rvc_model": "CUSTOM",
         "custom_rvc_model_download_url": ascii_url(voice.model_url),
         "pitch_change": "no-change",
-        "pitch_change_all": _clamp(pitch, PITCH_MIN, PITCH_MAX),
+        "pitch_change_all": manual_shift(settings, voice.pitch),
         "index_rate": float(voice.index_rate),
         "filter_radius": 3,
         "rms_mix_rate": 0.25,
@@ -67,6 +68,7 @@ def build_payload(settings, voice, song_url, mix=None):
 
 class Singer:
     def __init__(self, data_dir: Path):
+        self.pitch_analyzer = PitchAnalyzer(data_dir / "pitch")
         self.work_dir = data_dir / "work"
         self.output_dir = data_dir / "output"
         self.voice_files = VoiceFiles(data_dir / "voices")
@@ -166,7 +168,9 @@ class Singer:
         )
         if not media.ffmpeg_path():
             raise media.MediaError("服务器未安装 ffmpeg，无法校验生成的 MP3。")
-        result = await flowbee.generate(session, key, song, settings, mix)
+        result = await flowbee.generate(
+            session, key, song, settings, mix, analyzer=self.pitch_analyzer
+        )
         target.write_bytes(result.audio)
         await media.validate_mp3(target, expected_seconds=result.expected_seconds)
         return Cover(
@@ -178,6 +182,7 @@ class Singer:
             preview_only=False,
             title_from_query=result.title_from_query,
             netease_id=result.netease_id,
+            pitch_result=result.pitch_result,
         )
 
     async def _sing_replicate(
@@ -208,6 +213,21 @@ class Singer:
             else:
                 await media.trim(source, clip, pick.start, pick.duration)
                 model_input = clip
+            pitch_result = PitchResult(manual_shift(settings, voice.pitch))
+            if settings.auto_pitch:
+                try:
+                    if not (voice.vocal_low and voice.vocal_high):
+                        raise PitchError("该 Replicate 音色没有配置擅长音域")
+                    pitch_result = await self.pitch_analyzer.analyze(
+                        session,
+                        model_input,
+                        (voice.vocal_low, voice.vocal_high),
+                        start=0,
+                        duration=pick.duration,
+                        expected=pick.duration,
+                    )
+                except PitchError as exc:
+                    pitch_result = pitch_result.fallback(str(exc))
             version = await self.replicate.version(
                 token, settings.replicate_model, settings.replicate_model_version
             )
@@ -215,10 +235,12 @@ class Singer:
             if voice_archive is not None:
                 model_url = await self.replicate.upload(token, voice_archive)
                 voice = replace(voice, model_url=model_url)
+            payload = build_payload(settings, voice, song_url, mix)
+            payload["pitch_change_all"] = pitch_result.semitones
             output_url = await self.replicate.predict(
                 token,
                 version,
-                build_payload(settings, voice, song_url, mix),
+                payload,
                 settings.prediction_timeout_seconds,
             )
             await self.replicate.download(output_url, target)
@@ -238,6 +260,7 @@ class Singer:
             preview_only=pick.preview_only,
             title_from_query=bool(netease.song_id_from_url(query)),
             netease_id=pick.song.id,
+            pitch_result=pitch_result,
         )
 
     async def close(self):

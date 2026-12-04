@@ -19,6 +19,7 @@ from time import time_ns
 
 from . import media
 from .netease import song_id_from_url
+from .pitch import PitchResult
 from .settings import (
     FLOWBEE_VOICE_MAX_LENGTH,
     VOLUME_MAX,
@@ -39,6 +40,7 @@ VERSION_PARAMETERS = (
     "clip_duration",
     "pitch",
     "pitch_mode",
+    "auto_pitch",
     "instrumental_volume",
     "backup_vocals_volume",
 )
@@ -96,6 +98,8 @@ def version_parameters(settings, mix=None):
     if settings.generation_provider == "replicate":
         keys += _MODEL_PARAMETERS
     parameters = {key: getattr(settings, key) for key in keys}
+    if not settings.auto_pitch:
+        parameters.pop("auto_pitch")
     if settings.allow_user_mix and mix:
         parameters.update(mix)
     return parameters
@@ -158,6 +162,7 @@ class StoredSong:
     remark: str = ""
     recording_group: str = ""
     aliases: tuple[str, ...] = ()
+    pitch_result: PitchResult | None = None
 
     @property
     def recording_key(self):
@@ -266,6 +271,13 @@ class StoredSong:
             "parameters": self.parameters,
             "mix": self.mix(),
             "voice_name": self.replicate_voice.name if self.replicate_voice else "",
+            "voice_range": (
+                [self.replicate_voice.vocal_low, self.replicate_voice.vocal_high]
+                if self.replicate_voice
+                else []
+            ),
+            "pitch_result": asdict(self.pitch_result) if self.pitch_result else None,
+            "pitch_label": self.pitch_result.label() if self.pitch_result else "",
         }
 
 
@@ -480,6 +492,8 @@ class SongLibrary:
                             if key in VERSION_PARAMETERS + _MODEL_PARAMETERS
                         }
                     )
+                    if parameters.get("auto_pitch") is False:
+                        parameters.pop("auto_pitch")
                 else:
                     parameters = None
                 origin = data.get("origin")
@@ -506,6 +520,9 @@ class SongLibrary:
                         title_from_query=data.get("title_from_query") is True,
                         version_name=_version_name(data.get("version_name", "")),
                         parameters=parameters,
+                        pitch_result=PitchResult.from_metadata(
+                            data.get("pitch_result")
+                        ),
                         replicate_voice=Voice(
                             **{
                                 key: value
@@ -932,6 +949,7 @@ class SongLibrary:
             title_from_query=cover.title_from_query,
             parameters=version_parameters(settings, mix),
             replicate_voice=replicate_voice,
+            pitch_result=cover.pitch_result,
             **fields,
         )
 
@@ -1027,6 +1045,8 @@ class SongLibrary:
         fields["audio"] = song.path.name
         if song.replicate_voice:
             fields["replicate_voice"] = asdict(song.replicate_voice)
+        if song.pitch_result:
+            fields["pitch_result"] = asdict(song.pitch_result)
         (stage / "track.json").write_text(
             json.dumps(fields, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",

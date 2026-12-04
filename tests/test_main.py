@@ -1426,7 +1426,7 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
     finish = asyncio.Event()
     new_audio = b"ID3replacement"
 
-    async def generate(session, key, track, settings):
+    async def generate(session, key, track, settings, *, analyzer=None):
         started.set()
         await finish.wait()
         assert (track.netease_id, track.voice) == ("123", "冰精")
@@ -1492,7 +1492,7 @@ async def test_library_regeneration_keeps_old_audio_if_new_mp3_is_invalid(
         if path.read_bytes() != b"ID3fake":
             raise plugin.main.media.MediaError("无法读取该 MP3")
 
-    async def generate(session, key, track, settings):
+    async def generate(session, key, track, settings, *, analyzer=None):
         assert track.voice == "默认音色" and not settings.full_song
         return plugin.main.flowbee.RenderedSong(b"invalid", track.title, "", 25)
 
@@ -1523,7 +1523,7 @@ async def test_library_generations_overlap_and_release_the_failed_slot(
     releases = {song_id: asyncio.Event() for song_id in (first_id, second_id, third_id)}
     started = asyncio.Queue()
 
-    async def generate(session, key, track, settings):
+    async def generate(session, key, track, settings, *, analyzer=None):
         song_id = track.netease_id
         await started.put((song_id, settings.pitch, asyncio.current_task()))
         await releases[song_id].wait()

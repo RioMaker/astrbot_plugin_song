@@ -7,12 +7,14 @@ from string import Formatter
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
 FLOWBEE_VOICE_PLAZA = "https://voice-models.flowbee.top"
 FLOWBEE_VOICE_MAX_LENGTH = 128
+FLOWBEE_RANGE_TEMPLATE = "voice_range"
+MISAKI_VOICE = "misaki-suzuhara-angelic-layer-500epochs-japanese"
 GENERATION_PROVIDERS = {"flowbee": "FlowBee", "replicate": "Replicate"}
 VOICE_TEMPLATE = "voice"
 MAX_VOICES = 100
@@ -36,6 +38,20 @@ _TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
 _SINGING_WINDOW = re.compile(rf"({_TIME})\s*[-－–—]\s*({_TIME}|24:00)")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _VOICE_WORD = re.compile(r"音\s*色|声\s*线|\bvoices?\b", re.IGNORECASE)
+_NOTE = re.compile(r"([A-G])([#b]?)([0-8])", re.IGNORECASE)
+_NATURAL_NOTES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+
+def default_flowbee_voice_ranges():
+    return [
+        {
+            "__template_key": FLOWBEE_RANGE_TEMPLATE,
+            "name": MISAKI_VOICE,
+            "vocal_low": "F3",
+            "vocal_high": "D5",
+        }
+    ]
 
 
 class SettingsError(ValueError):
@@ -57,6 +73,8 @@ class Voice:
     protect: float = 0.33
     enabled: bool = True
     local_model_id: str = ""
+    vocal_low: str = ""
+    vocal_high: str = ""
 
     def public(self):
         return {"__template_key": VOICE_TEMPLATE, **asdict(self)}
@@ -74,6 +92,9 @@ class Settings:
     generation_provider: str = "replicate"
     flowbee_api_key: str = field(default="", repr=False)
     flowbee_voice: str = ""
+    flowbee_voice_ranges: list[dict] = field(
+        default_factory=default_flowbee_voice_ranges
+    )
     replicate_api_token: str = field(default="", repr=False)
     replicate_model: str = DEFAULT_MODEL
     replicate_model_version: str = ""
@@ -101,6 +122,7 @@ class Settings:
     clip_duration: int = 25
     pitch: int = 0
     pitch_mode: str = "no-change"
+    auto_pitch: bool = False
     instrumental_volume: int = VOLUME_MIN
     backup_vocals_volume: int = VOLUME_MIN
     allow_user_mix: bool = True
@@ -208,6 +230,13 @@ class Settings:
             return validate_flowbee_voice(name) or self.flowbee_voice
         return self.resolve_voice(name)
 
+    def flowbee_vocal_range(self, name):
+        wanted = (name or "").strip().casefold()
+        for entry in self.flowbee_voice_ranges:
+            if entry["name"].casefold() == wanted:
+                return entry["vocal_low"], entry["vocal_high"]
+        return "", ""
+
 
 def _text(value, label, limit, required=False, *, multiline=False):
     if not isinstance(value, str):
@@ -247,6 +276,73 @@ def _https(value, label, required=False):
 
 def validate_flowbee_voice(value):
     return _text(value, "FlowBee 音色名", FLOWBEE_VOICE_MAX_LENGTH)
+
+
+def note_number(note):
+    note = note.replace("♯", "#").replace("♭", "b")
+    match = _NOTE.fullmatch(note)
+    if match:
+        name, accidental, octave = match.groups()
+        number = (
+            12 * (int(octave) + 1)
+            + _NATURAL_NOTES[name.upper()]
+            + {"#": 1, "b": -1}.get(accidental.lower(), 0)
+        )
+        if 21 <= number <= 108:
+            return number
+    raise SettingsError("音名应在 A0～C8 之间，例如 G3、F#4 或 D5。")
+
+
+def _vocal_range(low, high, *, optional=False):
+    low = _text(low, "最低音", 8)
+    high = _text(high, "最高音", 8)
+    if optional and not (low or high):
+        return "", ""
+    if not low or not high:
+        raise SettingsError("请同时填写音色擅长的最低音和最高音。")
+    lower, upper = note_number(low), note_number(high)
+    if lower >= upper:
+        raise SettingsError("音色的最高音须高于最低音。")
+    return (
+        _NOTE_NAMES[lower % 12] + str(lower // 12 - 1),
+        _NOTE_NAMES[upper % 12] + str(upper // 12 - 1),
+    )
+
+
+def _flowbee_voice_ranges(items, strict):
+    if not isinstance(items, list) or len(items) > MAX_VOICES:
+        raise SettingsError(f"FlowBee 音域最多配置 {MAX_VOICES} 个音色。")
+    result, seen = [], set()
+    for entry in items:
+        try:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("__template_key", FLOWBEE_RANGE_TEMPLATE)
+                != FLOWBEE_RANGE_TEMPLATE
+            ):
+                raise SettingsError("FlowBee 音域条目格式无效。")
+            name = validate_flowbee_voice(entry.get("name", ""))
+            if not name or name.casefold() in seen:
+                raise SettingsError(
+                    "请填写完整的 FlowBee 音色名，每个音色只能配置一次。"
+                )
+            low, high = _vocal_range(
+                entry.get("vocal_low", ""), entry.get("vocal_high", "")
+            )
+        except SettingsError:
+            if strict:
+                raise
+            continue
+        seen.add(name.casefold())
+        result.append(
+            {
+                "__template_key": FLOWBEE_RANGE_TEMPLATE,
+                "name": name,
+                "vocal_low": low,
+                "vocal_high": high,
+            }
+        )
+    return result
 
 
 def is_local_model_id(value):
@@ -290,6 +386,9 @@ def validate_voice(item):
     )
     if local_model_id and model_url:
         raise SettingsError(f"音色「{name}」请只选一种模型来源。")
+    vocal_low, vocal_high = _vocal_range(
+        raw["vocal_low"], raw["vocal_high"], optional=True
+    )
     voice = Voice(
         name=name,
         label=_text(raw["label"], f"音色「{name}」的显示名", 40) or name,
@@ -304,6 +403,8 @@ def validate_voice(item):
         protect=_number(raw["protect"], f"音色「{name}」的 protect", 0, 0.5, False),
         enabled=raw["enabled"],
         local_model_id=local_model_id,
+        vocal_low=vocal_low,
+        vocal_high=vocal_high,
     )
     return voice.public()
 
@@ -378,6 +479,7 @@ def validate_patch(values, strict_voices=True):
         "spontaneous_private_enabled",
         "allow_user_mix",
         "full_song",
+        "auto_pitch",
     ):
         if key in result and type(result[key]) is not bool:
             raise SettingsError(f"{key} 必须为开关值。")
@@ -422,6 +524,10 @@ def validate_patch(values, strict_voices=True):
             result[key] = token
     if "flowbee_voice" in result:
         result["flowbee_voice"] = validate_flowbee_voice(result["flowbee_voice"])
+    if "flowbee_voice_ranges" in result:
+        result["flowbee_voice_ranges"] = _flowbee_voice_ranges(
+            result["flowbee_voice_ranges"], strict_voices
+        )
     if "replicate_model" in result:
         model = _text(result["replicate_model"], "Replicate 模型", 170, True)
         if not _MODEL.fullmatch(model):

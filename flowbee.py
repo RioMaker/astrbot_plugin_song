@@ -5,13 +5,16 @@ import json
 import logging
 import math
 import re
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
 
 from . import netease
 from .library import MAX_STORED_AUDIO_BYTES
+from .pitch import PitchError, PitchResult, manual_shift
 from .settings import PLUGIN_NAME
 
 JOBS_URL = "https://flowbee.top/sing/v1/jobs"
@@ -47,6 +50,7 @@ class RenderedSong:
     expected_seconds: int | float | None = None
     title_from_query: bool = False
     netease_id: str = ""
+    pitch_result: PitchResult | None = None
 
 
 def build_payload(song, settings, mix=None):
@@ -210,6 +214,74 @@ async def build_full_payload(session, token, song, settings, mix=None):
     return payload, seconds
 
 
+async def _source_for_pitch(session, token, payload):
+    song_id = netease.song_id_from_url(payload.get("url"))
+    if song_id:
+        ids = [song_id]
+    else:
+        ids = [entry["id"] for entry in await search(session, token, payload["song"])]
+    for candidate in ids:
+        try:
+            direct, total, trial = await netease.track(session, candidate)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            continue
+        if not direct or trial is not None or not math.isfinite(total) or total < 5:
+            continue
+        start = netease.clamp_start(payload["start"], payload["duration"], total)
+        if (
+            await netease.window_has_lyrics(
+                session, candidate, start, payload["duration"]
+            )
+            is False
+        ):
+            continue
+        return candidate, start, total
+    raise PitchError("暂时无法读取同一网易云版本的完整音源")
+
+
+async def _set_automatic_pitch(session, token, song, settings, payload, analyzer):
+    voice_range = settings.flowbee_vocal_range(song.voice)
+    if not all(voice_range):
+        raise PitchError("该 FlowBee 音色没有配置擅长音域")
+    if analyzer is None:
+        raise PitchError("本地音高分析不可用")
+    duration = payload["duration"]
+    try:
+        song_id, start, total = await asyncio.wait_for(
+            _source_for_pitch(session, token, payload), 30
+        )
+        with tempfile.TemporaryDirectory(prefix="astrbot-song-pitch-") as work:
+            original = Path(work) / "source.mp3"
+            await asyncio.wait_for(
+                netease.download(session, song_id, original, require_full=True), 45
+            )
+            result = await analyzer.analyze(
+                session,
+                original,
+                voice_range,
+                start=start,
+                duration=duration,
+                expected=min(duration, total - start),
+            )
+    except (
+        FlowBeeError,
+        netease.MusicError,
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+    ):
+        raise PitchError("暂时无法读取同一网易云版本的完整音源") from None
+    except OSError:
+        raise PitchError("无法读取或暂存原唱音频") from None
+    payload.pop("song", None)
+    payload.update(
+        url=f"https://music.163.com/song?id={song_id}",
+        start=start,
+        pitch=result.semitones,
+        pitch_mode="no-change",
+    )
+    return result
+
+
 async def _wait_for_result(session, headers, payload):
     job = await _json_request(session, "POST", JOBS_URL, headers, json=payload)
     job_id = job["id"]
@@ -248,13 +320,21 @@ async def _download(session, url):
     return audio
 
 
-async def generate(session, token, song, settings, mix=None):
+async def generate(session, token, song, settings, mix=None, *, analyzer=None):
     if settings.full_song:
         payload, expected_seconds = await build_full_payload(
             session, token, song, settings, mix
         )
     else:
         payload, expected_seconds = build_payload(song, settings, mix), None
+    pitch_result = PitchResult(manual_shift(settings))
+    if settings.auto_pitch:
+        try:
+            pitch_result = await _set_automatic_pitch(
+                session, token, song, settings, payload, analyzer
+            )
+        except PitchError as exc:
+            pitch_result = pitch_result.fallback(str(exc))
     headers = {"Authorization": f"Bearer {token}"}
     try:
         result = await asyncio.wait_for(
@@ -279,4 +359,5 @@ async def generate(session, token, song, settings, mix=None):
         expected_seconds=expected_seconds,
         title_from_query=not bool(title),
         netease_id=netease.song_id_from_url(payload.get("url")) or "",
+        pitch_result=pitch_result,
     )

@@ -58,9 +58,9 @@ async def test_group_ready_reply_uses_the_recording_title(
     assert [reply async for reply in instance.command_sing(event)]
     await asyncio.gather(*list(instance._tasks))
 
-    assert (
-        event.sent[0].text
-        == f"🎤 {expected_track}\n不是这首的话说一声，可以换一版。\n生成用时：42.5 秒"
+    assert event.sent[0].text == (
+        f"🎤 {expected_track}\n不是这首的话说一声，可以换一版。"
+        "\n生成用时：42.5 秒\n实际移调 0 半音（手动）"
     )
     assert "FlowBee 生成完成" in caplog.text and "用时 42.5 秒" in caplog.text
     assert isinstance(event.sent[1], Record)

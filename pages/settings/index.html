@@ -79,8 +79,15 @@
             <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
             <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
             <label class="label" for="flowbee-voice">FlowBee 默认音色名（可选）</label>
-            <input id="flowbee-voice" type="text" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
+            <input id="flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
+            <datalist id="flowbee-voice-options"></datalist>
             <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制完整音色名，点歌和歌库预生成都可按次覆盖。</p>
+            <details>
+              <summary>FlowBee 音色擅长音域</summary>
+              <p class="help">每个音色独立配置。请填写完整音色名和带八度的音名，例如 F3 和 D5。</p>
+              <div id="flowbee-voice-ranges" class="voice-list"></div>
+              <div class="inline-actions"><button id="add-flowbee-voice-range" class="secondary" type="button">添加音色音域</button></div>
+            </details>
           </div>
           <div id="replicate-fields" hidden>
             <label class="label" for="token">Replicate API Token <span id="key-state" class="small-status"></span></label>
@@ -130,13 +137,18 @@
           <p id="range-help" class="help"></p>
           <div class="grid four">
             <div>
-              <label class="label" for="pitch">全局升降调（半音）</label>
+              <label class="label" for="pitch-strategy">移调方式</label>
+              <select id="pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
+            </div>
+            <div>
+              <label class="label" for="pitch" id="pitch-label">手动移调（半音）</label>
               <input id="pitch" type="number" required min="-24" max="24" step="1" aria-describedby="pitch-help">
               <p id="pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
             </div>
             <div><label class="label" for="instrumental">默认伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
             <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
           </div>
+          <p id="auto-pitch-help" class="help" hidden></p>
           <p class="help">-60 dB 为静音（纯人声），0 为原始音量。</p>
           <label class="check-row"><input id="allow-user-mix" type="checkbox">允许通过 AI 对话指定伴奏 / 和声</label>
         </section>
@@ -226,6 +238,10 @@
               <div><label class="label" for="v-index">index_rate（0～1）</label><input id="v-index" type="number" min="0" max="1" step="0.01"></div>
               <div><label class="label" for="v-protect">protect（0～0.5）</label><input id="v-protect" type="number" min="0" max="0.5" step="0.01"></div>
             </div>
+            <div class="grid two">
+              <div><label class="label" for="v-vocal-low">擅长的最低音</label><input id="v-vocal-low" type="text" maxlength="8" spellcheck="false" placeholder="如 F3"></div>
+              <div><label class="label" for="v-vocal-high">擅长的最高音</label><input id="v-vocal-high" type="text" maxlength="8" spellcheck="false" placeholder="如 D5"></div>
+            </div>
             <label class="check-row"><input id="v-enabled" type="checkbox">启用该音色</label>
             <p id="v-editor-status" class="notice" role="status" hidden></p>
             <div class="inline-actions end"><button id="editor-cancel" class="quiet" type="button">取消</button><button id="editor-apply" class="secondary" type="button">确定</button></div>
@@ -306,7 +322,7 @@
           </div>
           <div id="version-flowbee-field">
             <label class="label" for="version-flowbee-voice">FlowBee 音色名（可选）</label>
-            <input id="version-flowbee-voice" type="text" maxlength="128" spellcheck="false">
+            <input id="version-flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false">
           </div>
           <div id="version-replicate-field" hidden>
             <label class="label" for="version-replicate-voice">Replicate 音色</label>
@@ -316,15 +332,20 @@
             <div><label class="label" for="version-start">片段开始（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
             <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
           </div>
-          <div class="grid three">
+          <div class="grid four">
             <div>
-              <label class="label" for="version-pitch">升降调（半音）</label>
+              <label class="label" for="version-pitch-strategy">移调方式</label>
+              <select id="version-pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
+            </div>
+            <div>
+              <label class="label" for="version-pitch" id="version-pitch-label">手动移调（半音）</label>
               <input id="version-pitch" type="number" required min="-24" max="24" step="1" aria-describedby="version-pitch-help">
               <p id="version-pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
             </div>
             <div><label class="label" for="version-instrumental">伴奏音量（dB）</label><input id="version-instrumental" type="number" required min="-60" max="12" step="1"></div>
             <div><label class="label" for="version-backup">和声音量（dB）</label><input id="version-backup" type="number" required min="-60" max="12" step="1"></div>
           </div>
+          <p id="version-auto-pitch-help" class="help" hidden></p>
           <p id="version-help" class="help" role="status"></p>
           <div class="inline-actions end">
             <button id="version-cancel" class="secondary" type="button">取消</button>

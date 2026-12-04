@@ -112,3 +112,39 @@ async def trim(source: Path, target: Path, start: int, duration: int, timeout=18
     if process.returncode != 0 or not target.exists() or target.stat().st_size < 1024:
         detail = stderr.decode("utf-8", "replace").strip()[-200:]
         raise MediaError(f"截取歌曲片段失败：{detail or '未知错误'}")
+
+
+async def decode_for_pitch(source: Path, start: int, duration: int):
+    """Read the render window as 16 kHz mono float PCM for RMVPE."""
+    exe = ffmpeg_path()
+    if not exe:
+        raise MediaError("服务器未安装 ffmpeg，无法分析原唱。")
+    process = await asyncio.create_subprocess_exec(
+        exe,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-ss",
+        str(start),
+        "-i",
+        str(source),
+        "-t",
+        str(duration),
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "f32le",
+        "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    audio, _ = await _communicate(process, 30, "读取原唱音频超时。")
+    if process.returncode or not audio:
+        raise MediaError("无法读取原唱音频。")
+    return audio

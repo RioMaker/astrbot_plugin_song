@@ -585,6 +585,8 @@ class SongPlugin(Star):
             track=track, title=title, artist=cover.artist
         )
         message += f"\n生成用时：{elapsed_seconds:.1f} 秒"
+        if cover.pitch_result:
+            message += f"\n{cover.pitch_result.label()}"
         if cover.preview_only:
             message += "\n（该歌曲需要 VIP，只用了试听片段）"
         logger.info(
@@ -1152,10 +1154,10 @@ class SongPlugin(Star):
             source_provider = current.generation_provider
         inherited = {}
         if source:
-            inherited = source.parameters or {
-                "full_song": source.full_song,
-                **source.mix(),
-            }
+            inherited = {"auto_pitch": False}
+            inherited.update(
+                source.parameters or {"full_song": source.full_song, **source.mix()}
+            )
         changes = validate_patch(
             {
                 **parameters,
@@ -1368,9 +1370,11 @@ class SongPlugin(Star):
                 source = song
                 if song.parameters is None and not song.voice:
                     source = replace(song, voice=settings.flowbee_voice)
-                result = await flowbee.generate(session, key, source, settings)
+                result = await flowbee.generate(
+                    session, key, source, settings, analyzer=self.singer.pitch_analyzer
+                )
                 song = await self.library.save_mp3(
-                    song,
+                    replace(song, pitch_result=result.pitch_result),
                     result.audio,
                     expected_seconds=result.expected_seconds,
                     previous=previous,
@@ -1385,7 +1389,9 @@ class SongPlugin(Star):
                     settings, query, song.replicate_voice, skip_concurrency_limit=True
                 )
                 song = await self.library.save_generated(
-                    song, cover.path, previous=previous
+                    replace(song, pitch_result=cover.pitch_result),
+                    cover.path,
+                    previous=previous,
                 )
             published = True
             readers = []

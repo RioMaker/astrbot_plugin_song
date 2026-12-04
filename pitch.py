@@ -1,0 +1,270 @@
+"""Estimate the lead vocal register with RMVPE and choose a whole-mix shift."""
+
+import asyncio
+import hashlib
+import logging
+import tempfile
+import threading
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+
+import aiohttp
+
+from . import media
+from .settings import PITCH_MAX, PITCH_MIN, PITCH_OFFSETS, PLUGIN_NAME, note_number
+
+# The CPU ONNX export linked by RVC-WebUI, pinned to its published revision.
+_MODEL_URL = (
+    "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/"
+    "e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.onnx"
+)
+_MODEL_BYTES = 361688443
+_MODEL_SHA256 = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
+_MODEL_DOWNLOAD = aiohttp.ClientTimeout(total=180, connect=15, sock_read=30)
+_SAMPLE_RATE = 16000
+_FFT_SIZE = 1024
+_HOP = 160
+_MEL_BANDS = 128
+_CHUNK_FRAMES = 1200
+_CONTEXT_FRAMES = 48
+_CONFIDENCE = 0.25
+_MIN_NOTE_FRAMES = 10
+_logger = logging.getLogger(f"astrbot.plugin.{PLUGIN_NAME}")
+
+
+class PitchError(Exception):
+    """An unavailable or unreliable automatic analysis."""
+
+
+@dataclass(frozen=True)
+class PitchResult:
+    semitones: int
+    mode: str = "manual"
+    detail: str = ""
+
+    @classmethod
+    def from_metadata(cls, value):
+        if not isinstance(value, dict):
+            return None
+        semitones, mode, detail = (
+            value.get("semitones"),
+            value.get("mode"),
+            value.get("detail", ""),
+        )
+        if (
+            type(semitones) is int
+            and PITCH_MIN <= semitones <= PITCH_MAX
+            and mode in ("auto", "manual", "fallback")
+            and isinstance(detail, str)
+            and len(detail) <= 100
+        ):
+            return cls(semitones, mode, detail)
+        return None
+
+    def fallback(self, reason):
+        return PitchResult(self.semitones, "fallback", reason)
+
+    def label(self):
+        shift = f"{self.semitones:+d}" if self.semitones else "0"
+        mode = {"auto": "自动", "manual": "手动", "fallback": "回退手动"}[self.mode]
+        detail = f"，{self.detail}" if self.detail else ""
+        return f"实际移调 {shift} 半音（{mode}{detail}）"
+
+
+def manual_shift(settings, voice_shift=0):
+    shift = settings.pitch + PITCH_OFFSETS.get(settings.pitch_mode, 0) + voice_shift
+    return max(PITCH_MIN, min(PITCH_MAX, shift))
+
+
+def choose_shift(notes, vocal_range):
+    """Minimize time and distance outside the range, then minimize transposition."""
+    low, high = map(note_number, vocal_range)
+
+    def score(shift):
+        overflow = sum(
+            count * max(low - (note + shift), (note + shift) - high, 0) ** 2
+            for note, count in notes.items()
+        )
+        return overflow, abs(shift), shift
+
+    shift = min(range(PITCH_MIN, PITCH_MAX + 1), key=score)
+    detail = "部分持续音仍超出擅长音域" if score(shift)[0] else ""
+    return PitchResult(shift, "auto", detail)
+
+
+def _lead_register(notes):
+    """Exclude short sections far from the main register, often bass or octave errors."""
+    ordered = sorted(notes.items())
+    if not ordered:
+        return notes
+    total = sum(notes.values())
+    cumulative = 0
+    lower = upper = None
+    for note, count in ordered:
+        cumulative += count
+        if lower is None and cumulative >= total * 0.15:
+            lower = note - 7
+        if cumulative >= total * 0.85:
+            upper = note + 7
+            break
+    substantial = max(200, total * 0.10)
+    if sum(count for note, count in ordered if note < lower) >= substantial:
+        lower = ordered[0][0]
+    if sum(count for note, count in ordered if note > upper) >= substantial:
+        upper = ordered[-1][0]
+    return Counter({note: count for note, count in ordered if lower <= note <= upper})
+
+
+def _verified_model(path):
+    if not path.is_file() or path.stat().st_size != _MODEL_BYTES:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == _MODEL_SHA256
+
+
+class PitchAnalyzer:
+    def __init__(self, data_dir):
+        self.model_path = data_dir / "rmvpe.onnx"
+        self._lock = asyncio.Lock()
+        self._rmvpe = None
+
+    async def _ensure_weights(self, session):
+        if await asyncio.to_thread(_verified_model, self.model_path):
+            return
+        self.model_path.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        try:
+            with tempfile.TemporaryDirectory(dir=self.model_path.parent) as work:
+                path = Path(work) / "rmvpe.onnx"
+                async with session.get(_MODEL_URL, timeout=_MODEL_DOWNLOAD) as response:
+                    response.raise_for_status()
+                    size = 0
+                    with path.open("wb") as stream:
+                        async for chunk in response.content.iter_chunked(256 * 1024):
+                            size += len(chunk)
+                            if size > _MODEL_BYTES:
+                                raise PitchError("音高分析模型校验失败")
+                            digest.update(chunk)
+                            stream.write(chunk)
+                if size != _MODEL_BYTES or digest.hexdigest() != _MODEL_SHA256:
+                    raise PitchError("音高分析模型校验失败")
+                path.replace(self.model_path)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            raise PitchError("音高分析模型暂时无法下载或保存") from exc
+
+    async def analyze(self, session, path, vocal_range, *, start, duration, expected):
+        async with self._lock:
+            try:
+                pcm = await media.decode_for_pitch(path, start, duration)
+                if len(pcm) / (4 * _SAMPLE_RATE) < expected - 2:
+                    raise PitchError("可读取的音源比生成区间短")
+                if self._rmvpe is None:
+                    await self._ensure_weights(session)
+                cancel = threading.Event()
+                work = asyncio.create_task(asyncio.to_thread(self._notes, pcm, cancel))
+                try:
+                    notes = await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    cancel.set()
+                    await asyncio.gather(work, return_exceptions=True)
+                    raise
+            except PitchError:
+                raise
+            except media.MediaError as exc:
+                raise PitchError(str(exc).rstrip("。")) from exc
+            except ImportError as exc:
+                raise PitchError("服务器缺少音高分析依赖") from exc
+            except Exception as exc:
+                _logger.warning("RMVPE 运行失败（%s）", type(exc).__name__)
+                raise PitchError("原唱音高分析失败") from exc
+        if sum(notes.values()) < max(100, len(pcm) / (4 * _HOP) * 0.035):
+            raise PitchError("生成区间内可确认的主唱音高不足")
+        return choose_shift(notes, vocal_range)
+
+    def _notes(self, pcm, cancel):
+        if self._rmvpe is None:
+            self._rmvpe = _Rmvpe(self.model_path)
+        return self._rmvpe.notes(pcm, cancel)
+
+
+class _Rmvpe:
+    def __init__(self, path):
+        import numpy as np
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        options.enable_cpu_mem_arena = False
+        self.session = ort.InferenceSession(
+            str(path), sess_options=options, providers=["CPUExecutionProvider"]
+        )
+        self.input = self.session.get_inputs()[0].name
+        self.np = np
+        self.window = np.hanning(_FFT_SIZE + 1)[:-1].astype(np.float32)
+        self.mel = self._mel_filters()
+
+    def _mel_filters(self):
+        np = self.np
+        # Match RMVPE's HTK mel scale and area-normalized triangular filters.
+        top, bottom = 8000, 30
+        mel_hz = 2595 * np.log10(1 + np.array([bottom, top]) / 700)
+        edges = 700 * (10 ** (np.linspace(*mel_hz, _MEL_BANDS + 2) / 2595) - 1)
+        fft_hz = np.fft.rfftfreq(_FFT_SIZE, d=1 / _SAMPLE_RATE)
+        slopes = fft_hz - edges[:, None]
+        widths = np.diff(edges)[:, None]
+        triangles = np.minimum(slopes[:-2] / widths[:-1], -slopes[2:] / widths[1:])
+        return (
+            np.maximum(triangles, 0) * (2 / (edges[2:] - edges[:-2]))[:, None]
+        ).astype(np.float32)
+
+    def _estimate(self, samples):
+        np = self.np
+        centered = np.pad(samples, _FFT_SIZE // 2, mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(centered, _FFT_SIZE)[::_HOP]
+        spectra = np.abs(np.fft.rfft(frames * self.window)).astype(np.float32)
+        mel = np.log(np.maximum(self.mel @ spectra.T, 1e-5))
+        frame_count = mel.shape[-1]
+        features = np.pad(mel, ((0, 0), (0, -frame_count % 32)))
+        salience = self.session.run(None, {self.input: features[None]})[0][
+            0, :frame_count
+        ]
+        peak = salience.argmax(axis=1)
+        neighbors = peak[:, None] + np.arange(-4, 5)
+        bounded = neighbors.clip(0, salience.shape[1] - 1)
+        weight = np.take_along_axis(salience, bounded, axis=1) * (neighbors == bounded)
+        center = (weight * bounded).sum(axis=1) / weight.sum(axis=1).clip(1e-6)
+        # The 360 output bins are spaced 20 cents apart from about 31.7 Hz.
+        midi = 69 + 12 * np.log2(10 / 440) + (1997.3794 + 20 * center) / 100
+        return np.where(salience.max(axis=1) >= _CONFIDENCE, midi, np.nan)
+
+    def notes(self, pcm, cancel):
+        np = self.np
+        audio = np.frombuffer(pcm, dtype="<f4")
+        frames = len(audio) // _HOP
+        deadline = monotonic() + 180
+        contour = []
+        for start in range(0, frames, _CHUNK_FRAMES):
+            if cancel.is_set() or monotonic() > deadline:
+                raise PitchError("原唱音高分析超时")
+            end = min(frames, start + _CHUNK_FRAMES)
+            left = max(0, start - _CONTEXT_FRAMES)
+            right = min(frames, end + _CONTEXT_FRAMES)
+            estimate = self._estimate(audio[left * _HOP : right * _HOP])
+            contour.append(estimate[start - left : end - left])
+        if not contour:
+            return Counter()
+        contour = np.concatenate(contour)
+        voiced = np.isfinite(contour)
+        continuous = voiced[:-1] & voiced[1:] & (np.abs(np.diff(contour)) <= 1.5)
+        segments = np.split(contour, np.flatnonzero(~continuous) + 1)
+        notes = Counter()
+        for segment in segments:
+            if len(segment) >= _MIN_NOTE_FRAMES:
+                notes.update(np.rint(segment).astype(int).tolist())
+        return _lead_register(notes)
