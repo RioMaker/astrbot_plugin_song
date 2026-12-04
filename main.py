@@ -48,6 +48,7 @@ _EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
 LIBRARY_PAGE_SIZE = 12
 LIBRARY_COMMAND_PAGE_SIZE = 100
 LIBRARY_SCOPE_LABELS = {"full": "整首", "clip": "片段", "unknown": ""}
+LIBRARY_CATEGORY_SCOPES = {"全部": None, "整曲": "full", "整首": "full", "片段": "clip"}
 LIBRARY_JOB_LIMIT = 2
 LIBRARY_JOB_HISTORY = 5
 LIBRARY_TITLE_RETRY_SECONDS = 30
@@ -66,8 +67,12 @@ def command_arg(event, name):
     return text[len(name) :].strip() if text.startswith(name) else text
 
 
-def _library_matches(songs, argument, *, include_voice):
-    search_options = {"include_voice": include_voice, "recordings_only": True}
+def _library_matches(songs, argument, *, include_voice, scope):
+    search_options = {
+        "include_voice": include_voice,
+        "recordings_only": True,
+        "scope": scope,
+    }
     parts = argument.rsplit(maxsplit=1)
     if parts and parts[-1].isdecimal():
         keyword = parts[0] if len(parts) == 2 else ""
@@ -823,15 +828,25 @@ class SongPlugin(Star):
         settings = self._session_settings(event)
         if settings is None:
             return
+        argument = command_arg(event, "歌库")
+        parts = argument.split(maxsplit=1)
+        category = ""
+        if parts and parts[0] in LIBRARY_CATEGORY_SCOPES:
+            category = parts[0]
+            argument = parts[1] if len(parts) == 2 else ""
+        scope = LIBRARY_CATEGORY_SCOPES.get(category)
         keyword, page, matches = _library_matches(
             await self._library_songs_with_titles(),
-            command_arg(event, "歌库"),
+            argument,
             include_voice=not event.get_group_id(),
+            scope=scope,
         )
         if not matches:
-            yield event.plain_result(
-                "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
-            )
+            if scope:
+                message = f"{category}分类没有匹配的歌曲。"
+            else:
+                message = "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
+            yield event.plain_result(message)
             return
         total = len(matches)
         pages = (total + LIBRARY_COMMAND_PAGE_SIZE - 1) // LIBRARY_COMMAND_PAGE_SIZE
@@ -841,7 +856,11 @@ class SongPlugin(Star):
             ).use_t2i(False)
             return
         offset = (page - 1) * LIBRARY_COMMAND_PAGE_SIZE
-        caption = f"{total} 首曲目 · 第 {page}/{pages} 页" if pages > 1 else ""
+        caption = f"{total} 首曲目"
+        if scope:
+            caption = f"{category} · {caption}"
+        if pages > 1:
+            caption += f" · 第 {page}/{pages} 页"
         rows = [
             (
                 song.command_reference,
@@ -859,7 +878,7 @@ class SongPlugin(Star):
                         rows,
                         sent_rows,
                         shorten_titles=settings.library_shorten_titles,
-                        caption=caption,
+                        caption=caption if scope or pages > 1 else "",
                     )
                     await event.send(MessageChain([Comp.Image.fromBytes(png)]))
                     sent_rows += count
@@ -870,12 +889,12 @@ class SongPlugin(Star):
 
         for start in range(sent_rows, len(rows), LIBRARY_PAGE_SIZE):
             text = "\n".join(
-                f"{reference} {title}（{scope}）" if scope else f"{reference} {title}"
-                for reference, title, scope in rows[start : start + LIBRARY_PAGE_SIZE]
+                f"{reference} {title}（{label}）" if label else f"{reference} {title}"
+                for reference, title, label in rows[start : start + LIBRARY_PAGE_SIZE]
             )
             yield event.plain_result(text).use_t2i(False)
         if pages > 1:
-            command = f"/歌库 {keyword}" if keyword else "/歌库"
+            command = " ".join(part for part in ("/歌库", category, keyword) if part)
             navigation = [] if sent_rows else [caption]
             if page > 1:
                 navigation.append(f"上一页  {command} {page - 1}")

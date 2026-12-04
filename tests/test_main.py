@@ -919,6 +919,59 @@ async def test_library_only_paginates_above_100_matches(plugin, monkeypatch, tmp
     assert "页" not in numeric_match
 
 
+async def test_library_categories_follow_the_default_playback_version(
+    plugin, monkeypatch
+):
+    plugin.config["library_image_enabled"] = False
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    await add_stored(plugin, full_song=True)
+    clip = (await add_stored(plugin, full_song=False))["song"]
+    await add_stored(plugin, title="稻香", full_song=False)
+    await add_stored(plugin, title="整曲")
+    command = plugin.instance.command_library
+
+    assert await collect(command(Event("/歌库 整曲 周杰伦"))) == ["#1 晴天（整首）"]
+    assert await collect(command(Event("/歌库 整首 #1"))) == ["#1 晴天（整首）"]
+    assert await collect(command(Event("/歌库 片段"))) == ["#2 稻香（片段）"]
+    assert await collect(command(Event("/歌库 全部 整曲"))) == ["#3 整曲"]
+
+    plugin.request.payload = {"reference": clip["reference"], "enabled": True}
+    assert (await plugin.route("library/default")())["is_default"]
+    assert await collect(command(Event("/歌库 片段 #1"))) == ["#1 晴天（片段）"]
+    assert await collect(command(Event("/歌库 整曲"))) == ["整曲分类没有匹配的歌曲。"]
+
+
+async def test_library_category_pagination_keeps_the_category_and_search(
+    plugin, monkeypatch
+):
+    plugin.config["library_image_enabled"] = True
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    monkeypatch.setattr(plugin.main, "LIBRARY_COMMAND_PAGE_SIZE", 2)
+    await add_stored(plugin, title="收藏片段", full_song=False)
+    for title in ("收藏一", "收藏二", "收藏三", "其他歌曲"):
+        await add_stored(plugin, title=title, full_song=True)
+    render = Mock(wraps=plugin.main.library_image.render_list)
+    monkeypatch.setattr(plugin.main.library_image, "render_list", render)
+    command = plugin.instance.command_library
+
+    event = Event("/歌库 整曲 收藏 2")
+    assert await collect(command(event)) == ["上一页  /歌库 整曲 收藏 1"]
+    assert len(event.sent) == 1 and isinstance(event.sent[0], Image)
+    render.assert_called_once_with(
+        [("#4", "收藏三", "整首")],
+        0,
+        shorten_titles=True,
+        caption="整曲 · 3 首曲目 · 第 2/2 页",
+    )
+
+    plugin.config["library_image_enabled"] = False
+    event = Event("/歌库 整曲 收藏")
+    assert await collect(command(event)) == [
+        "#2 收藏一（整首）\n#3 收藏二（整首）",
+        "整曲 · 3 首曲目 · 第 1/2 页\n下一页  /歌库 整曲 收藏 2",
+    ]
+
+
 async def test_library_title_shortening_can_be_turned_off(plugin, monkeypatch):
     plugin.config["library_image_enabled"] = True
     title = "那些年我们在晚风里一起听过的歌曲" * 4

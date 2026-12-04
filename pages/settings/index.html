@@ -10,374 +10,448 @@
 <body>
   <main class="shell">
     <header class="header">
-      <div class="brand"><span class="mark" aria-hidden="true">♪</span><div><span class="eyebrow">AI SINGING</span><h1>AI 点歌</h1></div></div>
+      <div class="brand"><span class="mark" aria-hidden="true">♪</span><h1>AI 点歌</h1></div>
       <div class="header-side"><span id="connection" class="badge">正在连接…</span><span id="version" class="version"></span></div>
     </header>
-    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-    <div id="warnings" class="notice error" hidden></div>
+    <nav class="workspace-nav" aria-label="插件页面">
+      <a id="nav-settings" href="#settings-access" aria-current="page">插件设置</a>
+      <a id="nav-library" href="#song-library">歌库管理</a>
+    </nav>
+    <div id="warnings" class="notice error" role="status" hidden></div>
 
-    <form id="settings-form">
-      <fieldset id="fields" disabled>
-        <section class="panel">
-          <div class="section-head"><div><span class="step">01</span><h3>访问控制</h3></div><label class="switch-label"><input id="enabled" type="checkbox">开放群聊和普通私聊</label></div>
-          <label class="label" for="admin-qq-ids">管理员 QQ 号</label>
-          <textarea id="admin-qq-ids" rows="3" spellcheck="false" placeholder="每行一个 QQ 号" aria-describedby="admin-qq-help"></textarea>
-          <p id="admin-qq-help" class="help">管理员可直接私聊，在私聊和白名单群在线生成均免冷却、每日次数和同时生成上限。</p>
-          <label class="label" for="groups">群白名单 <span id="group-count" class="small-status"></span></label>
-          <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
-          <ul id="whitelist-groups" class="group-list" aria-label="白名单群名" tabindex="0" hidden></ul>
-          <p class="help">白名单群可使用歌库，并按当前设置在线生成。名单留空时，所有群的在线生成权限均关闭。</p>
-          <label class="check-row"><input id="open-library-to-all-groups" type="checkbox" aria-describedby="all-groups-library-help">向所有群开放歌库</label>
-          <p id="all-groups-library-help" class="help">开启后，名单外的群也能用 /歌库 查看曲目，用 /点歌 播放已入库歌曲。群聊仍受总开关控制。</p>
-          <label class="check-row"><input id="allow-private" type="checkbox">允许普通用户私聊点歌</label>
-          <label class="check-row"><input id="library-only" type="checkbox">普通用户仅播放已入库歌曲</label>
-        </section>
-
-        <section class="panel" aria-labelledby="spontaneous-heading">
-          <div class="section-head"><h3 id="spontaneous-heading">随心唱</h3></div>
-          <p class="help">总开关开启时，在设定时段随机抽取歌库歌曲，主动发送一条语音。</p>
-          <div class="grid two">
-            <div>
-              <label class="check-row"><input id="spontaneous-group-enabled" type="checkbox">开启群聊随心唱</label>
-              <label class="label" for="spontaneous-groups">随心唱群名单</label>
-              <textarea id="spontaneous-groups" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
-            </div>
-            <div>
-              <label class="check-row"><input id="spontaneous-private-enabled" type="checkbox">开启私聊随心唱</label>
-              <label class="label" for="spontaneous-users">随心唱个人名单</label>
-              <textarea id="spontaneous-users" rows="3" spellcheck="false" placeholder="每行一个 QQ 号"></textarea>
-            </div>
-            <div>
-              <label class="label" for="spontaneous-windows">允许发送时段（北京时间）</label>
-              <textarea id="spontaneous-windows" rows="3" spellcheck="false" placeholder="09:00-12:00&#10;19:00-22:00" aria-describedby="spontaneous-windows-help"></textarea>
-              <p id="spontaneous-windows-help" class="help">每行一个时段。<code>23:00-01:00</code> 表示跨午夜。留空暂停发送。</p>
-            </div>
-            <div>
-              <label class="label" for="spontaneous-daily-limit">每个会话每日次数上限</label>
-              <input id="spontaneous-daily-limit" type="number" required min="0" max="1440" step="1" aria-describedby="spontaneous-limit-help">
-              <p id="spontaneous-limit-help" class="help">每个群和私聊单独计数，午夜重置。填 0 暂停发送。</p>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="section-head"><div><span class="step">02</span><h3>在线生成</h3></div></div>
-          <div class="grid four">
-            <div>
-              <label class="label" for="generation-provider">生成平台</label>
-              <select id="generation-provider" aria-describedby="provider-help">
-                <option value="flowbee">FlowBee</option>
-                <option value="replicate">Replicate</option>
-              </select>
-            </div>
-            <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
-          </div>
-          <p id="provider-help" class="help">歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
-          <div>
-            <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
-            <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
-            <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
-            <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
-            <label class="label" for="flowbee-voice">FlowBee 默认音色名（可选）</label>
-            <input id="flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
-            <datalist id="flowbee-voice-options"></datalist>
-            <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制完整音色名，点歌和歌库预生成都可按次覆盖。</p>
-            <details>
-              <summary>FlowBee 音色擅长音域</summary>
-              <p class="help">每个音色独立配置。请填写完整音色名和带八度的音名，例如 F3 和 D5。</p>
-              <div id="flowbee-voice-ranges" class="voice-list"></div>
-              <div class="inline-actions"><button id="add-flowbee-voice-range" class="secondary" type="button">添加音色音域</button></div>
-            </details>
-          </div>
-          <div id="replicate-fields" hidden>
-            <label class="label" for="token">Replicate API Token <span id="key-state" class="small-status"></span></label>
-            <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
-            <p class="help">留空保留已保存的 Token，也可以设置 AstrBot 进程的 <code id="token-env">REPLICATE_API_TOKEN</code> 环境变量。</p>
-            <label class="check-row"><input id="clear-token" type="checkbox">清除已保存的 Token<span class="muted">（不影响环境变量）</span></label>
-            <div class="grid four">
-              <div><label class="label" for="model">模型</label><input id="model" type="text" required maxlength="170" spellcheck="false" disabled></div>
-              <div><label class="label" for="model-version">固定版本（可选）</label><input id="model-version" type="text" maxlength="64" spellcheck="false" placeholder="留空用最新版本"></div>
-            </div>
-            <div class="inline-actions"><button id="check" class="secondary" type="button">检查连接</button><span id="check-result" class="small-status"></span></div>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="section-head"><h3>点歌回复</h3></div>
-          <label class="check-row"><input id="library-image-enabled" type="checkbox" aria-describedby="library-image-help">歌库列表使用图片回复</label>
-          <p id="library-image-help" class="help">关闭或图片生成、发送失败时，/歌库 返回文字列表。</p>
-          <label class="check-row"><input id="library-shorten-titles" type="checkbox" aria-describedby="library-shorten-titles-help">歌库图片简写长歌名</label>
-          <p id="library-shorten-titles-help" class="help">超出栏宽的歌名用 <code>...</code> 收尾。关闭后显示全名，每换一行多占一格。</p>
-          <label class="label" for="sing-pending-reply">生成中提示</label>
-          <textarea id="sing-pending-reply" rows="2" maxlength="300" aria-describedby="sing-pending-help"></textarea>
-          <p id="sing-pending-help" class="help"><code>{platform}</code> 表示生成平台。</p>
-          <label class="label" for="sing-ready-reply">生成完成提示</label>
-          <textarea id="sing-ready-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
-          <label class="label" for="sing-stored-reply">歌库播放提示</label>
-          <textarea id="sing-stored-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
-          <p id="sing-track-help" class="help"><code>{track}</code> 表示曲目信息，也可分别填 <code>{title}</code>（歌名）和 <code>{artist}</code>（原唱）。</p>
-          <label class="label" for="sing-full-limit-reply">整首额度用完提示</label>
-          <textarea id="sing-full-limit-reply" rows="2" maxlength="300" aria-describedby="sing-quota-help"></textarea>
-          <label class="label" for="sing-clip-limit-reply">片段额度用完提示</label>
-          <textarea id="sing-clip-limit-reply" rows="2" maxlength="300" aria-describedby="sing-quota-help"></textarea>
-          <p id="sing-quota-help" class="help"><code>{scope}</code> 表示你、本群或全局，<code>{limit}</code> 表示该项上限。清空任一提示可恢复默认文案。</p>
-        </section>
-
-        <section class="panel">
-          <div class="section-head"><div><span class="step">03</span><h3>演唱参数</h3></div></div>
-          <div class="grid three">
-            <div>
-              <label class="label" for="singing-range">生成范围</label>
-              <select id="singing-range" aria-describedby="range-help">
-                <option value="clip">仅生成片段</option>
-                <option value="full">整首优先</option>
-              </select>
-            </div>
-            <div><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
-            <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
-          </div>
-          <p id="range-help" class="help"></p>
-          <div class="grid four">
-            <div>
-              <label class="label" for="pitch-strategy">移调方式</label>
-              <select id="pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
-            </div>
-            <div>
-              <label class="label" for="pitch" id="pitch-label">手动移调（半音）</label>
-              <input id="pitch" type="number" required min="-24" max="24" step="1" aria-describedby="pitch-help">
-              <p id="pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
-            </div>
-            <div><label class="label" for="instrumental">默认伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
-            <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
-          </div>
-          <p id="auto-pitch-help" class="help" hidden></p>
-          <p class="help">-60 dB 为静音（纯人声），0 为原始音量。</p>
-          <label class="check-row"><input id="allow-user-mix" type="checkbox">允许通过 AI 对话指定伴奏 / 和声</label>
-        </section>
-
-        <section class="panel">
-          <div class="section-head quota-heading"><h3>在线生成额度</h3><span id="usage" class="small-status"></span></div>
-          <div class="grid three" role="group" aria-labelledby="full-quota-heading">
-            <h4 id="full-quota-heading" class="quota-tier-heading">整首</h4>
-            <div><label class="label" for="per-user">每人</label><input id="per-user" type="number" required min="0" max="10000" step="1"></div>
-            <div><label class="label" for="per-group">每群</label><input id="per-group" type="number" required min="0" max="10000" step="1"></div>
-            <div><label class="label" for="total">全局</label><input id="total" type="number" required min="0" max="100000" step="1"></div>
-          </div>
-          <div class="grid three" role="group" aria-labelledby="clip-quota-heading">
-            <h4 id="clip-quota-heading" class="quota-tier-heading">片段</h4>
-            <div><label class="label" for="clip-per-user">每人</label><input id="clip-per-user" type="number" required min="-1" max="10000" step="1"></div>
-            <div><label class="label" for="clip-per-group">每群</label><input id="clip-per-group" type="number" required min="-1" max="10000" step="1"></div>
-            <div><label class="label" for="clip-total">全局</label><input id="clip-total" type="number" required min="-1" max="100000" step="1"></div>
-          </div>
-          <p class="help">按最近 24 小时分别计数。0 表示不限，片段填 -1 沿用对应的整首上限数值。管理员免计额度，生成失败会释放已预留的次数。</p>
-          <div class="grid three">
-            <div><label class="label" for="cooldown">每人间隔（秒）</label><input id="cooldown" type="number" required min="0" max="86400" step="1"></div>
-            <div><label class="label" for="concurrent">同时生成</label><input id="concurrent" type="number" required min="1" max="5" step="1"></div>
-          </div>
-          <details id="usage-details" class="usage-details" data-nodirty>
-            <summary>群组和用户用量</summary>
-            <div class="usage-period">
-              <label class="label" for="usage-period">统计范围</label>
-              <select id="usage-period"><option value="24h">最近 24 小时</option><option value="total">累计</option></select>
-            </div>
-            <div class="grid usage-tables">
-              <div class="usage-table" tabindex="0" aria-label="群组用量排行">
-                <table><caption>群组</caption><thead><tr><th scope="col">群号</th><th scope="col">整首</th><th scope="col">片段</th><th scope="col">合计</th></tr></thead><tbody id="usage-groups"></tbody></table>
-              </div>
-              <div class="usage-table" tabindex="0" aria-label="用户用量排行">
-                <table><caption>用户</caption><thead><tr><th scope="col">QQ 号</th><th scope="col">整首</th><th scope="col">片段</th><th scope="col">合计</th></tr></thead><tbody id="usage-users"></tbody></table>
-              </div>
-            </div>
-          </details>
-        </section>
-
-        <section class="panel" id="library">
-          <div class="section-head"><div><span class="step">05</span><h3>Replicate 音色库</h3></div><span id="voice-count" class="small-status"></span></div>
-          <p class="help">用于选择 Replicate 的在线翻唱和歌库版本。</p>
-          <div class="toolbar" data-nodirty>
-            <input id="voice-search" type="search" placeholder="搜索音色名、显示名或简介">
-            <select id="voice-gender" aria-label="按声线筛选"><option value="">全部声线</option><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select>
-            <button id="voice-add" class="secondary" type="button">＋ 添加音色</button>
-          </div>
-          <label class="label" for="default-voice">默认音色</label>
-          <select id="default-voice"></select>
-          <div id="voice-editor" class="editor" data-nodirty hidden>
-            <h4 id="editor-title">添加音色</h4>
-            <div class="grid three">
-              <div><label class="label" for="v-name">音色名（点歌时输入）</label><input id="v-name" type="text" maxlength="32" spellcheck="false" placeholder="如 xiaoxue"></div>
-              <div><label class="label" for="v-label">显示名</label><input id="v-label" type="text" maxlength="40" placeholder="如 小雪"></div>
-              <div><label class="label" for="v-gender">声线</label><select id="v-gender"><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select></div>
-            </div>
-            <label class="label" for="v-source">模型来源</label>
-            <select id="v-source">
-              <option value="local">上传本地文件</option>
-              <option value="link">HTTPS zip 直链</option>
-            </select>
-            <div id="v-source-local">
-              <p id="v-local-current" class="help" hidden>已上传本地音色。选择新的文件即可替换。</p>
+    <div id="settings-workspace" class="settings-workspace">
+      <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
+        <a href="#settings-access" aria-current="location">访问控制</a>
+        <a href="#settings-spontaneous">随心唱</a>
+        <a href="#settings-generation">在线生成</a>
+        <a href="#settings-usage">额度与用量</a>
+        <a href="#settings-replies">点歌回复</a>
+        <a href="#settings-voices">音色库</a>
+      </nav>
+      <form id="settings-form" novalidate>
+        <div id="notice" class="notice" role="status" hidden></div>
+        <fieldset id="fields" disabled>
+          <div id="settings-access" class="settings-group" data-settings-panel>
+            <section class="panel">
+              <div class="section-head"><h2>访问控制</h2><label class="switch-label"><input id="enabled" type="checkbox">开放群聊和普通私聊</label></div>
               <div class="grid two">
-                <div><label class="label" for="v-pth">RVC v2 权重（.pth）</label><input id="v-pth" type="file" accept=".pth"></div>
-                <div><label class="label" for="v-index-file">同音色特征索引（.index，可选）</label><input id="v-index-file" type="file" accept=".index"></div>
+                <div>
+                  <label class="label" for="admin-qq-ids">管理员 QQ 号</label>
+                  <textarea id="admin-qq-ids" rows="3" spellcheck="false" placeholder="每行一个 QQ 号" aria-describedby="admin-qq-help"></textarea>
+                  <p id="admin-qq-help" class="help">管理员可直接私聊，在私聊和白名单群在线生成均免冷却、每日次数和同时生成上限。</p>
+                </div>
+                <div>
+                  <label class="label" for="groups">群白名单 <span id="group-count" class="small-status"></span></label>
+                  <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号" aria-describedby="groups-help"></textarea>
+                  <ul id="whitelist-groups" class="group-list" aria-label="白名单群名" tabindex="0" hidden></ul>
+                  <p id="groups-help" class="help">白名单群可使用歌库，并按当前设置在线生成。名单留空时，所有群的在线生成权限均关闭。</p>
+                </div>
               </div>
-              <p class="help">单个文件和打包后的模型包均限 100 MB。模型保存在 AstrBot，翻唱时发送给 Replicate。</p>
-            </div>
-            <div id="v-source-link" hidden>
-              <label class="label" for="v-url">RVC v2 模型 zip 直链</label>
-              <input id="v-url" type="text" maxlength="2000" spellcheck="false" placeholder="https://huggingface.co/用户/仓库/resolve/main/voice.zip">
-              <p class="help">zip 内需包含 .pth，可附带 .index。链接须能匿名下载，每个音色须用不同的 zip 文件名。</p>
-            </div>
-            <p class="help">请使用可信来源的模型文件。</p>
-            <label class="label" for="v-preview">试听音频直链（可选）</label>
-            <input id="v-preview" type="text" maxlength="2000" spellcheck="false" placeholder="https://…/sample.mp3">
-            <label class="label" for="v-desc">简介</label>
-            <input id="v-desc" type="text" maxlength="200">
-            <div class="grid three">
-              <div>
-                <label class="label" for="v-pitch">额外升降调（半音）</label>
-                <input id="v-pitch" type="number" min="-24" max="24" step="1" aria-describedby="v-pitch-help">
-                <p id="v-pitch-help" class="help">-24 到 +24。</p>
+              <div class="grid two access-options">
+                <div>
+                  <label class="check-row"><input id="open-library-to-all-groups" type="checkbox" aria-describedby="all-groups-library-help">向所有群开放歌库</label>
+                  <p id="all-groups-library-help" class="help">名单外的群也能用 /歌库 查看曲目，用 /点歌 播放成品。群聊仍受总开关控制。</p>
+                </div>
+                <div>
+                  <label class="check-row"><input id="allow-private" type="checkbox">允许普通用户私聊点歌</label>
+                  <label class="check-row"><input id="library-only" type="checkbox">普通用户仅播放已入库歌曲</label>
+                </div>
               </div>
-              <div><label class="label" for="v-index">index_rate（0～1）</label><input id="v-index" type="number" min="0" max="1" step="0.01"></div>
-              <div><label class="label" for="v-protect">protect（0～0.5）</label><input id="v-protect" type="number" min="0" max="0.5" step="0.01"></div>
-            </div>
-            <div class="grid two">
-              <div><label class="label" for="v-vocal-low">擅长的最低音</label><input id="v-vocal-low" type="text" maxlength="8" spellcheck="false" placeholder="如 F3"></div>
-              <div><label class="label" for="v-vocal-high">擅长的最高音</label><input id="v-vocal-high" type="text" maxlength="8" spellcheck="false" placeholder="如 D5"></div>
-            </div>
-            <label class="check-row"><input id="v-enabled" type="checkbox">启用该音色</label>
-            <p id="v-editor-status" class="notice" role="status" hidden></p>
-            <div class="inline-actions end"><button id="editor-cancel" class="quiet" type="button">取消</button><button id="editor-apply" class="secondary" type="button">确定</button></div>
+            </section>
           </div>
-          <div id="voice-list" class="voice-list"></div>
-        </section>
-      </fieldset>
-      <div class="save-bar">
-        <span id="save-state" class="small-status" role="status">正在读取设置…</span>
-        <div class="save-actions">
-          <button id="reload-settings" class="secondary" type="button" disabled>重新读取</button>
-          <button id="save" class="primary" type="submit" disabled>保存全部设置</button>
-        </div>
-      </div>
-    </form>
 
-    <section class="panel stored-panel">
-      <div class="section-head"><h3>歌库</h3><span id="stored-count" class="small-status">正在读取…</span></div>
-      <form id="stored-form">
-        <div class="grid three">
-          <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
-          <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
-          <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
-        </div>
-        <div class="grid stored-fields">
-          <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
-          <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
-          <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
-        </div>
-        <div class="inline-actions">
-          <button id="stored-import" class="primary" type="submit" disabled>导入歌库</button>
-          <button id="stored-generate" class="secondary" type="button" disabled>生成并入库</button>
-          <span id="stored-status" class="small-status" role="status" aria-live="polite"></span>
+          <div id="settings-spontaneous" class="settings-group" data-settings-panel hidden>
+            <section class="panel" aria-labelledby="spontaneous-heading">
+              <div class="section-head"><h2 id="spontaneous-heading">随心唱</h2></div>
+              <p class="help">总开关开启时，在设定时段随机抽取歌库歌曲，主动发送一条语音。</p>
+              <div class="grid two">
+                <div>
+                  <label class="check-row"><input id="spontaneous-group-enabled" type="checkbox">开启群聊随心唱</label>
+                  <label class="label" for="spontaneous-groups">随心唱群名单</label>
+                  <textarea id="spontaneous-groups" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
+                </div>
+                <div>
+                  <label class="check-row"><input id="spontaneous-private-enabled" type="checkbox">开启私聊随心唱</label>
+                  <label class="label" for="spontaneous-users">随心唱个人名单</label>
+                  <textarea id="spontaneous-users" rows="3" spellcheck="false" placeholder="每行一个 QQ 号"></textarea>
+                </div>
+                <div>
+                  <label class="label" for="spontaneous-windows">允许发送时段（北京时间）</label>
+                  <textarea id="spontaneous-windows" rows="3" spellcheck="false" placeholder="09:00-12:00&#10;19:00-22:00" aria-describedby="spontaneous-windows-help"></textarea>
+                  <p id="spontaneous-windows-help" class="help">每行一个时段。<code>23:00-01:00</code> 表示跨午夜。留空暂停发送。</p>
+                </div>
+                <div>
+                  <label class="label" for="spontaneous-daily-limit">每个会话每日次数上限</label>
+                  <input id="spontaneous-daily-limit" type="number" required min="0" max="1440" step="1" aria-describedby="spontaneous-limit-help">
+                  <p id="spontaneous-limit-help" class="help">每个群和私聊单独计数，午夜重置。填 0 暂停发送。</p>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div id="settings-generation" class="settings-group" data-settings-panel hidden>
+            <section class="panel">
+              <div class="section-head"><h2>在线生成</h2></div>
+              <div class="grid two">
+                <div>
+                  <label class="label" for="generation-provider">生成平台</label>
+                  <select id="generation-provider" aria-describedby="provider-help">
+                    <option value="flowbee">FlowBee</option>
+                    <option value="replicate">Replicate</option>
+                  </select>
+                </div>
+                <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
+              </div>
+              <p id="provider-help" class="help">歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
+              <div class="setting-block">
+                <h3>FlowBee</h3>
+                <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
+                <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+                <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
+                <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
+                <label class="label" for="flowbee-voice">FlowBee 默认音色名（可选）</label>
+                <input id="flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
+                <datalist id="flowbee-voice-options"></datalist>
+                <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制完整音色名，点歌和歌库预生成都可按次覆盖。</p>
+                <details class="setting-details">
+                  <summary>FlowBee 音色擅长音域</summary>
+                  <p class="help">每个音色独立配置。请填写完整音色名和带八度的音名，例如 F3 和 D5。</p>
+                  <div id="flowbee-voice-ranges" class="voice-list"></div>
+                  <div class="inline-actions"><button id="add-flowbee-voice-range" class="secondary" type="button">添加音色音域</button></div>
+                </details>
+              </div>
+              <div id="replicate-fields" class="setting-block" hidden>
+                <h3>Replicate</h3>
+                <label class="label" for="token">Replicate API Token <span id="key-state" class="small-status"></span></label>
+                <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+                <p class="help">留空保留已保存的 Token，也可以设置 AstrBot 进程的 <code id="token-env">REPLICATE_API_TOKEN</code> 环境变量。</p>
+                <label class="check-row"><input id="clear-token" type="checkbox">清除已保存的 Token<span class="muted">（不影响环境变量）</span></label>
+                <div class="grid two">
+                  <div><label class="label" for="model">模型</label><input id="model" type="text" required maxlength="170" spellcheck="false" disabled></div>
+                  <div><label class="label" for="model-version">固定版本（可选）</label><input id="model-version" type="text" maxlength="64" spellcheck="false" placeholder="留空用最新版本"></div>
+                </div>
+                <div class="inline-actions"><button id="check" class="secondary" type="button">检查连接</button><span id="check-result" class="small-status"></span></div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="section-head"><h2>演唱参数</h2></div>
+              <div class="grid three">
+                <div>
+                  <label class="label" for="singing-range">生成范围</label>
+                  <select id="singing-range" aria-describedby="range-help">
+                    <option value="clip">仅生成片段</option>
+                    <option value="full">整首优先</option>
+                  </select>
+                </div>
+                <div><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
+                <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
+              </div>
+              <p id="range-help" class="help"></p>
+              <div class="grid four">
+                <div>
+                  <label class="label" for="pitch-strategy">移调方式</label>
+                  <select id="pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
+                </div>
+                <div>
+                  <label class="label" for="pitch" id="pitch-label">手动移调（半音）</label>
+                  <input id="pitch" type="number" required min="-24" max="24" step="1" aria-describedby="pitch-help">
+                  <p id="pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
+                </div>
+                <div><label class="label" for="instrumental">默认伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
+                <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
+              </div>
+              <p id="auto-pitch-help" class="help" hidden></p>
+              <p class="help">-60 dB 为静音（纯人声），0 为原始音量。</p>
+              <label class="check-row"><input id="allow-user-mix" type="checkbox">允许通过 AI 对话指定伴奏 / 和声</label>
+            </section>
+          </div>
+
+          <div id="settings-usage" class="settings-group" data-settings-panel hidden>
+            <section class="panel">
+              <div class="section-head"><h2>在线生成额度</h2><span id="usage" class="small-status"></span></div>
+              <div class="grid two quota-tiers">
+                <div class="grid quota-tier" role="group" aria-labelledby="full-quota-heading">
+                  <h3 id="full-quota-heading">整首</h3>
+                  <div><label class="label" for="per-user">每人</label><input id="per-user" type="number" required min="0" max="10000" step="1"></div>
+                  <div><label class="label" for="per-group">每群</label><input id="per-group" type="number" required min="0" max="10000" step="1"></div>
+                  <div><label class="label" for="total">全局</label><input id="total" type="number" required min="0" max="100000" step="1"></div>
+                </div>
+                <div class="grid quota-tier" role="group" aria-labelledby="clip-quota-heading">
+                  <h3 id="clip-quota-heading">片段</h3>
+                  <div><label class="label" for="clip-per-user">每人</label><input id="clip-per-user" type="number" required min="-1" max="10000" step="1"></div>
+                  <div><label class="label" for="clip-per-group">每群</label><input id="clip-per-group" type="number" required min="-1" max="10000" step="1"></div>
+                  <div><label class="label" for="clip-total">全局</label><input id="clip-total" type="number" required min="-1" max="100000" step="1"></div>
+                </div>
+              </div>
+              <p class="help">按最近 24 小时分别计数。0 表示不限，片段填 -1 沿用对应的整首上限数值。管理员免计额度，生成失败会释放已预留的次数。</p>
+              <div class="grid three">
+                <div><label class="label" for="cooldown">每人间隔（秒）</label><input id="cooldown" type="number" required min="0" max="86400" step="1"></div>
+                <div><label class="label" for="concurrent">同时生成</label><input id="concurrent" type="number" required min="1" max="5" step="1"></div>
+              </div>
+              <details id="usage-details" class="usage-details" data-nodirty>
+                <summary>群组和用户用量</summary>
+                <div class="usage-period">
+                  <label class="label" for="usage-period">统计范围</label>
+                  <select id="usage-period"><option value="24h">最近 24 小时</option><option value="total">累计</option></select>
+                </div>
+                <div class="grid usage-tables">
+                  <div class="usage-table" tabindex="0" aria-label="群组用量排行">
+                    <table><caption>群组</caption><thead><tr><th scope="col">群号</th><th scope="col">整首</th><th scope="col">片段</th><th scope="col">合计</th></tr></thead><tbody id="usage-groups"></tbody></table>
+                  </div>
+                  <div class="usage-table" tabindex="0" aria-label="用户用量排行">
+                    <table><caption>用户</caption><thead><tr><th scope="col">QQ 号</th><th scope="col">整首</th><th scope="col">片段</th><th scope="col">合计</th></tr></thead><tbody id="usage-users"></tbody></table>
+                  </div>
+                </div>
+              </details>
+            </section>
+          </div>
+
+          <div id="settings-replies" class="settings-group" data-settings-panel hidden>
+            <section class="panel">
+              <div class="section-head"><h2>歌库列表</h2></div>
+              <div class="grid two">
+                <div>
+                  <label class="check-row"><input id="library-image-enabled" type="checkbox" aria-describedby="library-image-help">歌库列表使用图片回复</label>
+                  <p id="library-image-help" class="help">关闭或图片生成、发送失败时，/歌库 返回文字列表。</p>
+                </div>
+                <div>
+                  <label class="check-row"><input id="library-shorten-titles" type="checkbox" aria-describedby="library-shorten-titles-help">歌库图片简写长歌名</label>
+                  <p id="library-shorten-titles-help" class="help">超出栏宽的歌名用 <code>...</code> 收尾。关闭后显示全名，每换一行多占一格。</p>
+                </div>
+              </div>
+            </section>
+            <section class="panel">
+              <div class="section-head"><h2>点歌文案</h2></div>
+              <label class="label" for="sing-pending-reply">生成中提示</label>
+              <textarea id="sing-pending-reply" rows="2" maxlength="300" aria-describedby="sing-pending-help"></textarea>
+              <p id="sing-pending-help" class="help"><code>{platform}</code> 表示生成平台。</p>
+              <div class="grid two">
+                <div>
+                  <label class="label" for="sing-ready-reply">生成完成提示</label>
+                  <textarea id="sing-ready-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
+                </div>
+                <div>
+                  <label class="label" for="sing-stored-reply">歌库播放提示</label>
+                  <textarea id="sing-stored-reply" rows="2" maxlength="300" aria-describedby="sing-track-help"></textarea>
+                </div>
+              </div>
+              <p id="sing-track-help" class="help"><code>{track}</code> 表示曲目信息，也可分别填 <code>{title}</code>（歌名）和 <code>{artist}</code>（原唱）。</p>
+              <div class="grid two">
+                <div>
+                  <label class="label" for="sing-full-limit-reply">整首额度用完提示</label>
+                  <textarea id="sing-full-limit-reply" rows="2" maxlength="300" aria-describedby="sing-quota-help"></textarea>
+                </div>
+                <div>
+                  <label class="label" for="sing-clip-limit-reply">片段额度用完提示</label>
+                  <textarea id="sing-clip-limit-reply" rows="2" maxlength="300" aria-describedby="sing-quota-help"></textarea>
+                </div>
+              </div>
+              <p id="sing-quota-help" class="help"><code>{scope}</code> 表示你、本群或全局，<code>{limit}</code> 表示该项上限。清空任一提示可恢复默认文案。</p>
+            </section>
+          </div>
+
+          <div id="settings-voices" class="settings-group" data-settings-panel hidden>
+            <section class="panel" id="library">
+              <div class="section-head"><h2>Replicate 音色库</h2><span id="voice-count" class="small-status"></span></div>
+              <p class="help">用于选择 Replicate 的在线翻唱和歌库版本。</p>
+              <div class="toolbar" data-nodirty>
+                <input id="voice-search" type="search" placeholder="搜索音色名、显示名或简介">
+                <select id="voice-gender" aria-label="按声线筛选"><option value="">全部声线</option><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select>
+                <button id="voice-add" class="secondary" type="button">＋ 添加音色</button>
+              </div>
+              <label class="label" for="default-voice">默认音色</label>
+              <select id="default-voice"></select>
+              <div id="voice-editor" class="editor" data-nodirty hidden>
+                <h4 id="editor-title">添加音色</h4>
+                <div class="grid three">
+                  <div><label class="label" for="v-name">音色名（点歌时输入）</label><input id="v-name" type="text" maxlength="32" spellcheck="false" placeholder="如 xiaoxue"></div>
+                  <div><label class="label" for="v-label">显示名</label><input id="v-label" type="text" maxlength="40" placeholder="如 小雪"></div>
+                  <div><label class="label" for="v-gender">声线</label><select id="v-gender"><option value="female">女声</option><option value="male">男声</option><option value="other">其他</option></select></div>
+                </div>
+                <label class="label" for="v-source">模型来源</label>
+                <select id="v-source">
+                  <option value="local">上传本地文件</option>
+                  <option value="link">HTTPS zip 直链</option>
+                </select>
+                <div id="v-source-local">
+                  <p id="v-local-current" class="help" hidden>已上传本地音色。选择新的文件即可替换。</p>
+                  <div class="grid two">
+                    <div><label class="label" for="v-pth">RVC v2 权重（.pth）</label><input id="v-pth" type="file" accept=".pth"></div>
+                    <div><label class="label" for="v-index-file">同音色特征索引（.index，可选）</label><input id="v-index-file" type="file" accept=".index"></div>
+                  </div>
+                  <p class="help">单个文件和打包后的模型包均限 100 MB。模型保存在 AstrBot，翻唱时发送给 Replicate。</p>
+                </div>
+                <div id="v-source-link" hidden>
+                  <label class="label" for="v-url">RVC v2 模型 zip 直链</label>
+                  <input id="v-url" type="text" maxlength="2000" spellcheck="false" placeholder="https://huggingface.co/用户/仓库/resolve/main/voice.zip">
+                  <p class="help">zip 内需包含 .pth，可附带 .index。链接须能匿名下载，每个音色须用不同的 zip 文件名。</p>
+                </div>
+                <p class="help">请使用可信来源的模型文件。</p>
+                <label class="label" for="v-preview">试听音频直链（可选）</label>
+                <input id="v-preview" type="text" maxlength="2000" spellcheck="false" placeholder="https://…/sample.mp3">
+                <label class="label" for="v-desc">简介</label>
+                <input id="v-desc" type="text" maxlength="200">
+                <div class="grid three">
+                  <div>
+                    <label class="label" for="v-pitch">额外升降调（半音）</label>
+                    <input id="v-pitch" type="number" min="-24" max="24" step="1" aria-describedby="v-pitch-help">
+                    <p id="v-pitch-help" class="help">-24 到 +24。</p>
+                  </div>
+                  <div><label class="label" for="v-index">index_rate（0～1）</label><input id="v-index" type="number" min="0" max="1" step="0.01"></div>
+                  <div><label class="label" for="v-protect">protect（0～0.5）</label><input id="v-protect" type="number" min="0" max="0.5" step="0.01"></div>
+                </div>
+                <div class="grid two">
+                  <div><label class="label" for="v-vocal-low">擅长的最低音</label><input id="v-vocal-low" type="text" maxlength="8" spellcheck="false" placeholder="如 F3"></div>
+                  <div><label class="label" for="v-vocal-high">擅长的最高音</label><input id="v-vocal-high" type="text" maxlength="8" spellcheck="false" placeholder="如 D5"></div>
+                </div>
+                <label class="check-row"><input id="v-enabled" type="checkbox">启用该音色</label>
+                <p id="v-editor-status" class="notice" role="status" hidden></p>
+                <div class="inline-actions end"><button id="editor-cancel" class="quiet" type="button">取消</button><button id="editor-apply" class="secondary" type="button">确定</button></div>
+              </div>
+              <div id="voice-list" class="voice-list"></div>
+            </section>
+          </div>
+        </fieldset>
+        <div class="save-bar">
+          <span id="save-state" class="small-status" role="status">正在读取设置…</span>
+          <div class="save-actions">
+            <button id="reload-settings" class="secondary" type="button" disabled>重新读取</button>
+            <button id="save" class="primary" type="submit" disabled>保存全部设置</button>
+          </div>
         </div>
       </form>
-      <section id="stored-generation" class="stored-generation" aria-labelledby="stored-job-heading" hidden>
-        <div class="section-head"><h4 id="stored-job-heading">生成任务</h4><span id="stored-job-count" class="small-status"></span></div>
-        <ul id="stored-jobs" class="stored-jobs" aria-live="polite"></ul>
-      </section>
-      <div class="toolbar stored-toolbar">
-        <input id="stored-search" type="search" aria-label="搜索已入库歌曲" placeholder="搜索歌名、备注、原唱、版本或音色">
-        <button id="stored-renumber" class="secondary" type="button" disabled>整理序号</button>
-      </div>
-      <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"></ul>
-      <dialog id="stored-renumber-dialog" class="stored-dialog" aria-labelledby="stored-renumber-title" aria-describedby="stored-renumber-message">
-        <form method="dialog">
-          <h3 id="stored-renumber-title">整理歌库序号</h3>
-          <p id="stored-renumber-message">全库歌曲将按首版点歌时间从早到晚排序，主编号从 #1 连续重排。原有的点歌编号可能指向其他歌曲。</p>
-          <p class="help">导入歌曲按入库时间排序。缺少原始时间的旧版本按现存文件时间估算。</p>
-          <div class="inline-actions end">
-            <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
-            <button class="primary" type="submit" value="renumber">确认整理</button>
-          </div>
-        </form>
-      </dialog>
-      <dialog id="stored-remark-dialog" class="stored-dialog" aria-labelledby="stored-remark-heading">
-        <form id="stored-remark-form">
-          <h3 id="stored-remark-heading">编辑歌曲备注</h3>
-          <p id="stored-remark-song" class="help"></p>
-          <label class="label" for="stored-remark-input">备注名</label>
-          <input id="stored-remark-input" type="text" maxlength="80" aria-describedby="stored-remark-hint" autofocus>
-          <p id="stored-remark-hint" class="help">留空保存会恢复原曲名。</p>
-          <p id="stored-remark-status" class="help" role="status" hidden></p>
-          <div class="inline-actions end">
-            <button id="stored-remark-cancel" class="secondary" type="button">取消</button>
-            <button id="stored-remark-save" class="primary" type="submit">保存备注</button>
-          </div>
-        </form>
-      </dialog>
-      <dialog id="version-dialog" class="stored-dialog version-dialog" aria-labelledby="version-heading">
-        <form id="version-form">
-          <h3 id="version-heading">生成新版本</h3>
-          <p id="version-song" class="help"></p>
-          <div class="grid three">
-            <div><label class="label" for="version-name">版本名称（可选）</label><input id="version-name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
-            <div><label class="label" for="version-provider">生成平台</label><select id="version-provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
-            <div><label class="label" for="version-scope">生成范围</label><select id="version-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
-          </div>
-          <div id="version-flowbee-field">
-            <label class="label" for="version-flowbee-voice">FlowBee 音色名（可选）</label>
-            <input id="version-flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false">
-          </div>
-          <div id="version-replicate-field" hidden>
-            <label class="label" for="version-replicate-voice">Replicate 音色</label>
-            <select id="version-replicate-voice" required></select>
-          </div>
-          <div class="grid version-pair" id="version-clip-fields">
-            <div><label class="label" for="version-start">片段开始（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
-            <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
-          </div>
-          <div class="grid four">
-            <div>
-              <label class="label" for="version-pitch-strategy">移调方式</label>
-              <select id="version-pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
-            </div>
-            <div>
-              <label class="label" for="version-pitch" id="version-pitch-label">手动移调（半音）</label>
-              <input id="version-pitch" type="number" required min="-24" max="24" step="1" aria-describedby="version-pitch-help">
-              <p id="version-pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
-            </div>
-            <div><label class="label" for="version-instrumental">伴奏音量（dB）</label><input id="version-instrumental" type="number" required min="-60" max="12" step="1"></div>
-            <div><label class="label" for="version-backup">和声音量（dB）</label><input id="version-backup" type="number" required min="-60" max="12" step="1"></div>
-          </div>
-          <p id="version-auto-pitch-help" class="help" hidden></p>
-          <p id="version-help" class="help" role="status"></p>
-          <div class="inline-actions end">
-            <button id="version-cancel" class="secondary" type="button">取消</button>
-            <button id="version-generate" class="primary" type="submit">生成并入库</button>
-            <button id="version-save-copy" class="secondary" type="submit" hidden>另存为新版本</button>
-          </div>
-        </form>
-      </dialog>
-      <dialog id="stored-delete-dialog" class="stored-dialog" aria-labelledby="stored-delete-title" aria-describedby="stored-delete-message">
-        <form method="dialog">
-          <h3 id="stored-delete-title">删除版本</h3>
-          <p id="stored-delete-message"></p>
-          <div class="inline-actions end">
-            <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
-            <button class="secondary danger" type="submit" value="delete">确认删除</button>
-          </div>
-        </form>
-      </dialog>
-    </section>
+    </div>
 
-    <section class="panel preview-panel" id="library-preview">
-      <div class="section-head"><h3>歌库预览</h3></div>
-      <div class="grid preview-grid">
-        <div><label class="label" for="preview-song">歌曲</label><select id="preview-song" disabled><option>正在读取…</option></select></div>
-        <div><label class="label" for="preview-version">版本</label><select id="preview-version" disabled></select></div>
-        <div><button id="preview-play" class="primary" type="button" disabled>试听</button></div>
-      </div>
-      <p id="preview-status" class="help" role="status" aria-live="polite"></p>
-      <div id="preview-player-area" hidden><audio id="preview-player" controls></audio><a id="preview-download" download>下载 MP3</a></div>
-    </section>
+    <div id="song-library" class="library-workspace" hidden>
+      <section class="panel stored-panel" aria-labelledby="stored-heading">
+        <div class="section-head"><h2 id="stored-heading">歌库</h2><span id="stored-count" class="small-status">正在读取…</span></div>
+        <details class="stored-add">
+          <summary>添加歌曲</summary>
+          <form id="stored-form">
+            <div class="grid three">
+              <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
+              <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
+              <div><label class="label" for="stored-voice">翻唱音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
+            </div>
+            <div class="grid stored-fields">
+              <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
+              <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
+              <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
+            </div>
+            <div class="inline-actions">
+              <button id="stored-import" class="primary" type="submit" disabled>导入歌库</button>
+              <button id="stored-generate" class="secondary" type="button" disabled>生成并入库</button>
+            </div>
+          </form>
+        </details>
+        <p id="stored-status" class="small-status stored-status" role="status" aria-live="polite"></p>
+        <section id="stored-generation" class="stored-generation" aria-labelledby="stored-job-heading" hidden>
+          <div class="section-head"><h3 id="stored-job-heading">生成任务</h3><span id="stored-job-count" class="small-status"></span></div>
+          <ul id="stored-jobs" class="stored-jobs" aria-live="polite"></ul>
+        </section>
+        <div class="toolbar stored-toolbar">
+          <div id="stored-filter" class="scope-filter" role="group" aria-label="按版本类型筛选">
+            <label><input type="radio" name="stored-filter" value="all" checked><span>全部</span></label>
+            <label><input type="radio" name="stored-filter" value="full"><span>整曲</span></label>
+            <label><input type="radio" name="stored-filter" value="clip"><span>片段</span></label>
+          </div>
+          <input id="stored-search" type="search" aria-label="按歌名、原唱、备注、版本或音色搜索" placeholder="搜索歌名、备注或版本">
+          <button id="stored-renumber" class="secondary" type="button" disabled>整理序号</button>
+        </div>
+        <p id="stored-results" class="small-status stored-results" role="status"></p>
+        <ul id="stored-list" class="stored-list" aria-label="已入库歌曲" tabindex="0"></ul>
+        <dialog id="stored-renumber-dialog" class="stored-dialog" aria-labelledby="stored-renumber-title" aria-describedby="stored-renumber-message">
+          <form method="dialog">
+            <h3 id="stored-renumber-title">整理歌库序号</h3>
+            <p id="stored-renumber-message">全库歌曲将按首版点歌时间从早到晚排序，主编号从 #1 连续重排。原有的点歌编号可能指向其他歌曲。</p>
+            <p class="help">导入歌曲按入库时间排序。缺少原始时间的旧版本按现存文件时间估算。</p>
+            <div class="inline-actions end">
+              <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
+              <button class="primary" type="submit" value="renumber">确认整理</button>
+            </div>
+          </form>
+        </dialog>
+        <dialog id="stored-remark-dialog" class="stored-dialog" aria-labelledby="stored-remark-heading">
+          <form id="stored-remark-form">
+            <h3 id="stored-remark-heading">编辑歌曲备注</h3>
+            <p id="stored-remark-song" class="help"></p>
+            <label class="label" for="stored-remark-input">备注名</label>
+            <input id="stored-remark-input" type="text" maxlength="80" aria-describedby="stored-remark-hint" autofocus>
+            <p id="stored-remark-hint" class="help">留空保存会恢复原曲名。</p>
+            <p id="stored-remark-status" class="help" role="status" hidden></p>
+            <div class="inline-actions end">
+              <button id="stored-remark-cancel" class="secondary" type="button">取消</button>
+              <button id="stored-remark-save" class="primary" type="submit">保存备注</button>
+            </div>
+          </form>
+        </dialog>
+        <dialog id="version-dialog" class="stored-dialog version-dialog" aria-labelledby="version-heading">
+          <form id="version-form">
+            <h3 id="version-heading">生成新版本</h3>
+            <p id="version-song" class="help"></p>
+            <div class="grid three">
+              <div><label class="label" for="version-name">版本名称（可选）</label><input id="version-name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
+              <div><label class="label" for="version-provider">生成平台</label><select id="version-provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
+              <div><label class="label" for="version-scope">生成范围</label><select id="version-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
+            </div>
+            <div id="version-flowbee-field">
+              <label class="label" for="version-flowbee-voice">FlowBee 音色名（可选）</label>
+              <input id="version-flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false">
+            </div>
+            <div id="version-replicate-field" hidden>
+              <label class="label" for="version-replicate-voice">Replicate 音色</label>
+              <select id="version-replicate-voice" required></select>
+            </div>
+            <div class="grid version-pair" id="version-clip-fields">
+              <div><label class="label" for="version-start">片段开始（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
+              <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
+            </div>
+            <div class="grid four">
+              <div>
+                <label class="label" for="version-pitch-strategy">移调方式</label>
+                <select id="version-pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
+              </div>
+              <div>
+                <label class="label" for="version-pitch" id="version-pitch-label">手动移调（半音）</label>
+                <input id="version-pitch" type="number" required min="-24" max="24" step="1" aria-describedby="version-pitch-help">
+                <p id="version-pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
+              </div>
+              <div><label class="label" for="version-instrumental">伴奏音量（dB）</label><input id="version-instrumental" type="number" required min="-60" max="12" step="1"></div>
+              <div><label class="label" for="version-backup">和声音量（dB）</label><input id="version-backup" type="number" required min="-60" max="12" step="1"></div>
+            </div>
+            <p id="version-auto-pitch-help" class="help" hidden></p>
+            <p id="version-help" class="help" role="status"></p>
+            <div class="inline-actions end">
+              <button id="version-cancel" class="secondary" type="button">取消</button>
+              <button id="version-generate" class="primary" type="submit">生成并入库</button>
+              <button id="version-save-copy" class="secondary" type="submit" hidden>另存为新版本</button>
+            </div>
+          </form>
+        </dialog>
+        <dialog id="stored-delete-dialog" class="stored-dialog" aria-labelledby="stored-delete-title" aria-describedby="stored-delete-message">
+          <form method="dialog">
+            <h3 id="stored-delete-title">删除版本</h3>
+            <p id="stored-delete-message"></p>
+            <div class="inline-actions end">
+              <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
+              <button class="secondary danger" type="submit" value="delete">确认删除</button>
+            </div>
+          </form>
+        </dialog>
+      </section>
+
+      <section class="panel preview-panel" id="library-preview">
+        <div class="section-head"><h2>歌库预览</h2></div>
+        <div class="grid preview-grid">
+          <div><label class="label" for="preview-song">歌曲</label><select id="preview-song" disabled><option>正在读取…</option></select></div>
+          <div><label class="label" for="preview-version">版本</label><select id="preview-version" disabled></select></div>
+          <div><button id="preview-play" class="primary" type="button" disabled>试听</button></div>
+        </div>
+        <p id="preview-status" class="help" role="status" aria-live="polite"></p>
+        <div id="preview-player-area" hidden><audio id="preview-player" controls></audio><a id="preview-download" download>下载 MP3</a></div>
+      </section>
+    </div>
   </main>
   <script type="module" src="./app.js"></script>
 </body>

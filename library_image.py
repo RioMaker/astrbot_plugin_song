@@ -209,6 +209,13 @@ def render_list(rows, start=0, *, shorten_titles=True, caption=""):
         fill=_GOLD,
         anchor="lm",
     )
+    draw.text(
+        (_WIDTH - _MARGIN - 3, table_bottom + 29),
+        "分类  /歌库 整曲  ·  /歌库 片段",
+        font=label_font,
+        fill=_MUTED,
+        anchor="rm",
+    )
     with BytesIO() as output:
         canvas.save(output, "PNG")
         return output.getvalue(), count

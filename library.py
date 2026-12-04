@@ -299,11 +299,13 @@ def primary_versions(songs):
     return sorted(selected.values(), key=lambda song: song.number)
 
 
-def search(songs, keyword, *, include_voice=True, recordings_only=False):
+def search(songs, keyword, *, include_voice=True, recordings_only=False, scope=None):
     if recordings_only:
         songs = primary_versions(songs)
-        if is_reference(keyword):
-            return [song for song in songs if song.command_reference == keyword]
+    if scope is not None:
+        songs = [song for song in songs if song.scope == scope]
+    if recordings_only and is_reference(keyword):
+        return [song for song in songs if song.command_reference == keyword]
     key = text_key(keyword)
     return [
         song

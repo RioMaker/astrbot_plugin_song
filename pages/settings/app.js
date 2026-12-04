@@ -1,5 +1,7 @@
 const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
 const $ = (id) => document.getElementById(id);
+const settingsPanels = [...document.querySelectorAll("[data-settings-panel]")];
+const settingsLinks = [...$("settings-nav").querySelectorAll("a")];
 const GENDER = { female: "女声", male: "男声", other: "其他" };
 const NAME_RE = /^[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}$/;
 const EDITOR = [
@@ -42,6 +44,37 @@ let editing = -1;
 let versionDraft = null;
 let previewURL = null;
 let previewRequest = 0;
+let settingsPanel = settingsPanels[0];
+
+function showWorkspace(route) {
+  const libraryOpen = route === "song-library";
+  const nextPanel = settingsPanels.find((panel) => panel.id === route) || settingsPanel;
+  const changed = $("settings-workspace").hidden !== libraryOpen || nextPanel !== settingsPanel;
+  settingsPanel = nextPanel;
+  $("settings-workspace").hidden = libraryOpen;
+  $("song-library").hidden = !libraryOpen;
+
+  const settingsHash = `#${settingsPanel.id}`;
+  $("nav-settings").href = settingsHash;
+  $("nav-settings").setAttribute("aria-current", libraryOpen ? "false" : "page");
+  $("nav-library").setAttribute("aria-current", libraryOpen ? "page" : "false");
+  for (const panel of settingsPanels) panel.hidden = panel !== settingsPanel;
+  for (const link of settingsLinks) {
+    link.setAttribute("aria-current", link.hash === settingsHash ? "location" : "false");
+  }
+  return changed;
+}
+
+function revealSettingsPanel(panel) {
+  if (!panel.hidden) return;
+  showWorkspace(panel.id);
+  window.location.hash = panel.id;
+}
+
+showWorkspace(window.location.hash.slice(1));
+window.addEventListener("hashchange", () => {
+  if (showWorkspace(window.location.hash.slice(1))) window.scrollTo(0, 0);
+});
 
 function notice(message, error = false) {
   $("notice").textContent = message;
@@ -609,10 +642,19 @@ $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy || !state) return;
   if (!$("voice-editor").hidden) {
-    notice("请先点击「确定」或「取消」完成音色编辑。", true);
+    revealSettingsPanel($("settings-voices"));
+    editorStatus("请先点击「确定」或「取消」完成音色编辑。", true);
+    $("v-editor-status").scrollIntoView({ block: "nearest" });
     return;
   }
-  if (!$("settings-form").reportValidity()) return;
+  const invalid = event.currentTarget.querySelector(":is(input, select, textarea):invalid");
+  if (invalid) {
+    revealSettingsPanel(invalid.closest("[data-settings-panel]"));
+    const details = invalid.closest("details");
+    if (details) details.open = true;
+    event.currentTarget.reportValidity();
+    return;
+  }
   const updated = changes();
   const useFlowBee = updated.generation_provider === "flowbee";
   const payload = {
@@ -628,6 +670,7 @@ $("settings-form").addEventListener("submit", async (event) => {
     notice("设置已保存，新的点歌请求和随心唱会使用最新设置。");
   } catch (error) {
     notice(error.message || "保存失败，请重试。", true);
+    $("notice").scrollIntoView({ block: "nearest" });
   } finally {
     setBusy(false);
     $("save").textContent = "保存全部设置";
@@ -764,11 +807,16 @@ function storedVersionRow(song) {
 
 function renderStoredSongs() {
   const query = $("stored-search").value.trim().toLowerCase();
+  const scope = $("stored-filter").querySelector("input:checked").value;
   const list = $("stored-list");
   const recordings = storedRecordings();
   const content = document.createDocumentFragment();
+  let shownRecordings = 0;
+  let shownVersions = 0;
   for (const versions of recordings.values()) {
-    if (query && !versions.some((song) => [
+    const visibleVersions = scope === "all" ? versions : versions.filter((song) => song.scope === scope);
+    if (!visibleVersions.length) continue;
+    if (query && !visibleVersions.some((song) => [
       song.title, song.original_title, song.artist, song.netease_id, song.voice, song.version_name,
       `#${song.number}`, storedVersionNumber(song), song.reference,
     ].join(" ").toLowerCase().includes(query))) continue;
@@ -786,14 +834,19 @@ function renderStoredSongs() {
     actions.append(remark, add);
     header.append(identity, actions);
     const listVersions = el("ul", "stored-versions");
-    listVersions.append(...versions.map(storedVersionRow));
+    listVersions.append(...visibleVersions.map(storedVersionRow));
     recording.append(header, listVersions);
     content.append(recording);
+    shownRecordings++;
+    shownVersions += visibleVersions.length;
   }
-  if (!content.childNodes.length) {
+  if (!shownRecordings) {
     content.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
   }
   list.replaceChildren(content);
+  $("stored-results").textContent = scope !== "all" || query
+    ? `筛选结果 ${shownRecordings} 首 · ${shownVersions} 个版本`
+    : "";
   const totalBytes = storedSongs.reduce((total, song) => total + song.size_bytes, 0);
   $("stored-count").textContent = `${recordings.size} 首 · ${storedSongs.length} 个版本 · 音频总占用 ${formatAudioSize(totalBytes)}`;
   updateStoredControls();
@@ -941,7 +994,13 @@ renumberDialog.addEventListener("close", async () => {
   }
 });
 
-$("stored-search").addEventListener("input", renderStoredSongs);
+function updateStoredFilter() {
+  renderStoredSongs();
+  $("stored-list").scrollTop = 0;
+}
+
+$("stored-search").addEventListener("input", updateStoredFilter);
+$("stored-filter").addEventListener("change", updateStoredFilter);
 $("stored-file").addEventListener("change", () => {
   const file = $("stored-file").files[0];
   if (file && !$("stored-title").value.trim()) {
@@ -1283,5 +1342,6 @@ async function initialize() {
 initialize().catch((error) => {
   $("connection").textContent = "连接未完成";
   $("connection").className = "badge error";
-  notice(error.message || "无法读取配置，请刷新页面。", true);
+  $("warnings").textContent = error.message || "无法读取配置，请刷新页面。";
+  $("warnings").hidden = false;
 });
