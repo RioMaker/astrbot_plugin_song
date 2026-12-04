@@ -171,3 +171,131 @@ async def test_library_retries_an_unavailable_title_lookup(
         "#1 晴天（整首）"
     ]
     assert detail.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("provider", "source_id"), [("replicate", "123"), ("flowbee", "")]
+)
+async def test_translated_request_replays_the_generated_audio(
+    plugin, monkeypatch, tmp_path, provider, source_id
+):
+    instance = plugin.instance
+    plugin.config.update(generation_provider=provider, flowbee_api_key="fake")
+    audio = tmp_path / "cover.mp3"
+    audio.write_bytes(b"ID3fake")
+    sing = AsyncMock(
+        return_value=plugin.singer.Cover(
+            audio, "夜に駆ける", "YOASOBI", "小雪", 25, False, netease_id=source_id
+        )
+    )
+    monkeypatch.setattr(instance.singer, "sing", sing)
+    monkeypatch.setattr(instance.singer, "session", AsyncMock(return_value=None))
+    search = AsyncMock(
+        return_value={
+            "result": {
+                "songs": [
+                    {
+                        "id": 456,
+                        "name": "夜に駆ける",
+                        "alias": ["向夜晚奔去"],
+                        "artists": [{"name": "其他歌手"}],
+                    },
+                    {
+                        "id": 123,
+                        "name": "夜に駆ける",
+                        "transNames": ["向夜晚奔去"],
+                        "artists": [{"name": "YOASOBI"}],
+                    },
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(plugin.main.netease, "_json", search)
+
+    original = Event("/点歌 夜に駆ける")
+    assert "生成" in [reply async for reply in instance.command_sing(original)][0]
+    await asyncio.gather(*list(instance._tasks))
+    (stored,) = await instance.library.songs()
+    search.assert_not_awaited()
+
+    translated = Event("/点歌 向夜晚奔去 YOASOBI")
+    assert "歌库" in [reply async for reply in instance.command_sing(translated)][0]
+    await asyncio.gather(*list(instance._tasks))
+    (record,) = translated.sent
+    assert isinstance(record, Record) and record.file == str(stored.path)
+
+    instance.library = type(instance.library)(instance.library.root)
+    assert [
+        reply async for reply in instance.command_library(Event("/歌库 向夜晚奔去"))
+    ] == ["#1 夜に駆ける（片段）"]
+    event = Event()
+    assert "歌库" in await instance.sing_song_tool(event, "向夜晚奔去")
+    await asyncio.gather(*list(instance._tasks))
+    (record,) = event.sent
+    assert isinstance(record, Record) and record.file == str(stored.path)
+    search.assert_awaited_once_with(
+        None,
+        plugin.main.netease.SEARCH_URL,
+        {"s": "向夜晚奔去 YOASOBI", "type": "1", "limit": "8"},
+    )
+    sing.assert_awaited_once()
+    assert (await instance.usage.summary())["total_24h"] == 1
+
+
+async def test_translated_catalog_lookup_uses_the_source_id_and_default_version(
+    plugin, monkeypatch, tmp_path
+):
+    instance = plugin.instance
+    plugin.config["library_only"] = True
+    audio = tmp_path / "cover.mp3"
+    audio.write_bytes(b"ID3fake")
+    await save_old_version(instance.library, audio, "夜に駆ける", source="123")
+    default = await save_old_version(
+        instance.library, audio, "夜に駆ける", source="123", full=False
+    )
+    await asyncio.to_thread(instance.library.set_default, default, True)
+    monkeypatch.setattr(instance.singer, "session", AsyncMock(return_value=None))
+    search = AsyncMock(
+        return_value=[plugin.main.netease.Song("123", "夜に駆ける", "YOASOBI", 240)]
+    )
+    monkeypatch.setattr(plugin.main.netease, "search", search)
+
+    event = Event("/点歌 奔向夜晚")
+    assert "歌库" in [reply async for reply in instance.command_sing(event)][0]
+    await asyncio.gather(*list(instance._tasks))
+    (record,) = event.sent
+    assert isinstance(record, Record) and record.file == str(default.path)
+    assert not plugin.fake.calls
+    assert (await instance.usage.summary())["total_24h"] == 0
+
+
+@pytest.mark.parametrize("lookup_failed", [False, True])
+async def test_search_miss_still_generates_without_reusing_a_different_source(
+    plugin, monkeypatch, tmp_path, lookup_failed
+):
+    instance = plugin.instance
+    audio = tmp_path / "old.mp3"
+    audio.write_bytes(b"ID3old")
+    older = instance.library.new_song(
+        {"title": "夜に駆ける", "artist": "YOASOBI", "netease_id": "456"},
+        origin="online",
+        full_song=True,
+    )
+    await instance.library.save_generated(older, audio)
+    monkeypatch.setattr(instance.singer, "session", AsyncMock(return_value=None))
+    search = AsyncMock(
+        return_value=[
+            plugin.main.netease.Song(
+                "123", "夜に駆ける", "YOASOBI", 240, ("向夜晚奔去",)
+            ),
+            plugin.main.netease.Song("456", "夜に駆ける (Live)", "YOASOBI", 245),
+        ],
+        side_effect=asyncio.TimeoutError if lookup_failed else None,
+    )
+    monkeypatch.setattr(plugin.main.netease, "search", search)
+
+    event = Event("/点歌 向夜晚奔去")
+    assert "生成" in [reply async for reply in instance.command_sing(event)][0]
+    await asyncio.gather(*list(instance._tasks))
+    assert len(plugin.fake.calls) == 1
+    search.assert_awaited_once()

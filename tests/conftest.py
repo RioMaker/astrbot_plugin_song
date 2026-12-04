@@ -5,6 +5,7 @@ import logging
 import sys
 import types
 from dataclasses import dataclass
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -180,6 +181,7 @@ def plugin(tmp_path, monkeypatch):
     monkeypatch.delitem(sys.modules, "astrbot_plugin_song.main", raising=False)
     main = importlib.import_module("astrbot_plugin_song.main")
     singer = importlib.import_module("astrbot_plugin_song.singer")
+    monkeypatch.setattr(main.netease, "_json", AsyncMock(return_value={}))
 
     config = Config(
         replicate_api_token=TOKEN,

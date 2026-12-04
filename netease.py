@@ -57,6 +57,7 @@ class Song:
     title: str
     artist: str
     duration: int
+    aliases: tuple[str, ...] = ()
 
     @property
     def url(self):
@@ -99,11 +100,23 @@ def title_score(query, title):
     return max(0.1, base - 0.2) if _VARIANT.search(found) else base
 
 
+def _song_score(query, song):
+    wanted = _normalized(query)
+    artist = _normalized(song.artist)
+    titles = (song.title, *song.aliases)
+    if artist and any(
+        wanted in (_normalized(title) + artist, artist + _normalized(title))
+        for title in titles
+    ):
+        return 1.0
+    return max(title_score(query, title) for title in titles)
+
+
 def rank(query, songs):
     """Drop unusable uploads, then order by title match; ties keep source order."""
     keep_unusable = bool(_UNUSABLE.search(query or ""))
     usable = [s for s in songs if keep_unusable or not _UNUSABLE.search(s.title)]
-    return sorted(usable, key=lambda s: title_score(query, s.title), reverse=True)
+    return sorted(usable, key=lambda s: _song_score(query, s), reverse=True)
 
 
 async def _json(session, url, params):
@@ -181,9 +194,21 @@ def _parse_songs(rows):
                 duration=int(duration) // 1000
                 if isinstance(duration, (int, float)) and math.isfinite(duration)
                 else 0,
+                aliases=_song_aliases(item),
             )
         )
     return found
+
+
+def _song_aliases(item):
+    titles = []
+    for field in ("transNames", "tns", "alias", "alia"):
+        values = item.get(field)
+        if isinstance(values, list):
+            titles.extend(value.strip() for value in values if isinstance(value, str))
+    if isinstance(translation := item.get("transName"), str):
+        titles.append(translation.strip())
+    return tuple(dict.fromkeys(filter(None, titles)))
 
 
 async def _player_row(session, song_id):

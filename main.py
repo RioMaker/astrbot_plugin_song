@@ -49,6 +49,7 @@ LIBRARY_PAGE_SIZE = 12
 LIBRARY_JOB_LIMIT = 2
 LIBRARY_JOB_HISTORY = 5
 LIBRARY_TITLE_RETRY_SECONDS = 30
+LIBRARY_SEARCH_TIMEOUT = 4
 GROUP_LIST_TIMEOUT = 3
 SPONTANEOUS_SEND_TIMEOUT = 60
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
@@ -197,7 +198,6 @@ class SongPlugin(Star):
         self, event, settings, song, voice_name="", mix=None, *, command_request=False
     ):
         reference = library.is_reference(song)
-        include_voice = not (event.get_group_id() or command_request)
         mix = mix if settings.allow_user_mix and mix else {}
         mix_key = ""
         if mix:
@@ -211,86 +211,150 @@ class SongPlugin(Star):
             aliases = (voice.name, voice.label) if voice else ()
         else:
             aliases = (settings.flowbee_voice,)
-        async with self._library_lock:
-            songs = await self.library.songs()
-            matches = library.matches(
-                songs,
-                song,
-                voices=(voice_name, *aliases) if voice_name else (),
-                default_voices=aliases if not voice_name else (),
-                mix_key=mix_key,
-                recordings_only=command_request,
-            )
-            if len(matches) > 1:
-                if not command_request:
-                    return "歌库匹配到多个结果，请调用 confirm_song 获取候选，再用对应的 reference 点播。"
-                listed = "\n".join(
-                    f"{item.command_reference} {item.label(include_voice=include_voice)}"
-                    for item in matches[:5]
-                )
-                return f"歌库匹配到多首歌曲，可用 /点歌 #编号 选择一首。\n{listed}"
-            track = matches[0] if matches else None
-            by_number = track is not None and track.command_reference == song
-            if (
-                track
-                and reference
-                and not by_number
-                and track.scope == "clip"
-                and not track.is_default
-                and not track.managed
-            ):
-                track = next(
-                    (
-                        item
-                        for item in songs
-                        if item.full_song and library.same_version(item, track)
-                    ),
-                    track,
-                )
-            if track and reference and track.mix_key and settings.allow_user_mix:
-                mix = track.mix()
-                mix_key = track.mix_key if mix else ""
-            if track and (
-                by_number
-                or track.full_song
-                or track.is_default
-                or track.managed
-                or settings.library_only
-                or not settings.full_song
-                or track.scope == "unknown"
-                or (track.mix_key and not mix)
-            ):
+        match_options = {
+            "voices": (voice_name, *aliases) if voice_name else (),
+            "default_voices": aliases if not voice_name else (),
+            "mix_key": mix_key,
+            "recordings_only": command_request,
+        }
+        source = None
+        source_checked = False
+        while True:
+            async with self._library_lock:
+                songs = await self.library.songs()
+                matches = library.matches(songs, song, **match_options)
+                if not matches and source is not None:
+                    matches = library.matches(
+                        songs, song, source_song=source, **match_options
+                    )
+                    if matches:
+                        try:
+                            await asyncio.to_thread(
+                                self.library.cache_aliases,
+                                {track.recording_key for track in matches},
+                                (source.title, *source.aliases),
+                            )
+                        except sqlite3.Error as exc:
+                            logger.warning("[点歌] 无法保存歌曲译名：%s", exc)
+                if command_request and not matches and not reference:
+                    first_word, *extra = song.split(maxsplit=1)
+                    if extra and library.is_reference(first_word):
+                        return SING_USAGE
+                    if _EFFECT_ARGUMENT.search(song):
+                        return f"指令点歌使用已保存的演唱设置。{SING_USAGE}"
                 if (
-                    track.full_song
-                    and track.origin == "online"
-                    and any(
-                        item.generated_clip and library.same_version(item, track)
+                    matches
+                    or source_checked
+                    or reference
+                    or len(song) > 80
+                    or netease.song_id_from_url(song)
+                    or not any(
+                        item.netease_id or (item.artist and not item.title_from_query)
                         for item in songs
                     )
                 ):
-                    self._spawn(self._cleanup_clips(track))
-                return self._play_stored(event, settings, track, include_voice)
-            if reference and not track:
-                return LIBRARY_MISS
-            if command_request and not track:
-                first_word, *extra = song.split(maxsplit=1)
-                if extra and library.is_reference(first_word):
-                    return SING_USAGE
-                if _EFFECT_ARGUMENT.search(song):
-                    return f"指令点歌使用已保存的演唱设置。{SING_USAGE}"
-            if settings.library_only:
-                return LIBRARY_MISS
-            return await self._submit(
-                event,
-                settings,
-                song,
-                voice_name,
-                mix,
-                mix_key,
-                track,
-                command_request=command_request,
-                include_voice=include_voice,
+                    return await self._serve_song_request(
+                        event,
+                        settings,
+                        song,
+                        voice_name,
+                        mix,
+                        mix_key,
+                        songs,
+                        matches,
+                        command_request=command_request,
+                    )
+            # Keep playback and library edits available during the online lookup.
+            source = await self._lookup_recording(song)
+            source_checked = True
+
+    async def _lookup_recording(self, query):
+        try:
+            songs = await asyncio.wait_for(
+                netease.search(await self.singer.session(), query, 8),
+                LIBRARY_SEARCH_TIMEOUT,
             )
+        except (MusicError, asyncio.TimeoutError):
+            return None
+        return next(iter(netease.rank(query, songs)), None)
+
+    async def _serve_song_request(
+        self,
+        event,
+        settings,
+        song,
+        voice_name,
+        mix,
+        mix_key,
+        songs,
+        matches,
+        *,
+        command_request,
+    ):
+        reference = library.is_reference(song)
+        include_voice = not (event.get_group_id() or command_request)
+        if len(matches) > 1:
+            if not command_request:
+                return "歌库匹配到多个结果，请调用 confirm_song 获取候选，再用对应的 reference 点播。"
+            listed = "\n".join(
+                f"{item.command_reference} {item.label(include_voice=include_voice)}"
+                for item in matches[:5]
+            )
+            return f"歌库匹配到多首歌曲，可用 /点歌 #编号 选择一首。\n{listed}"
+        track = matches[0] if matches else None
+        by_number = track is not None and track.command_reference == song
+        if (
+            track
+            and reference
+            and not by_number
+            and track.scope == "clip"
+            and not track.is_default
+            and not track.managed
+        ):
+            track = next(
+                (
+                    item
+                    for item in songs
+                    if item.full_song and library.same_version(item, track)
+                ),
+                track,
+            )
+        if track and reference and track.mix_key and settings.allow_user_mix:
+            mix = track.mix()
+            mix_key = track.mix_key if mix else ""
+        if track and (
+            by_number
+            or track.full_song
+            or track.is_default
+            or track.managed
+            or settings.library_only
+            or not settings.full_song
+            or track.scope == "unknown"
+            or (track.mix_key and not mix)
+        ):
+            if (
+                track.full_song
+                and track.origin == "online"
+                and any(
+                    item.generated_clip and library.same_version(item, track)
+                    for item in songs
+                )
+            ):
+                self._spawn(self._cleanup_clips(track))
+            return self._play_stored(event, settings, track, include_voice)
+        if (reference and not track) or settings.library_only:
+            return LIBRARY_MISS
+        return await self._submit(
+            event,
+            settings,
+            song,
+            voice_name,
+            mix,
+            mix_key,
+            track,
+            command_request=command_request,
+            include_voice=include_voice,
+        )
 
     async def _submit(
         self,

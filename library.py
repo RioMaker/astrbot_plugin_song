@@ -60,6 +60,10 @@ _CREATE_SONG_REMARKS = (
     "CREATE TABLE IF NOT EXISTS song_remarks ("
     "recording_key TEXT PRIMARY KEY, remark TEXT NOT NULL)"
 )
+_CREATE_SONG_ALIASES = (
+    "CREATE TABLE IF NOT EXISTS song_aliases (recording_key TEXT NOT NULL, "
+    "title TEXT NOT NULL, PRIMARY KEY (recording_key, title))"
+)
 
 
 def text_key(text):
@@ -153,6 +157,7 @@ class StoredSong:
     size_bytes: int = 0
     remark: str = ""
     recording_group: str = ""
+    aliases: tuple[str, ...] = ()
 
     @property
     def recording_key(self):
@@ -296,12 +301,39 @@ def search(songs, keyword, *, include_voice=True, recordings_only=False):
             f"{song.title} {song.artist} {song.voice if include_voice else ''} "
             f"{'' if recordings_only else song.reference}"
         )
-        or key in text_key(f"{song.remark} {song.artist}")
+        or any(
+            key in text_key(f"{title} {song.artist}")
+            for title in (song.remark, *song.aliases)
+        )
+    ]
+
+
+def _source_candidates(songs, source):
+    by_id = [song for song in songs if song.netease_id == source.id]
+    artist = text_key(source.artist)
+    if by_id or not artist:
+        return by_id
+    # Old entries can lack an ID. Require confirmed recording metadata there.
+    titles = {text_key(title) for title in (source.title, *source.aliases)}
+    return [
+        song
+        for song in songs
+        if not song.netease_id
+        and not song.title_from_query
+        and text_key(song.artist) == artist
+        and text_key(song.title) in titles
     ]
 
 
 def matches(
-    songs, query, *, voices=(), default_voices=(), mix_key="", recordings_only=False
+    songs,
+    query,
+    *,
+    voices=(),
+    default_voices=(),
+    mix_key="",
+    recordings_only=False,
+    source_song=None,
 ):
     reference = is_reference(query)
     if reference:
@@ -314,6 +346,8 @@ def matches(
             candidates = [song for song in songs if song.reference == query.lower()]
     elif source := song_id_from_url(query):
         candidates = [song for song in songs if song.netease_id == source]
+    elif source_song is not None:
+        candidates = _source_candidates(songs, source_song)
     else:
         key = text_key(query)
         if not key:
@@ -329,7 +363,7 @@ def matches(
                     text_key(f"{title} {song.artist}"),
                     text_key(f"{song.artist} {title}"),
                 )
-                for title in (song.title, song.remark)
+                for title in (song.title, song.remark, *song.aliases)
                 if title
             )
         ]
@@ -605,6 +639,12 @@ class SongLibrary:
         defaults = dict(db.execute("SELECT recording_key, song_id FROM song_defaults"))
         db.execute(_CREATE_SONG_REMARKS)
         remarks = dict(db.execute("SELECT recording_key, remark FROM song_remarks"))
+        db.execute(_CREATE_SONG_ALIASES)
+        aliases = {}
+        for recording_key, title in db.execute(
+            "SELECT recording_key, title FROM song_aliases"
+        ):
+            aliases.setdefault(recording_key, []).append(title)
         titles = {}
         if any(song.title_from_query and song.netease_id for song in songs):
             db.execute(_CREATE_NETEASE_TITLES)
@@ -633,6 +673,7 @@ class SongLibrary:
                     recording_group=recording_key,
                     is_default=defaults.get(recording_key) == song.id,
                     remark=remarks.get(recording_key, ""),
+                    aliases=tuple(aliases.get(recording_key, ())),
                 )
             )
         return numbered
@@ -699,6 +740,21 @@ class SongLibrary:
                 titles,
             )
         return True
+
+    def cache_aliases(self, recording_keys, titles):
+        cleaned = [
+            title
+            for text in titles
+            if (title := _clean_song_text(text)) == text and text_key(title)
+        ]
+        if cleaned:
+            with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
+                db.execute(_CREATE_SONG_ALIASES)
+                db.executemany(
+                    "INSERT INTO song_aliases (recording_key, title) VALUES (?, ?) "
+                    "ON CONFLICT(recording_key, title) DO NOTHING",
+                    ((key, title) for key in recording_keys for title in cleaned),
+                )
 
     async def songs(self):
         if not self.root.is_dir():
