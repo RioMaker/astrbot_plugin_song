@@ -21,7 +21,7 @@ _CELL_PADDING = 13
 _SCOPE_WIDTH = 67
 _SINGLE_COLUMN_ROWS = 12
 _ROW_HEIGHT = 44
-_LINE_HEIGHT = 34
+_ELLIPSIS = "..."
 _BACKDROP = "#091922"
 _INK = "#f2eee6"
 _GOLD = "#e6c998"
@@ -36,6 +36,20 @@ class _TrackRow:
     title_lines: list[str]
     scope: str
     height: int
+
+
+def _shorten_title(title, font, width):
+    if font.getlength(title) <= width:
+        return title
+    lo, hi = 0, len(title)
+    while lo + 1 < hi:
+        middle = (lo + hi) // 2
+        candidate = title[:middle].rstrip() + _ELLIPSIS
+        if font.getlength(candidate) <= width:
+            lo = middle
+        else:
+            hi = middle
+    return title[:lo].rstrip() + _ELLIPSIS
 
 
 def _wrap_title(title, font, width):
@@ -74,13 +88,12 @@ def _fit_columns(tracks, column_count, available_height):
     return (tracks[:split], tracks[split:end]), height, end
 
 
-def _draw_column(draw, rows, left, width, number_width, fonts):
+def _draw_column(draw, rows, left, width, number_width, fonts, bottom):
     song_font, number_font, label_font = fonts
     right = left + width
     number_x = left + _CELL_PADDING
     title_x = number_x + number_width
     scope_x = right - _CELL_PADDING
-    bottom = _ROWS_TOP + sum(row.height for row in rows)
     draw.rectangle((left, _TABLE_TOP, right, bottom), fill="#102630")
     draw.rectangle((left, _TABLE_TOP, right, _ROWS_TOP), fill="#17333e")
     draw.line((left, _TABLE_TOP, right, _TABLE_TOP), fill="#887456")
@@ -89,20 +102,21 @@ def _draw_column(draw, rows, left, width, number_width, fonts):
     draw.text((title_x, head_y), "歌名", font=label_font, fill=_MUTED, anchor="lm")
     draw.text((scope_x, head_y), "范围", font=label_font, fill=_MUTED, anchor="rm")
 
-    y = _ROWS_TOP
+    for y in range(_ROWS_TOP + _ROW_HEIGHT, bottom + 1, _ROW_HEIGHT):
+        draw.line((left, y, right, y), fill=_RULE)
+
+    y = _ROWS_TOP + _ROW_HEIGHT // 2
     for row in rows:
-        center_y = y + row.height // 2
         draw.text(
-            (number_x, center_y),
+            (number_x, y),
             row.reference,
             font=number_font,
             fill=_GOLD,
             anchor="lm",
         )
-        title_y = center_y - (len(row.title_lines) - 1) * _LINE_HEIGHT // 2
         for index, line in enumerate(row.title_lines):
             draw.text(
-                (title_x, title_y + index * _LINE_HEIGHT),
+                (title_x, y + index * _ROW_HEIGHT),
                 line,
                 font=song_font,
                 fill=_INK,
@@ -110,17 +124,16 @@ def _draw_column(draw, rows, left, width, number_width, fonts):
             )
         if row.scope:
             draw.text(
-                (scope_x, center_y),
+                (scope_x, y),
                 row.scope,
                 font=label_font,
                 fill=_SCOPE_COLORS[row.scope],
                 anchor="rm",
             )
         y += row.height
-        draw.line((left, y, right, y), fill=_RULE)
 
 
-def render_list(rows, start=0):
+def render_list(rows, start=0, *, shorten_titles=True, caption=""):
     """Return PNG bytes and the number of consecutive rows that fit from start."""
     # Load Pillow here so a broken installation can still serve the text list.
     from PIL import Image, ImageDraw, ImageFont
@@ -144,12 +157,18 @@ def render_list(rows, start=0):
     )
     number_width = 16 + max(widest_number, 45)
     title_width = column_width - 2 * _CELL_PADDING - number_width - _SCOPE_WIDTH
+    if title_width < song_font.getlength(_ELLIPSIS):
+        raise ValueError("歌库曲目编号太长，无法排入图片。")
 
     tracks = []
     for reference, title, scope in candidates:
         title = normalize("NFC", " ".join(title.split()))
-        lines = _wrap_title(title, song_font, title_width)
-        height = _ROW_HEIGHT + _LINE_HEIGHT * (len(lines) - 1)
+        lines = (
+            [_shorten_title(title, song_font, title_width)]
+            if shorten_titles
+            else _wrap_title(title, song_font, title_width)
+        )
+        height = _ROW_HEIGHT * len(lines)
         tracks.append(_TrackRow(reference, lines, scope, height))
     columns, body_height, count = _fit_columns(tracks, column_count, available_height)
     characters = set(
@@ -167,7 +186,11 @@ def render_list(rows, start=0):
         canvas.paste(banner, (0, 0))
     draw = ImageDraw.Draw(canvas)
     draw.text(
-        (62, 164), f"{len(rows)} 首曲目", font=song_font, fill=_MUTED, anchor="lm"
+        (62, 164),
+        caption or f"{len(rows)} 首曲目",
+        font=song_font,
+        fill=_MUTED,
+        anchor="lm",
     )
     for index, column in enumerate(columns):
         _draw_column(
@@ -177,6 +200,7 @@ def render_list(rows, start=0):
             column_width,
             number_width,
             (song_font, number_font, label_font),
+            table_bottom,
         )
     draw.text(
         (_MARGIN + 3, table_bottom + 29),

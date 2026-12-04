@@ -414,6 +414,7 @@ function render(next) {
   $("allow-private").checked = s.allow_private;
   $("library-only").checked = s.library_only;
   $("library-image-enabled").checked = s.library_image_enabled;
+  $("library-shorten-titles").checked = s.library_shorten_titles;
   $("allow-user-mix").checked = s.allow_user_mix;
   $("groups").value = s.allowed_group_ids.join("\n");
   $("admin-qq-ids").value = s.admin_qq_ids.join("\n");
@@ -521,6 +522,7 @@ function changes() {
     open_library_to_all_groups: $("open-library-to-all-groups").checked,
     library_only: $("library-only").checked,
     library_image_enabled: $("library-image-enabled").checked,
+    library_shorten_titles: $("library-shorten-titles").checked,
     allow_private: $("allow-private").checked,
     allow_user_mix: $("allow-user-mix").checked,
     allowed_group_ids: idList("groups"),

@@ -52,6 +52,7 @@ def test_qq_ids_are_normalised_and_validated(key):
         {"enabled": 1},
         {"open_library_to_all_groups": "false"},
         {"library_image_enabled": "false"},
+        {"library_shorten_titles": "false"},
         {"pitch_mode": "x"},
         {"pitch_semitones": -25},
         {"pitch_semitones": 25},

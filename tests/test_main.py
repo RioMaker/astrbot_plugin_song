@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, call
 
 from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, Image, Plain, Record
 from PIL import Image as PILImage
+from PIL import ImageColor
 
 
 async def collect(generator):
@@ -834,8 +835,174 @@ async def test_library_default_packs_many_tracks_into_one_png(plugin, monkeypatc
     lookup = Event("/歌库 #36")
     render.reset_mock()
     assert await collect(plugin.instance.command_library(lookup)) == []
-    render.assert_called_once_with([("#36", "曲目 36", "整首")], 0)
+    render.assert_called_once_with(
+        [("#36", "曲目 36", "整首")], 0, shorten_titles=True, caption=""
+    )
     assert len(lookup.sent) == 1 and isinstance(lookup.sent[0], Image)
+
+
+async def test_library_only_paginates_above_100_matches(plugin, monkeypatch, tmp_path):
+    plugin.config["library_image_enabled"] = True
+    titles = [f"收藏曲目 {number}" for number in range(1, 101)]
+    titles.extend(("收藏加曲一", "收藏加曲二", "其他歌曲"))
+    songs = [
+        plugin.main.library.StoredSong(
+            id=f"{number:016x}",
+            path=tmp_path / f"{number}.mp3",
+            title=title,
+            artist="",
+            voice="",
+            netease_id="",
+            created_at_ns=number,
+            full_song=True,
+            number=number,
+            version_number=1,
+        )
+        for number, title in enumerate(titles, 1)
+    ]
+    load = AsyncMock(return_value=songs)
+    monkeypatch.setattr(plugin.instance, "_library_songs_with_titles", load)
+    render = Mock(wraps=plugin.main.library_image.render_list)
+    monkeypatch.setattr(plugin.main.library_image, "render_list", render)
+    command = plugin.instance.command_library
+
+    exact = Event("/歌库 收藏曲目")
+    assert await collect(command(exact)) == []
+    [reply] = exact.sent
+    with PILImage.open(BytesIO(reply.data)) as png:
+        assert png.format == "PNG"
+        png.verify()
+    assert len(render.call_args.args[0]) == 100
+    assert render.call_args.kwargs["caption"] == ""
+
+    first = Event("/歌库")
+    assert await collect(command(first)) == ["下一页  /歌库 2"]
+    assert len(first.sent) == 1
+    assert [row[0] for row in render.call_args.args[0]] == [
+        f"#{number}" for number in range(1, 101)
+    ]
+    assert render.call_args.kwargs["caption"] == "103 首曲目 · 第 1/2 页"
+    next_page = Event("/歌库 2")
+    assert await collect(command(next_page)) == ["上一页  /歌库 1"]
+    assert [row[0] for row in render.call_args.args[0]] == ["#101", "#102", "#103"]
+    assert len(next_page.sent) == 1
+
+    filtered_first = Event("/歌库 收藏")
+    assert await collect(command(filtered_first)) == ["下一页  /歌库 收藏 2"]
+    second = Event("/歌库 收藏 2")
+    assert await collect(command(second)) == ["上一页  /歌库 收藏 1"]
+    assert [row[0] for row in render.call_args.args[0]] == ["#101", "#102"]
+    assert render.call_args.kwargs["caption"] == "102 首曲目 · 第 2/2 页"
+    assert len(second.sent) == 1
+
+    for page_number in (0, 3):
+        invalid = Event(f"/歌库 收藏 {page_number}")
+        assert await collect(command(invalid)) == [
+            "当前结果共 102 首，请输入 1 到 2 之间的页码。"
+        ]
+        assert not invalid.sent
+
+    plugin.config["library_image_enabled"] = False
+    text = Event("/歌库 收藏 2")
+    assert await collect(command(text)) == [
+        "#101 收藏加曲一（整首）\n#102 收藏加曲二（整首）",
+        "102 首曲目 · 第 2/2 页\n上一页  /歌库 收藏 1",
+    ]
+    assert not text.sent
+    numeric_match = "\n".join(await collect(command(Event("/歌库 收藏曲目 2"))))
+    assert numeric_match.splitlines()[0] == "#2 收藏曲目 2（整首）"
+    assert "页" not in numeric_match
+
+    load.return_value = songs[:100]
+    numeric_match = "\n".join(await collect(command(Event("/歌库 2"))))
+    assert numeric_match.splitlines()[0] == "#2 收藏曲目 2（整首）"
+    assert "页" not in numeric_match
+
+
+async def test_library_title_shortening_can_be_turned_off(plugin, monkeypatch):
+    plugin.config["library_image_enabled"] = True
+    title = "那些年我们在晚风里一起听过的歌曲" * 4
+    track = plugin.main.library.StoredSong(
+        id="0000000000000001",
+        path=Path("sample.mp3"),
+        title=title,
+        artist="",
+        voice="",
+        netease_id="",
+        created_at_ns=1,
+        full_song=True,
+        number=1,
+        version_number=1,
+    )
+    monkeypatch.setattr(
+        plugin.instance, "_library_songs_with_titles", AsyncMock(return_value=[track])
+    )
+    state = await plugin.route("state")()
+    assert state["settings"]["library_shorten_titles"] is True
+
+    renderer = plugin.main.library_image
+    draw = Mock(wraps=renderer._draw_column)
+    monkeypatch.setattr(renderer, "_draw_column", draw)
+    event = Event(f"/歌库 {title}")
+    assert await collect(plugin.instance.command_library(event)) == []
+    assert len(event.sent) == 1
+    [shortened] = draw.call_args.args[1][0].title_lines
+    assert shortened.endswith("...")
+    assert title.startswith(shortened.removesuffix("..."))
+
+    plugin.request.payload = {
+        "revision": state["revision"],
+        "changes": {"library_shorten_titles": False},
+    }
+    saved = await plugin.route("settings/save")()
+    assert saved["settings"]["library_shorten_titles"] is False
+    assert plugin.config.saved["library_shorten_titles"] is False
+
+    event = Event(f"/歌库 {title}")
+    assert await collect(plugin.instance.command_library(event)) == []
+    assert len(event.sent) == 1
+    wrapped = draw.call_args.args[1][0]
+    assert len(wrapped.title_lines) > 1
+    assert "".join(wrapped.title_lines) == title
+    assert wrapped.height == len(wrapped.title_lines) * renderer._ROW_HEIGHT
+
+    plugin.config.update(library_image_enabled=False, library_shorten_titles=True)
+    assert await collect(plugin.instance.command_library(event)) == [
+        f"#1 {title}（整首）"
+    ]
+
+
+def test_wrapped_library_titles_keep_both_columns_on_the_same_grid(plugin, monkeypatch):
+    renderer = plugin.main.library_image
+    draw = Mock(wraps=renderer._draw_column)
+    monkeypatch.setattr(renderer, "_draw_column", draw)
+    title = "那些年我们在晚风里一起听过的歌曲" * 3
+    rows = [
+        (f"#{number}", title if number == 2 else "晴天", "整首")
+        for number in range(1, 15)
+    ]
+    png, count = renderer.render_list(rows, shorten_titles=False)
+    assert count == len(rows)
+    assert draw.call_count == 2
+
+    rule = ImageColor.getrgb(renderer._RULE)
+    with PILImage.open(BytesIO(png)) as image:
+        bottom = image.height - renderer._FOOTER_HEIGHT
+        expected = list(
+            range(
+                renderer._ROWS_TOP + renderer._ROW_HEIGHT,
+                bottom + 1,
+                renderer._ROW_HEIGHT,
+            )
+        )
+        for column in draw.call_args_list:
+            left = column.args[2]
+            gridlines = [
+                y
+                for y in range(renderer._ROWS_TOP, bottom + 1)
+                if image.getpixel((left + 3, y)) == rule
+            ]
+            assert gridlines == expected
 
 
 async def test_library_page_can_disable_image_replies(plugin, monkeypatch):
