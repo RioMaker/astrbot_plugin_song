@@ -5,11 +5,13 @@ import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
-from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, Plain, Record
+from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, Image, Plain, Record
+from PIL import Image as PILImage
 
 
 async def collect(generator):
@@ -801,6 +803,89 @@ async def test_library_lists_and_disambiguates_recordings(plugin, monkeypatch):
     assert (
         await collect(plugin.instance.command_library(Event("/歌库", group="999")))
         == []
+    )
+
+
+async def test_library_default_replies_with_paginated_png(plugin, monkeypatch):
+    plugin.config.pop("library_image_enabled")
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    for number in range(1, 14):
+        stored = await add_stored(plugin, title=f"曲目 {number}", full_song=True)
+        assert stored["song"]["number"] == number
+
+    event = Event("/歌库")
+    assert await collect(plugin.instance.command_library(event)) == []
+    assert len(event.sent) == 2
+    heights = []
+    for reply in event.sent:
+        assert isinstance(reply, Image)
+        with PILImage.open(BytesIO(reply.data)) as png:
+            assert png.format == "PNG"
+            heights.append(png.height)
+            png.verify()
+    assert heights[0] > heights[1]
+
+    lookup = Event("/歌库 #13")
+    render = Mock(wraps=plugin.main.library_image.render_page)
+    monkeypatch.setattr(plugin.main.library_image, "render_page", render)
+    assert await collect(plugin.instance.command_library(lookup)) == []
+    render.assert_called_once_with([("#13", "曲目 13", "整首")], 1, 1, 1)
+    assert len(lookup.sent) == 1 and isinstance(lookup.sent[0], Image)
+
+
+async def test_library_page_can_disable_image_replies(plugin, monkeypatch):
+    plugin.config["library_image_enabled"] = True
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    await add_stored(plugin, full_song=False)
+    state = await plugin.route("state")()
+    assert state["settings"]["library_image_enabled"] is True
+    plugin.request.payload = {
+        "revision": state["revision"],
+        "changes": {"library_image_enabled": False},
+    }
+    saved = await plugin.route("settings/save")()
+    assert saved["settings"]["library_image_enabled"] is False
+    assert plugin.config.saved["library_image_enabled"] is False
+
+    render = Mock()
+    monkeypatch.setattr(plugin.main.library_image, "render_page", render)
+    event = Event("/歌库 晴天")
+    [reply] = await collect(plugin.instance.command_library(event))
+    assert reply == "#1 晴天（片段）"
+    assert reply.use_t2i_ is False
+    assert not event.sent
+    render.assert_not_called()
+
+
+async def test_library_render_failure_falls_back_to_text(plugin, monkeypatch, tmp_path):
+    plugin.config["library_image_enabled"] = True
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    await add_stored(plugin)
+    monkeypatch.setattr(plugin.main.library_image, "_ASSETS", tmp_path / "missing")
+
+    event = Event("/歌库")
+    [reply] = await collect(plugin.instance.command_library(event))
+    assert reply == "#1 晴天"
+    assert reply.use_t2i_ is False
+    assert not event.sent
+
+
+async def test_library_send_failure_falls_back_for_unsent_pages(plugin, monkeypatch):
+    plugin.config["library_image_enabled"] = True
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    monkeypatch.setattr(plugin.main, "LIBRARY_PAGE_SIZE", 1)
+    for title in ("晴天", "稻香", "夜曲"):
+        await add_stored(plugin, title=title, full_song=True)
+
+    event = Event("/歌库")
+    send = AsyncMock(side_effect=[None, RuntimeError("image refused")])
+    monkeypatch.setattr(event, "send", send)
+    replies = await collect(plugin.instance.command_library(event))
+    assert replies == ["#2 稻香（整首）", "#3 夜曲（整首）"]
+    assert all(reply.use_t2i_ is False for reply in replies)
+    assert send.await_count == 2
+    assert all(
+        isinstance(sent.args[0].chain[0], Image) for sent in send.await_args_list
     )
 
 

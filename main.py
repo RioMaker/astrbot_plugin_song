@@ -20,7 +20,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import PluginUploadFile, error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import flowbee, library, media, netease, spontaneous
+from . import flowbee, library, library_image, media, netease, spontaneous
 from .netease import MusicError
 from .replicate_api import ReplicateError
 from .settings import (
@@ -46,6 +46,7 @@ from .voice_files import MAX_VOICE_FILE_BYTES
 
 _EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
 LIBRARY_PAGE_SIZE = 12
+LIBRARY_SCOPE_LABELS = {"full": "整首", "clip": "片段", "unknown": ""}
 LIBRARY_JOB_LIMIT = 2
 LIBRARY_JOB_HISTORY = 5
 LIBRARY_TITLE_RETRY_SECONDS = 30
@@ -801,7 +802,8 @@ class SongPlugin(Star):
 
     @filter.command("歌库")
     async def command_library(self, event: AstrMessageEvent):
-        if self._session_settings(event) is None:
+        settings = self._session_settings(event)
+        if settings is None:
             return
         keyword = command_arg(event, "歌库")
         include_voice = not event.get_group_id()
@@ -816,15 +818,37 @@ class SongPlugin(Star):
                 "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
             )
             return
-        for start in range(0, len(matches), LIBRARY_PAGE_SIZE):
+        total = len(matches)
+        pages = (total + LIBRARY_PAGE_SIZE - 1) // LIBRARY_PAGE_SIZE
+        send_images = settings.library_image_enabled
+        for number, start in enumerate(range(0, total, LIBRARY_PAGE_SIZE), 1):
             page = matches[start : start + LIBRARY_PAGE_SIZE]
-            tags = {"full": "（整首）", "clip": "（片段）", "unknown": ""}
-            yield event.plain_result(
-                "\n".join(
-                    f"{song.command_reference} {song.catalog_title}{tags[song.scope]}"
-                    for song in page
+            rows = [
+                (
+                    song.command_reference,
+                    song.catalog_title,
+                    LIBRARY_SCOPE_LABELS[song.scope],
                 )
+                for song in page
+            ]
+            if send_images:
+                try:
+                    png = await asyncio.to_thread(
+                        library_image.render_page, rows, number, pages, total
+                    )
+                    await event.send(MessageChain([Comp.Image.fromBytes(png)]))
+                except Exception as exc:
+                    logger.warning(
+                        "[点歌] 歌库图片回复失败，改用文字：%s", type(exc).__name__
+                    )
+                    send_images = False
+                else:
+                    continue
+            text = "\n".join(
+                f"{reference} {title}（{scope}）" if scope else f"{reference} {title}"
+                for reference, title, scope in rows
             )
+            yield event.plain_result(text).use_t2i(False)
 
     # ---- LLM tools ----------------------------------------------------------
 

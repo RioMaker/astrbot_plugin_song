@@ -36,6 +36,23 @@ class Plain:
     text: str
 
 
+class TextResult(str):
+    use_t2i_ = None
+
+    def use_t2i(self, enabled):
+        self.use_t2i_ = enabled
+        return self
+
+
+@dataclass
+class Image:
+    data: bytes
+
+    @classmethod
+    def fromBytes(cls, data):
+        return cls(data)
+
+
 @dataclass
 class Record:
     file: str
@@ -72,7 +89,7 @@ class Event:
         return self.platform
 
     def plain_result(self, text):
-        return text
+        return TextResult(text)
 
     async def send(self, chain):
         if self.fail_record and any(isinstance(c, Record) for c in chain.chain):
@@ -155,7 +172,13 @@ def plugin(tmp_path, monkeypatch):
     req = Request()
     module("astrbot")
     module("astrbot.api", AstrBotConfig=Config, logger=logging.getLogger("song-test"))
-    module("astrbot.api.message_components", Plain=Plain, Record=Record, File=File)
+    module(
+        "astrbot.api.message_components",
+        Plain=Plain,
+        Record=Record,
+        File=File,
+        Image=Image,
+    )
     module(
         "astrbot.api.event",
         AstrMessageEvent=Event,
@@ -186,6 +209,7 @@ def plugin(tmp_path, monkeypatch):
     config = Config(
         replicate_api_token=TOKEN,
         allowed_group_ids=["123"],
+        library_image_enabled=False,
         voices=[voice_item("xue", label="小雪")],
         cooldown_seconds=0,
     )

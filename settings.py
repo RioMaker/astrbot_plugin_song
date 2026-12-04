@@ -70,6 +70,7 @@ class Settings:
     enabled: bool = True
     open_library_to_all_groups: bool = False
     library_only: bool = False
+    library_image_enabled: bool = True
     generation_provider: str = "replicate"
     flowbee_api_key: str = field(default="", repr=False)
     flowbee_voice: str = ""
@@ -371,6 +372,7 @@ def validate_patch(values, strict_voices=True):
         "enabled",
         "open_library_to_all_groups",
         "library_only",
+        "library_image_enabled",
         "allow_private",
         "spontaneous_group_enabled",
         "spontaneous_private_enabled",
