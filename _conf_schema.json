@@ -18,36 +18,39 @@
   "sing_stored_reply": {"type": "text", "description": "点歌歌库播放提示", "default": "🎵 正在发送歌库里的{track}。", "hint": "可用 {track} 表示曲目信息，也可分别填 {title} 和 {artist}。留空恢复默认。"},
   "sing_full_limit_reply": {"type": "text", "description": "整首额度用完提示", "default": "🚫 {scope}的整首生成额度已用完（{limit} 首）。", "hint": "{scope} 表示你、本群或全局，{limit} 表示该项上限。留空恢复默认。"},
   "sing_clip_limit_reply": {"type": "text", "description": "片段额度用完提示", "default": "🚫 {scope}的片段生成额度已用完（{limit} 次），可以点播歌库或稍后再试。", "hint": "{scope} 表示你、本群或全局，{limit} 表示该项上限。留空恢复默认。"},
-  "generation_provider": {"type": "string", "description": "在线生成平台", "default": "replicate", "options": ["flowbee", "replicate"], "hint": "用于歌库未命中时的在线翻唱。生成歌库版本时可单独选平台。"},
+  "generation_provider": {"type": "string", "description": "在线生成平台", "default": "flowbee", "options": ["flowbee", "replicate"], "invisible": true},
   "flowbee_api_key": {"type": "string", "description": "FlowBee API Key", "secret": true, "default": "", "hint": "从 https://flowbee.top 获取，用于 FlowBee 在线翻唱和歌库预生成。留空时读取 AstrBot 进程的 FLOWBEE_API_KEY 环境变量。"},
   "flowbee_voice": {"type": "string", "description": "FlowBee 默认音色名", "default": "", "hint": "从 https://voice-models.flowbee.top 复制完整音色名。FlowBee 在线翻唱与歌库预生成共用，留空使用 FlowBee 平台默认音色。"},
   "flowbee_voice_ranges": {
     "type": "template_list",
-    "description": "FlowBee 音色擅长音域",
-    "hint": "按音色广场的完整音色名匹配。音名带八度，例如 F3 到 D5。Misaki 的初始音域可按试听调整。",
+    "description": "FlowBee 音色库",
+    "hint": "从音色广场复制完整音色名。显示名与擅长音域可选，配置音域时同时填写最低音和最高音，例如 F3 和 D5。",
     "templates": {
       "voice_range": {
-        "name": "音色音域",
+        "name": "FlowBee 音色",
         "display_item": "name",
         "items": {
           "name": {"type": "string", "description": "FlowBee 完整音色名", "default": ""},
+          "label": {"type": "string", "description": "显示名（可选）", "default": ""},
+          "enabled": {"type": "bool", "description": "启用该音色", "default": true},
           "vocal_low": {"type": "string", "description": "最低音", "default": ""},
           "vocal_high": {"type": "string", "description": "最高音", "default": ""}
         }
       }
     },
     "default": [
-      {"__template_key": "voice_range", "name": "misaki-suzuhara-angelic-layer-500epochs-japanese", "vocal_low": "F3", "vocal_high": "D5"}
+      {"__template_key": "voice_range", "name": "misaki-suzuhara-angelic-layer-500epochs-japanese", "label": "Misaki Suzuhara", "enabled": true, "vocal_low": "F3", "vocal_high": "D5"}
     ]
   },
-  "replicate_api_token": {"type": "string", "description": "Replicate API Token", "secret": true, "default": "", "hint": "r8_ 开头。留空时读取 AstrBot 进程的 REPLICATE_API_TOKEN 环境变量。"},
-  "replicate_model": {"type": "string", "description": "Replicate 模型", "default": "zsxkib/realistic-voice-cloning", "hint": "owner/name 形式，需兼容 AICoverGen 的输入参数。"},
-  "replicate_model_version": {"type": "string", "description": "固定模型版本（可选）", "default": "", "hint": "64 位版本号；留空使用模型最新版本。"},
-  "prediction_timeout_seconds": {"type": "int", "description": "生成超时（秒）", "default": 900, "hint": "120～1800。Replicate 超时会取消预测，FlowBee 超时会停止等待。"},
-  "default_voice": {"type": "string", "description": "Replicate 默认音色名", "default": "", "hint": "留空时使用音色库中第一个启用的音色。"},
+  "replicate_api_token": {"type": "string", "description": "Replicate API Token", "secret": true, "invisible": true, "default": "", "hint": "r8_ 开头。留空时读取 AstrBot 进程的 REPLICATE_API_TOKEN 环境变量。"},
+  "replicate_model": {"type": "string", "description": "Replicate 模型", "invisible": true, "default": "zsxkib/realistic-voice-cloning", "hint": "owner/name 形式，需兼容 AICoverGen 的输入参数。"},
+  "replicate_model_version": {"type": "string", "description": "固定模型版本（可选）", "invisible": true, "default": "", "hint": "64 位版本号；留空使用模型最新版本。"},
+  "prediction_timeout_seconds": {"type": "int", "description": "生成超时（秒）", "default": 900, "hint": "120～1800。FlowBee 超时会停止等待。"},
+  "default_voice": {"type": "string", "description": "Replicate 默认音色名", "invisible": true, "default": "", "hint": "留空时使用音色库中第一个启用的音色。"},
   "voices": {
     "type": "template_list",
     "description": "Replicate 音色库",
+    "invisible": true,
     "hint": "在插件页面中上传本地音色、填写模型直链和管理试听。",
     "templates": {
       "voice": {

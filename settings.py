@@ -48,6 +48,8 @@ def default_flowbee_voice_ranges():
         {
             "__template_key": FLOWBEE_RANGE_TEMPLATE,
             "name": MISAKI_VOICE,
+            "label": "Misaki Suzuhara",
+            "enabled": True,
             "vocal_low": "F3",
             "vocal_high": "D5",
         }
@@ -140,6 +142,11 @@ class Settings:
     def read(cls, config, strict=False):
         defaults = asdict(cls())
         values = {key: config.get(key, value) for key, value in defaults.items()}
+        # Configs predating the provider field can contain a saved Replicate setup.
+        if "generation_provider" not in config and not (
+            config.get("replicate_api_token") or config.get("voices")
+        ):
+            values["generation_provider"] = "flowbee"
         # Keep legacy pitch and preset pairs for configurations without a manual value.
         manual_pitch = config.get("pitch_semitones")
         if manual_pitch is not None:
@@ -150,7 +157,12 @@ class Settings:
             if strict:
                 raise SettingsError("默认音色不在音色库中，请重新选择。")
             values["default_voice"] = ""
-        return cls(**values)
+        settings = cls(**values)
+        default = settings.find_flowbee_voice(settings.flowbee_voice)
+        if default is not None:
+            values["flowbee_voice"] = default["name"] if default["enabled"] else ""
+            settings = cls(**values)
+        return settings
 
     def token(self):
         return self.replicate_api_token or os.environ.get(TOKEN_ENV, "").strip()
@@ -228,15 +240,27 @@ class Settings:
 
     def singing_voice(self, name=""):
         if self.generation_provider == "flowbee":
-            return validate_flowbee_voice(name) or self.flowbee_voice
+            requested = validate_flowbee_voice(name)
+            if not requested:
+                return self.flowbee_voice
+            voice = self.find_flowbee_voice(requested)
+            if voice is None:
+                return requested
+            if not voice["enabled"]:
+                raise SettingsError("该 FlowBee 音色已停用，请选择其他音色。")
+            return voice["name"]
         return self.resolve_voice(name)
 
-    def flowbee_vocal_range(self, name):
+    def find_flowbee_voice(self, name):
         wanted = (name or "").strip().casefold()
-        for entry in self.flowbee_voice_ranges:
-            if entry["name"].casefold() == wanted:
-                return entry["vocal_low"], entry["vocal_high"]
-        return "", ""
+        return next(
+            (v for v in self.flowbee_voice_ranges if v["name"].casefold() == wanted),
+            None,
+        )
+
+    def flowbee_vocal_range(self, name):
+        voice = self.find_flowbee_voice(name)
+        return (voice["vocal_low"], voice["vocal_high"]) if voice else ("", "")
 
 
 def _text(value, label, limit, required=False, *, multiline=False):
@@ -312,7 +336,7 @@ def _vocal_range(low, high, *, optional=False):
 
 def _flowbee_voice_ranges(items, strict):
     if not isinstance(items, list) or len(items) > MAX_VOICES:
-        raise SettingsError(f"FlowBee 音域最多配置 {MAX_VOICES} 个音色。")
+        raise SettingsError(f"FlowBee 音色库最多配置 {MAX_VOICES} 个音色。")
     result, seen = [], set()
     for entry in items:
         try:
@@ -321,14 +345,18 @@ def _flowbee_voice_ranges(items, strict):
                 or entry.get("__template_key", FLOWBEE_RANGE_TEMPLATE)
                 != FLOWBEE_RANGE_TEMPLATE
             ):
-                raise SettingsError("FlowBee 音域条目格式无效。")
+                raise SettingsError("FlowBee 音色条目格式无效。")
             name = validate_flowbee_voice(entry.get("name", ""))
             if not name or name.casefold() in seen:
                 raise SettingsError(
                     "请填写完整的 FlowBee 音色名，每个音色只能配置一次。"
                 )
+            label = _text(entry.get("label", ""), "FlowBee 显示名", 40)
+            enabled = entry.get("enabled", True)
+            if type(enabled) is not bool:
+                raise SettingsError("FlowBee 音色的启用状态必须为开关值。")
             low, high = _vocal_range(
-                entry.get("vocal_low", ""), entry.get("vocal_high", "")
+                entry.get("vocal_low", ""), entry.get("vocal_high", ""), optional=True
             )
         except SettingsError:
             if strict:
@@ -339,6 +367,8 @@ def _flowbee_voice_ranges(items, strict):
             {
                 "__template_key": FLOWBEE_RANGE_TEMPLATE,
                 "name": name,
+                "label": label,
+                "enabled": enabled,
                 "vocal_low": low,
                 "vocal_high": high,
             }

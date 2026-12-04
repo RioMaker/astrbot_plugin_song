@@ -93,7 +93,7 @@
             <section class="panel">
               <div class="section-head"><h2>在线生成</h2></div>
               <div class="grid two">
-                <div>
+                <div id="online-provider-field" hidden>
                   <label class="label" for="generation-provider">生成平台</label>
                   <select id="generation-provider" aria-describedby="provider-help">
                     <option value="flowbee">FlowBee</option>
@@ -102,23 +102,15 @@
                 </div>
                 <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
               </div>
-              <p id="provider-help" class="help">歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
+              <p id="provider-help" class="help" hidden>歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
               <div class="setting-block">
                 <h3>FlowBee</h3>
                 <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
                 <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
                 <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
                 <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
-                <label class="label" for="flowbee-voice">FlowBee 默认音色名（可选）</label>
-                <input id="flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false" placeholder="留空使用 FlowBee 默认音色">
-                <datalist id="flowbee-voice-options"></datalist>
-                <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制完整音色名，点歌和歌库预生成都可按次覆盖。</p>
-                <details class="setting-details">
-                  <summary>FlowBee 音色擅长音域</summary>
-                  <p class="help">每个音色独立配置。请填写完整音色名和带八度的音名，例如 F3 和 D5。</p>
-                  <div id="flowbee-voice-ranges" class="voice-list"></div>
-                  <div class="inline-actions"><button id="add-flowbee-voice-range" class="secondary" type="button">添加音色音域</button></div>
-                </details>
+                <p id="flowbee-provider-help" class="help" hidden>保存设置后，在线点歌将使用 FlowBee。</p>
+                <p class="help"><a href="#settings-voices">管理默认音色和擅长音域</a></p>
               </div>
               <div id="replicate-fields" class="setting-block" hidden>
                 <h3>Replicate</h3>
@@ -252,7 +244,29 @@
           </div>
 
           <div id="settings-voices" class="settings-group" data-settings-panel hidden>
-            <section class="panel" id="library">
+            <section class="panel" id="flowbee-library">
+              <div class="section-head"><h2>FlowBee 音色库</h2><span id="flowbee-voice-count" class="small-status"></span></div>
+              <p class="help">从 <a href="https://voice-models.flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 音色广场</a>复制完整音色名。保存后可在歌库生成版本时选择。</p>
+              <div class="toolbar flowbee-toolbar" data-nodirty>
+                <input id="flowbee-voice-search" type="search" aria-label="搜索 FlowBee 音色" placeholder="搜索完整音色名或显示名">
+                <button id="flowbee-voice-add" class="secondary" type="button">添加音色</button>
+              </div>
+              <label class="label" for="flowbee-voice">默认音色</label>
+              <select id="flowbee-voice"></select>
+              <div id="flowbee-editor" class="editor" data-nodirty hidden>
+                <h4 id="flowbee-editor-title">添加音色</h4>
+                <div class="grid two">
+                  <div><label class="label" for="flowbee-name">完整音色名</label><input id="flowbee-name" type="text" maxlength="128" spellcheck="false"></div>
+                  <div><label class="label" for="flowbee-label">显示名（可选）</label><input id="flowbee-label" type="text" maxlength="40"></div>
+                  <div><label class="label" for="flowbee-low">擅长的最低音（可选）</label><input id="flowbee-low" type="text" maxlength="8" spellcheck="false" placeholder="如 F3"></div>
+                  <div><label class="label" for="flowbee-high">擅长的最高音（可选）</label><input id="flowbee-high" type="text" maxlength="8" spellcheck="false" placeholder="如 D5"></div>
+                </div>
+                <p id="flowbee-editor-status" class="notice" role="status" hidden></p>
+                <div class="inline-actions end"><button id="flowbee-editor-cancel" class="quiet" type="button">取消</button><button id="flowbee-editor-apply" class="secondary" type="button">确定</button></div>
+              </div>
+              <div id="flowbee-voice-list" class="voice-list"></div>
+            </section>
+            <section class="panel" id="library" hidden>
               <div class="section-head"><h2>Replicate 音色库</h2><span id="voice-count" class="small-status"></span></div>
               <p class="help">用于选择 Replicate 的在线翻唱和歌库版本。</p>
               <div class="toolbar" data-nodirty>
@@ -392,12 +406,16 @@
             <p id="version-song" class="help"></p>
             <div class="grid three">
               <div><label class="label" for="version-name">版本名称（可选）</label><input id="version-name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
-              <div><label class="label" for="version-provider">生成平台</label><select id="version-provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
+              <div id="version-provider-field" hidden><label class="label" for="version-provider">生成平台</label><select id="version-provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
               <div><label class="label" for="version-scope">生成范围</label><select id="version-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
             </div>
             <div id="version-flowbee-field">
-              <label class="label" for="version-flowbee-voice">FlowBee 音色名（可选）</label>
-              <input id="version-flowbee-voice" type="text" list="flowbee-voice-options" maxlength="128" spellcheck="false">
+              <label class="label" for="version-flowbee-choice">FlowBee 音色</label>
+              <select id="version-flowbee-choice"></select>
+              <div id="version-flowbee-custom" hidden>
+                <label class="label" for="version-flowbee-voice">完整音色名</label>
+                <input id="version-flowbee-voice" type="text" maxlength="128" spellcheck="false" required>
+              </div>
             </div>
             <div id="version-replicate-field" hidden>
               <label class="label" for="version-replicate-voice">Replicate 音色</label>

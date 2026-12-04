@@ -37,7 +37,6 @@ from .settings import (
     VOLUME_MIN,
     Settings,
     SettingsError,
-    validate_flowbee_voice,
     validate_patch,
 )
 from .singer import Singer, SingError
@@ -401,6 +400,9 @@ class SongPlugin(Star):
             if settings.generation_provider == "replicate":
                 voice = settings.find_voice(clip.voice) or voice
             elif clip.provider == "flowbee":
+                saved_voice = settings.find_flowbee_voice(clip.voice)
+                if saved_voice is not None and not saved_voice["enabled"]:
+                    return self._play_stored(event, settings, clip, include_voice)
                 voice = clip.voice
         if not settings.generation_key():
             refusal = f"管理员还没有配置 {settings.generation_key_label}。"
@@ -1042,10 +1044,17 @@ class SongPlugin(Star):
         if settings.generation_provider == "flowbee":
             return json.dumps(
                 {
-                    "voices": [],
+                    "voices": [
+                        {
+                            "name": voice["name"],
+                            "label": voice["label"] or voice["name"],
+                        }
+                        for voice in settings.flowbee_voice_ranges
+                        if voice["enabled"]
+                    ],
                     "default": settings.flowbee_voice,
                     "plaza_url": FLOWBEE_VOICE_PLAZA,
-                    "next": "请用户从音色广场复制音色名，再把它作为 voice 传给 sing_song。",
+                    "next": "将所选音色的 name 作为 voice 传给 sing_song，也可使用音色广场的完整音色名。",
                 },
                 ensure_ascii=False,
             )
@@ -1104,7 +1113,7 @@ class SongPlugin(Star):
         try:
             settings = self.settings()
         except SettingsError as exc:
-            settings, config_error = Settings(), str(exc)
+            settings, config_error = Settings.read({}), str(exc)
         public_settings = settings.public()
         return {
             "settings": public_settings,
@@ -1235,8 +1244,7 @@ class SongPlugin(Star):
                 )
             ):
                 return settings, source.voice, None
-            voice = validate_flowbee_voice(requested or "") or settings.flowbee_voice
-            return settings, voice, None
+            return settings, settings.singing_voice(requested or ""), None
         if same_provider and requested is None and source.replicate_voice:
             return settings, source.voice, source.replicate_voice
         if same_provider and requested is None:

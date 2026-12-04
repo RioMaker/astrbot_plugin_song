@@ -146,6 +146,7 @@ def test_token_from_env_and_never_public(monkeypatch):
 
 def test_flowbee_uses_its_own_key_and_default_voice(monkeypatch):
     monkeypatch.setenv("FLOWBEE_API_KEY", "sk_flowbee_env")
+    assert Settings.read({}).generation_provider == "flowbee"
     old = Settings.read({"replicate_api_token": "r8_saved"})
     assert old.generation_provider == "replicate" and old.generation_key() == "r8_saved"
 
@@ -156,3 +157,27 @@ def test_flowbee_uses_its_own_key_and_default_voice(monkeypatch):
     assert settings.public()["flowbee_key_source"] == "environment"
     assert settings.singing_voice() == "cirno"
     assert settings.singing_voice("keine") == "keine"
+
+
+def test_flowbee_preserves_legacy_ranges_and_allows_voices_without_a_range():
+    voices = [
+        {"name": "legacy", "vocal_low": "F3", "vocal_high": "D5"},
+        {"name": "New-Voice", "label": "新音色"},
+    ]
+    config = {"flowbee_voice": "new-voice", "flowbee_voice_ranges": voices}
+    settings = Settings.read(config, strict=True)
+    assert settings.flowbee_vocal_range("legacy") == ("F3", "D5")
+    assert settings.find_flowbee_voice("legacy")["enabled"] is True
+    assert settings.flowbee_vocal_range("New-Voice") == ("", "")
+    assert (
+        settings.singing_voice() == settings.singing_voice("new-voice") == "New-Voice"
+    )
+
+    voices[-1]["enabled"] = False
+    disabled = Settings.read(config, strict=True)
+    assert disabled.singing_voice() == ""
+    with pytest.raises(SettingsError, match="已停用"):
+        disabled.singing_voice("New-Voice")
+    voices[-1]["vocal_low"] = "F3"
+    with pytest.raises(SettingsError, match="同时填写"):
+        Settings.read(config, strict=True)

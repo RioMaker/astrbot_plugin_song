@@ -726,6 +726,66 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_generation(
     assert "点播歌曲" in no_title.sent[0].text and "音色" not in no_title.sent[0].text
 
 
+async def test_flowbee_voice_management_applies_to_new_tasks_and_preserves_saved_versions(
+    plugin, monkeypatch
+):
+    async def save(changes):
+        state = await plugin.route("state")()
+        plugin.request.payload = {"revision": state["revision"], "changes": changes}
+        return (await plugin.route("settings/save")())["settings"]
+
+    voices = [{"name": LONG_FLOWBEE_VOICE, "label": "美咲"}]
+    replicate_voices = plugin.config["voices"]
+    settings = await save(
+        {
+            "generation_provider": "flowbee",
+            "flowbee_api_key": "fake-flowbee",
+            "flowbee_voice": LONG_FLOWBEE_VOICE,
+            "flowbee_voice_ranges": voices,
+            "allow_private": True,
+        }
+    )
+    assert settings["flowbee_voice"] == LONG_FLOWBEE_VOICE
+    assert plugin.config["voices"] == replicate_voices
+    assert plugin.config["replicate_api_token"] == TOKEN
+    private = Event(group="")
+    listed = json.loads(await plugin.instance.list_voices_tool(private))
+    assert listed["voices"] == [{"name": LONG_FLOWBEE_VOICE, "label": "美咲"}]
+    assert listed["default"] == LONG_FLOWBEE_VOICE
+    assert await plugin.instance.list_voices_tool(Event()) == "请私聊我。"
+
+    flowbee = plugin.main.flowbee
+    render = AsyncMock(return_value={"title": "晴天", "artist": "周杰伦"})
+    monkeypatch.setattr(plugin.instance.singer, "session", AsyncMock(return_value=None))
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    monkeypatch.setattr(flowbee, "_wait_for_result", render)
+    monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"ID3fake"))
+
+    request = {"title": "晴天", "voice": LONG_FLOWBEE_VOICE.upper()}
+    plugin.request.payload = request
+    job = (await plugin.route("library/generate")())["job"]
+    await drain(plugin.instance)
+    assert job["status"] == "succeeded" and job["song"]["voice"] == LONG_FLOWBEE_VOICE
+    assert render.await_args.args[-1]["voice"] == LONG_FLOWBEE_VOICE
+
+    settings = await save({"flowbee_voice_ranges": [{**voices[0], "enabled": False}]})
+    assert settings["flowbee_voice"] == ""
+    assert json.loads(await plugin.instance.list_voices_tool(private))["voices"] == []
+    plugin.request.payload = request
+    assert (await plugin.route("library/generate")())["status"] == 400
+    assert "已停用" in await plugin.instance.sing_song_tool(
+        private, "另一首歌", LONG_FLOWBEE_VOICE
+    )
+    assert render.await_count == 1
+
+    plugin.request.payload = {"reference": job["song"]["reference"]}
+    regenerated = (await plugin.route("library/regenerate")())["job"]
+    await drain(plugin.instance)
+    assert regenerated["status"] == "succeeded"
+    assert render.await_args.args[-1]["voice"] == LONG_FLOWBEE_VOICE
+
+
 async def test_library_replays_the_import_without_an_online_token(plugin, monkeypatch):
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
     song = (await add_stored(plugin, netease_id="https://music.163.com/#/song?id=123"))[

@@ -9,6 +9,10 @@ const EDITOR = [
   ["v-desc", "description"], ["v-preview", "preview_url"], ["v-pitch", "pitch"],
   ["v-index", "index_rate"], ["v-protect", "protect"], ["v-vocal-low", "vocal_low"], ["v-vocal-high", "vocal_high"],
 ];
+const FLOWBEE_EDITOR = [
+  ["flowbee-name", "name"], ["flowbee-label", "label"],
+  ["flowbee-low", "vocal_low"], ["flowbee-high", "vocal_high"],
+];
 const NUMBERS = [
   ["timeout", "prediction_timeout_seconds"], ["clip-start", "clip_start"],
   ["clip-duration", "clip_duration"], ["instrumental", "instrumental_volume"],
@@ -20,6 +24,9 @@ const NUMBERS = [
 ];
 const STORED_SCOPE = { full: "整首", clip: "片段", unknown: "未标注" };
 const PROVIDER_NAMES = { flowbee: "FlowBee", replicate: "Replicate" };
+const SHOW_REPLICATE = false;
+const CUSTOM_FLOWBEE_VOICE = "custom";
+const FLOWBEE_VOICE_PREFIX = "voice:";
 const STORED_REPLICATE_VOICE = ":stored-voice";
 const VERSION_NUMBERS = [
   ["version-start", "clip_start"], ["version-duration", "clip_duration"],
@@ -29,6 +36,7 @@ const VERSION_NUMBERS = [
 let state = null;
 let groupNames = null;
 let voices = [];
+let flowbeeVoices = [];
 let storedSongs = [];
 let storedJobs = [];
 let storedJobLimit = 1;
@@ -41,6 +49,7 @@ let dirty = false;
 let stale = false;
 let refreshPending = false;
 let editing = -1;
+let editingFlowbeeVoice = null;
 let versionDraft = null;
 let previewURL = null;
 let previewRequest = 0;
@@ -94,7 +103,7 @@ function button(text, onClick, cls = "secondary") {
   return node;
 }
 function hasSettingsDraft() {
-  return dirty || !$("voice-editor").hidden;
+  return dirty || !$("voice-editor").hidden || !$("flowbee-editor").hidden;
 }
 function updateSaveState() {
   const hasDraft = hasSettingsDraft();
@@ -116,9 +125,12 @@ function renderPitch(id, parameters) {
   input.value = displayedPitch(parameters);
   delete input.dataset.edited;
 }
-function flowbeeVoiceRange(name, entries) {
+function findFlowbeeVoice(name, entries) {
   const voice = name.trim().toLowerCase();
   return entries.find((entry) => entry.name.toLowerCase() === voice);
+}
+function flowbeeVoiceLabel(voice) {
+  return voice.label ? `${voice.label}（${voice.name}）` : voice.name;
 }
 function pitchModeHelp(prefix, low, high) {
   const automatic = $(prefix + "pitch-strategy").value === "auto";
@@ -129,38 +141,9 @@ function pitchModeHelp(prefix, low, high) {
     ? `音色擅长 ${low}–${high}。生成前分析原唱，分析失败时使用回退值。`
     : "当前音色尚无擅长音域。保存该音色的音域前，生成将使用回退值。";
 }
-function flowbeeRangeRow(entry = {}) {
-  const row = el("div", "grid flowbee-range-row");
-  for (const [key, label, limit, example] of [
-    ["name", "完整音色名", 128, ""], ["vocal_low", "最低音", 8, "F3"], ["vocal_high", "最高音", 8, "D5"],
-  ]) {
-    const field = el("label");
-    const input = el("input");
-    input.type = "text";
-    input.dataset.rangeField = key;
-    input.maxLength = limit;
-    input.placeholder = example;
-    input.spellcheck = false;
-    input.required = true;
-    input.value = entry[key] || "";
-    field.append(el("span", "label", label), input);
-    row.append(field);
-  }
-  row.append(button("移除", () => {
-    row.remove();
-    markDirty();
-    renderOnlinePitchHelp();
-  }, "quiet"));
-  return row;
-}
-function flowbeeRangeChanges() {
-  return Array.from($("flowbee-voice-ranges").children, (row) =>
-    Object.fromEntries(Array.from(row.querySelectorAll("[data-range-field]"), (input) =>
-      [input.dataset.rangeField, input.value.trim()])));
-}
 function renderOnlinePitchHelp() {
   const voice = $("generation-provider").value === "flowbee"
-    ? flowbeeVoiceRange($("flowbee-voice").value, flowbeeRangeChanges())
+    ? findFlowbeeVoice($("flowbee-voice").value, flowbeeVoices)
     : voices.find((entry) => entry.enabled && entry.name === $("default-voice").value)
       || voices.find((entry) => entry.enabled);
   pitchModeHelp("", voice?.vocal_low, voice?.vocal_high);
@@ -283,6 +266,115 @@ function renderLibrary(selectedDefault) {
   renderOnlinePitchHelp();
 }
 
+function renderFlowbeeLibrary(selectedDefault) {
+  const select = $("flowbee-voice");
+  select.replaceChildren(new Option("使用 FlowBee 平台默认音色", ""));
+  const defaultVoice = findFlowbeeVoice(selectedDefault, flowbeeVoices);
+  if (selectedDefault && !defaultVoice) {
+    select.add(new Option(`${selectedDefault}（原有默认音色）`, selectedDefault));
+  }
+  for (const voice of flowbeeVoices) {
+    if (voice.enabled) select.add(new Option(flowbeeVoiceLabel(voice), voice.name));
+  }
+  select.value = defaultVoice ? (defaultVoice.enabled ? defaultVoice.name : "") : selectedDefault;
+  renderFlowbeeVoices();
+  renderOnlinePitchHelp();
+}
+
+function renderFlowbeeVoices() {
+  const query = $("flowbee-voice-search").value.trim().toLowerCase();
+  const select = $("flowbee-voice");
+  const list = $("flowbee-voice-list");
+  list.replaceChildren();
+  for (const voice of flowbeeVoices) {
+    if (query && !`${voice.name} ${voice.label || ""}`.toLowerCase().includes(query)) continue;
+    const isDefault = select.value === voice.name;
+    const card = el("article", `voice-card${voice.enabled ? "" : " off"}`);
+    card.append(el("strong", "flowbee-voice-title", voice.label || voice.name));
+    if (voice.label) card.append(el("p", "voice-desc", voice.name));
+    const details = [];
+    if (isDefault) details.push("默认");
+    if (!voice.enabled) details.push("已停用");
+    if (voice.vocal_low && voice.vocal_high) details.push(`${voice.vocal_low}–${voice.vocal_high}`);
+    if (details.length) card.append(el("p", "voice-meta", details.join(" · ")));
+    const actions = el("div", "voice-actions");
+    const makeDefault = button("设为默认", () => {
+      select.value = voice.name;
+      markDirty();
+      renderFlowbeeVoices();
+      renderOnlinePitchHelp();
+    });
+    makeDefault.disabled = isDefault || !voice.enabled;
+    actions.append(
+      button("编辑", () => openFlowbeeEditor(voice)),
+      button(voice.enabled ? "停用" : "启用", () => {
+        voice.enabled = !voice.enabled;
+        markDirty();
+        renderFlowbeeLibrary(select.value);
+      }),
+      makeDefault,
+      button("删除", () => {
+        if (editingFlowbeeVoice === voice) closeFlowbeeEditor();
+        flowbeeVoices.splice(flowbeeVoices.indexOf(voice), 1);
+        markDirty();
+        renderFlowbeeLibrary(isDefault ? "" : select.value);
+      }, "quiet"),
+    );
+    card.append(actions);
+    list.append(card);
+  }
+  if (!list.children.length) {
+    list.append(el("p", "voice-empty", flowbeeVoices.length ? "没有匹配的音色。" : "音色库为空，点击「添加音色」开始。"));
+  }
+  $("flowbee-voice-count").textContent = `${flowbeeVoices.length} 个音色 · ${flowbeeVoices.filter((voice) => voice.enabled).length} 个启用`;
+}
+
+function flowbeeEditorStatus(message) {
+  const status = $("flowbee-editor-status");
+  status.textContent = message;
+  status.classList.toggle("error", Boolean(message));
+  status.hidden = !message;
+}
+
+function openFlowbeeEditor(voice = null) {
+  editingFlowbeeVoice = voice;
+  const selected = $("flowbee-voice").value;
+  const legacyDefault = findFlowbeeVoice(selected, flowbeeVoices) ? "" : selected;
+  const fields = voice || { name: legacyDefault };
+  for (const [id, key] of FLOWBEE_EDITOR) $(id).value = fields[key] || "";
+  flowbeeEditorStatus("");
+  $("flowbee-editor-title").textContent = voice ? "编辑音色" : "添加音色";
+  $("flowbee-editor").hidden = false;
+  updateSaveState();
+  $("flowbee-name").focus();
+}
+
+function closeFlowbeeEditor() {
+  editingFlowbeeVoice = null;
+  $("flowbee-editor").hidden = true;
+  updateSaveState();
+}
+
+function applyFlowbeeEditor() {
+  const entry = Object.fromEntries(FLOWBEE_EDITOR.map(([id, key]) => [key, $(id).value.trim()]));
+  const found = findFlowbeeVoice(entry.name, flowbeeVoices);
+  const problem = !entry.name ? "请输入 FlowBee 音色广场上的完整音色名。"
+    : found && found !== editingFlowbeeVoice ? "这个音色已在音色库中。"
+    : Boolean(entry.vocal_low) !== Boolean(entry.vocal_high) ? "请同时填写擅长的最低音和最高音。" : "";
+  if (problem) { flowbeeEditorStatus(problem); return; }
+
+  let selected = $("flowbee-voice").value;
+  if (editingFlowbeeVoice) {
+    if (selected === editingFlowbeeVoice.name) selected = entry.name;
+    Object.assign(editingFlowbeeVoice, entry);
+  } else {
+    flowbeeVoices.push({ ...entry, enabled: true });
+  }
+  closeFlowbeeEditor();
+  markDirty();
+  renderFlowbeeLibrary(selected);
+}
+
 function editorStatus(message, error = false) {
   const status = $("v-editor-status");
   status.textContent = message;
@@ -399,8 +491,12 @@ function renderSingingRange() {
 }
 function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
+  $("online-provider-field").hidden = !SHOW_REPLICATE;
+  $("provider-help").hidden = !SHOW_REPLICATE;
   $("replicate-fields").hidden = useFlowBee;
   $("model").disabled = useFlowBee;
+  $("flowbee-library").hidden = !useFlowBee;
+  $("library").hidden = useFlowBee;
 }
 function credentialStatus(source) {
   if (source === "environment") return "来自环境变量";
@@ -461,15 +557,13 @@ function render(next) {
   $("sing-stored-reply").value = s.sing_stored_reply;
   $("sing-full-limit-reply").value = s.sing_full_limit_reply;
   $("sing-clip-limit-reply").value = s.sing_clip_limit_reply;
-  $("generation-provider").value = s.generation_provider;
+  $("generation-provider").value = SHOW_REPLICATE ? s.generation_provider : "flowbee";
+  $("flowbee-provider-help").hidden = SHOW_REPLICATE || s.generation_provider === "flowbee";
   $("flowbee-key").value = "";
   $("clear-flowbee-key").checked = false;
   $("flowbee-key").placeholder = s.flowbee_key_configured ? "已配置，留空保留" : "输入 FlowBee API Key";
   $("flowbee-key-state").textContent = credentialStatus(s.flowbee_key_source);
-  $("flowbee-voice").value = s.flowbee_voice;
-  const flowbeeRanges = s.flowbee_voice_ranges || [];
-  $("flowbee-voice-ranges").replaceChildren(...flowbeeRanges.map(flowbeeRangeRow));
-  $("flowbee-voice-options").replaceChildren(...flowbeeRanges.map((entry) => new Option(entry.name)));
+  flowbeeVoices = (s.flowbee_voice_ranges || []).map((entry) => ({ ...entry }));
   $("token").value = "";
   $("clear-token").checked = false;
   $("token").placeholder = s.key_configured ? "已配置，留空保留" : "r8_ 开头的 Replicate API Token";
@@ -487,7 +581,9 @@ function render(next) {
   dirty = false;
   stale = false;
   closeEditor();
+  closeFlowbeeEditor();
   renderLibrary(s.default_voice);
+  renderFlowbeeLibrary(s.flowbee_voice);
   renderUsage(state.usage);
   renderConnection();
   renderWarnings();
@@ -572,14 +668,16 @@ function changes() {
     sing_clip_limit_reply: $("sing-clip-limit-reply").value.trim(),
     generation_provider: $("generation-provider").value,
     flowbee_api_key: $("flowbee-key").value.trim(),
-    flowbee_voice: $("flowbee-voice").value.trim(),
-    flowbee_voice_ranges: flowbeeRangeChanges(),
-    default_voice: $("default-voice").value,
-    voices: voices.map((v) => ({ ...v })),
+    flowbee_voice: $("flowbee-voice").value,
+    flowbee_voice_ranges: flowbeeVoices.map((voice) => ({ ...voice })),
     full_song: $("singing-range").value === "full",
     auto_pitch: $("pitch-strategy").value === "auto",
   };
   if ($("pitch").dataset.edited) result.pitch_semitones = $("pitch").valueAsNumber;
+  if (SHOW_REPLICATE) {
+    result.default_voice = $("default-voice").value;
+    result.voices = voices.map((v) => ({ ...v }));
+  }
   if (result.generation_provider === "replicate") {
     result.replicate_api_token = $("token").value.trim();
     result.replicate_model = $("model").value.trim();
@@ -598,19 +696,21 @@ $("settings-form").addEventListener("input", (event) => {
   markDirty();
   if (event.target.id === "groups") renderGroupWhitelist();
   if (event.target.id === "default-voice") renderVoices();
+  if (event.target.id === "flowbee-voice") renderFlowbeeVoices();
   if (event.target.id === "singing-range") renderSingingRange();
   if (event.target.id === "generation-provider") renderProviderFields();
-  if (["pitch-strategy", "flowbee-voice", "generation-provider", "default-voice"].includes(event.target.id)
-    || event.target.closest("#flowbee-voice-ranges")) renderOnlinePitchHelp();
+  if (["pitch-strategy", "flowbee-voice", "generation-provider", "default-voice"].includes(event.target.id)) renderOnlinePitchHelp();
 });
-$("add-flowbee-voice-range").addEventListener("click", () => {
-  const voice = $("flowbee-voice").value.trim();
-  const name = flowbeeVoiceRange(voice, flowbeeRangeChanges()) ? "" : voice;
-  const row = flowbeeRangeRow({ name });
-  $("flowbee-voice-ranges").append(row);
-  row.querySelector(name ? "[data-range-field=vocal_low]" : "input").focus();
-  markDirty();
-  renderOnlinePitchHelp();
+$("flowbee-voice-add").addEventListener("click", () => openFlowbeeEditor());
+$("flowbee-voice-search").addEventListener("input", renderFlowbeeVoices);
+$("flowbee-editor-cancel").addEventListener("click", closeFlowbeeEditor);
+$("flowbee-editor-apply").addEventListener("click", applyFlowbeeEditor);
+$("flowbee-editor").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && event.target.matches("input")) {
+    event.preventDefault();
+    applyFlowbeeEditor();
+  }
+  if (event.key === "Escape" && !busy) closeFlowbeeEditor();
 });
 $("voice-search").addEventListener("input", renderVoices);
 $("usage-details").addEventListener("toggle", () => renderUsage());
@@ -641,6 +741,12 @@ $("reload-settings").addEventListener("click", () => refreshSettings(true));
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy || !state) return;
+  if (!$("flowbee-editor").hidden) {
+    revealSettingsPanel($("settings-voices"));
+    flowbeeEditorStatus("请先点击「确定」或「取消」完成音色编辑。");
+    $("flowbee-editor-status").scrollIntoView({ block: "nearest" });
+    return;
+  }
   if (!$("voice-editor").hidden) {
     revealSettingsPanel($("settings-voices"));
     editorStatus("请先点击「确定」或「取消」完成音色编辑。", true);
@@ -1078,13 +1184,19 @@ function versionHelp(message, error = false) {
   $("version-help").classList.toggle("error", error);
 }
 
+function versionFlowbeeVoice() {
+  const selected = $("version-flowbee-choice").value;
+  return selected === CUSTOM_FLOWBEE_VOICE
+    ? $("version-flowbee-voice").value.trim() : selected.slice(FLOWBEE_VOICE_PREFIX.length);
+}
+
 function renderVersionPitchHelp() {
   if (!versionDraft) return;
   const settings = state.settings;
   if ($("version-provider").value === "flowbee") {
-    const name = $("version-flowbee-voice").value.trim()
+    const name = versionFlowbeeVoice()
       || (versionDraft.platformVoice ? "" : settings.flowbee_voice);
-    const entry = flowbeeVoiceRange(name, settings.flowbee_voice_ranges || []);
+    const entry = findFlowbeeVoice(name, settings.flowbee_voice_ranges || []);
     pitchModeHelp("version-", entry?.vocal_low, entry?.vocal_high);
     return;
   }
@@ -1099,6 +1211,9 @@ function renderVersionFields() {
   const provider = $("version-provider").value;
   const useFlowBee = provider === "flowbee";
   $("version-flowbee-field").hidden = !useFlowBee;
+  const manualFlowBeeVoice = useFlowBee && $("version-flowbee-choice").value === CUSTOM_FLOWBEE_VOICE;
+  $("version-flowbee-custom").hidden = !manualFlowBeeVoice;
+  $("version-flowbee-voice").disabled = !manualFlowBeeVoice;
   $("version-replicate-field").hidden = useFlowBee;
   $("version-replicate-voice").disabled = useFlowBee;
   const full = $("version-scope").value === "full";
@@ -1139,17 +1254,34 @@ function openVersionDialog(fields, source = null, replacing = false) {
   $("version-save-copy").hidden = !replacing;
   const provider = settings.generation_provider;
   const otherProvider = provider === "flowbee" ? "replicate" : "flowbee";
-  $("version-provider").value = source?.provider || (providerHasKey(provider) || !providerHasKey(otherProvider) ? provider : otherProvider);
+  $("version-provider-field").hidden = !SHOW_REPLICATE;
+  $("version-provider").value = SHOW_REPLICATE
+    ? source?.provider || (providerHasKey(provider) || !providerHasKey(otherProvider) ? provider : otherProvider)
+    : "flowbee";
   const full = source ? source.full_song : params.full_song;
   $("version-scope").value = full ? "full" : "clip";
   for (const [id, field] of VERSION_NUMBERS) $(id).value = params[field];
   renderPitch("version-pitch", pitchParameters);
   $("version-pitch-strategy").value = (source ? source.parameters?.auto_pitch : settings.auto_pitch) ? "auto" : "manual";
   const inputVoice = source?.voice || fields.voice || "";
-  $("version-flowbee-voice").value = source?.provider === "replicate" ? "" : inputVoice;
-  const platformVoice = source?.provider === "flowbee" && !source.voice && (source.online || source.parameters);
-  versionDraft.platformVoice = Boolean(platformVoice);
-  $("version-flowbee-voice").placeholder = (!platformVoice && settings.flowbee_voice) || "留空使用平台默认音色";
+  const flowbeeVoice = source?.provider === "replicate" ? "" : inputVoice;
+  versionDraft.platformVoice = source?.provider === "flowbee" && !source.voice && Boolean(source.online || source.parameters);
+  const choice = $("version-flowbee-choice");
+  const entries = settings.flowbee_voice_ranges || [];
+  const defaultName = versionDraft.platformVoice ? "" : settings.flowbee_voice;
+  const defaultVoiceEntry = findFlowbeeVoice(defaultName, entries);
+  const defaultLabel = defaultVoiceEntry?.label || defaultName;
+  choice.replaceChildren(new Option(defaultLabel ? `默认音色（${defaultLabel}）` : "FlowBee 平台默认音色", ""));
+  for (const voice of entries) {
+    if (voice.enabled) choice.add(new Option(flowbeeVoiceLabel(voice), FLOWBEE_VOICE_PREFIX + voice.name));
+  }
+  choice.add(new Option("手动输入完整音色名", CUSTOM_FLOWBEE_VOICE));
+  const savedVoiceValue = FLOWBEE_VOICE_PREFIX + flowbeeVoice;
+  if (flowbeeVoice) {
+    choice.value = entries.some((voice) => voice.enabled && voice.name === flowbeeVoice)
+      ? savedVoiceValue : CUSTOM_FLOWBEE_VOICE;
+  }
+  $("version-flowbee-voice").value = flowbeeVoice;
   const select = $("version-replicate-voice");
   select.replaceChildren(new Option("请选择音色", ""));
   const savedVoice = source?.provider === "replicate" && source.voice_name;
@@ -1178,6 +1310,10 @@ $("stored-generate").addEventListener("click", () => {
 $("version-provider").addEventListener("change", renderVersionFields);
 $("version-scope").addEventListener("change", renderVersionFields);
 $("version-pitch-strategy").addEventListener("change", renderVersionPitchHelp);
+$("version-flowbee-choice").addEventListener("change", () => {
+  renderVersionFields();
+  if (!$("version-flowbee-voice").disabled) $("version-flowbee-voice").focus();
+});
 $("version-flowbee-voice").addEventListener("input", renderVersionPitchHelp);
 $("version-replicate-voice").addEventListener("change", renderVersionPitchHelp);
 $("version-cancel").addEventListener("click", () => $("version-dialog").close());
@@ -1185,10 +1321,14 @@ $("version-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if ((event.submitter || $("version-generate")).disabled) return;
   const provider = $("version-provider").value;
-  const voice = provider === "flowbee" ? $("version-flowbee-voice").value.trim() : $("version-replicate-voice").value;
+  const voice = provider === "flowbee" ? versionFlowbeeVoice() : $("version-replicate-voice").value;
+  if (provider === "flowbee" && $("version-flowbee-choice").value === CUSTOM_FLOWBEE_VOICE && !voice) {
+    versionHelp("请输入 FlowBee 的完整音色名。", true);
+    return;
+  }
   const { fields, source, replacing, pitchParameters } = versionDraft;
-  const preservePlatformVoice = provider === "flowbee" && !voice && source?.provider === "flowbee"
-    && !source.voice && (source.online || source.parameters);
+  const preserveFlowbeeVoice = provider === "flowbee" && source?.provider === "flowbee"
+    && voice === source.voice && (voice || versionDraft.platformVoice);
   const pitch = $("version-pitch");
   const parameters = {
     full_song: $("version-scope").value === "full",
@@ -1201,7 +1341,7 @@ $("version-form").addEventListener("submit", (event) => {
   const overwrite = replacing && event.submitter?.id !== "version-save-copy";
   startStoredGeneration(overwrite ? "library/regenerate" : "library/generate", {
     ...fields, provider, parameters, version_name: $("version-name").value.trim(),
-    ...(!preservePlatformVoice && voice !== STORED_REPLICATE_VOICE ? { voice } : {}),
+    ...(!preserveFlowbeeVoice && voice !== STORED_REPLICATE_VOICE ? { voice } : {}),
   });
 });
 
