@@ -820,35 +820,32 @@ class SongPlugin(Star):
                 "歌库没有匹配的歌曲。" if keyword else "歌库还没有入库歌曲。"
             )
             return
-        total = len(matches)
-        pages = (total + LIBRARY_PAGE_SIZE - 1) // LIBRARY_PAGE_SIZE
-        send_images = settings.library_image_enabled
-        for number, start in enumerate(range(0, total, LIBRARY_PAGE_SIZE), 1):
-            page = matches[start : start + LIBRARY_PAGE_SIZE]
-            rows = [
-                (
-                    song.command_reference,
-                    song.catalog_title,
-                    LIBRARY_SCOPE_LABELS[song.scope],
-                )
-                for song in page
-            ]
-            if send_images:
-                try:
-                    png = await asyncio.to_thread(
-                        library_image.render_page, rows, number, pages, total
+        rows = [
+            (
+                song.command_reference,
+                song.catalog_title,
+                LIBRARY_SCOPE_LABELS[song.scope],
+            )
+            for song in matches
+        ]
+        sent_rows = 0
+        if settings.library_image_enabled:
+            try:
+                while sent_rows < len(rows):
+                    png, count = await asyncio.to_thread(
+                        library_image.render_list, rows, sent_rows
                     )
                     await event.send(MessageChain([Comp.Image.fromBytes(png)]))
-                except Exception as exc:
-                    logger.warning(
-                        "[点歌] 歌库图片回复失败，改用文字：%s", type(exc).__name__
-                    )
-                    send_images = False
-                else:
-                    continue
+                    sent_rows += count
+            except Exception as exc:
+                logger.warning(
+                    "[点歌] 歌库图片回复失败，改用文字：%s", type(exc).__name__
+                )
+
+        for start in range(sent_rows, len(rows), LIBRARY_PAGE_SIZE):
             text = "\n".join(
                 f"{reference} {title}（{scope}）" if scope else f"{reference} {title}"
-                for reference, title, scope in rows
+                for reference, title, scope in rows[start : start + LIBRARY_PAGE_SIZE]
             )
             yield event.plain_result(text).use_t2i(False)
 

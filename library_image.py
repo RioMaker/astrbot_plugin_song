@@ -1,21 +1,46 @@
-"""Render a page of the song library with bundled artwork and type."""
+"""Render the song library as compact lists under the night-lake artwork."""
 
+from bisect import bisect_right
+from dataclasses import dataclass
 from io import BytesIO
+from itertools import accumulate
+from math import ceil
 from pathlib import Path
 from unicodedata import normalize
 
 _ASSETS = Path(__file__).with_name("assets")
-_WIDTH = 840
+_WIDTH = 1040
+_BANNER_HEIGHT = 254
 _TABLE_TOP = 258
-_LINE_HEIGHT = 37
-_MAX_HEIGHT = 2048
-_INK = "#202b45"
-_MUTED = "#53617a"
-_PAPER = "#fffdf6"
-_BADGES = {"整首": ("#e3f3ed", "#275d50"), "片段": ("#ffecd8", "#874520")}
+_ROWS_TOP = 298
+_FOOTER_HEIGHT = 58
+_MAX_HEIGHT = 4096
+_MARGIN = 43
+_COLUMN_GAP = 28
+_CELL_PADDING = 13
+_SCOPE_WIDTH = 67
+_SINGLE_COLUMN_ROWS = 12
+_ROW_HEIGHT = 44
+_LINE_HEIGHT = 34
+_BACKDROP = "#091922"
+_INK = "#f2eee6"
+_GOLD = "#e6c998"
+_MUTED = "#b4c9cc"
+_RULE = "#29434d"
+_SCOPE_COLORS = {"整首": "#a0dfca", "片段": "#f1b496"}
+
+
+@dataclass(frozen=True)
+class _TrackRow:
+    reference: str
+    title_lines: list[str]
+    scope: str
+    height: int
 
 
 def _wrap_title(title, font, width):
+    if font.getlength(title) <= width:
+        return [title]
     lines = []
     line = ""
     for char in title:
@@ -32,124 +57,134 @@ def _wrap_title(title, font, width):
     return [*lines, line.rstrip()]
 
 
-def render_page(rows, page_number, page_count, total):
-    # Load Pillow here so a broken installation can still serve the text list.
-    from PIL import Image, ImageDraw, ImageFont
+def _fit_columns(tracks, column_count, available_height):
+    heights = list(accumulate((track.height for track in tracks), initial=0))
+    first_end = bisect_right(heights, available_height) - 1
+    if first_end < 1:
+        raise ValueError("歌库曲目超出图片高度。")
+    if column_count == 1:
+        return (tracks[:first_end],), heights[first_end], first_end
 
-    font_path = _ASSETS / "NotoSansSC-Regular.otf"
-    heading_font = ImageFont.truetype(str(font_path), 62)
-    song_font = ImageFont.truetype(str(font_path), 29)
-    number_font = ImageFont.truetype(str(font_path), 23)
-    label_font = ImageFont.truetype(str(font_path), 22)
+    end = bisect_right(heights, heights[first_end] + available_height) - 1
+    if end == 1:
+        return (tracks[:1],), heights[1], 1
+    # Keep songs in order down each column and balance by the wrapped row heights.
+    split = min(range(1, end), key=lambda index: abs(heights[end] - 2 * heights[index]))
+    height = max(heights[split], heights[end] - heights[split])
+    return (tracks[:split], tracks[split:end]), height, end
 
-    titles = [normalize("NFC", " ".join(title.split())) for _, title, _ in rows]
-    missing = bytes(song_font.getmask("\U0010ffff"))
-    if any(bytes(song_font.getmask(char)) == missing for char in set("".join(titles))):
-        raise ValueError("歌库列表包含字体无法显示的字符。")
 
-    number_x = 63
-    widest_number = max(
-        round(number_font.getlength(reference)) for reference, _, _ in rows
-    )
-    number_width = 28 + max(51, widest_number)
-    title_x = number_x + number_width + 24
-    scope_x = 726
-    title_width = scope_x - 60 - title_x
-    wrapped_titles = [_wrap_title(title, song_font, title_width) for title in titles]
-    heights = [22 + _LINE_HEIGHT * len(lines) for lines in wrapped_titles]
-    table_bottom = _TABLE_TOP + sum(heights)
-    height = table_bottom + 84
-    if height > _MAX_HEIGHT:
-        raise ValueError("歌库列表超出图片高度。")
+def _draw_column(draw, rows, left, width, number_width, fonts):
+    song_font, number_font, label_font = fonts
+    right = left + width
+    number_x = left + _CELL_PADDING
+    title_x = number_x + number_width
+    scope_x = right - _CELL_PADDING
+    bottom = _ROWS_TOP + sum(row.height for row in rows)
+    draw.rectangle((left, _TABLE_TOP, right, bottom), fill="#102630")
+    draw.rectangle((left, _TABLE_TOP, right, _ROWS_TOP), fill="#17333e")
+    draw.line((left, _TABLE_TOP, right, _TABLE_TOP), fill="#887456")
+    head_y = (_TABLE_TOP + _ROWS_TOP) // 2
+    draw.text((number_x, head_y), "编号", font=label_font, fill=_MUTED, anchor="lm")
+    draw.text((title_x, head_y), "歌名", font=label_font, fill=_MUTED, anchor="lm")
+    draw.text((scope_x, head_y), "范围", font=label_font, fill=_MUTED, anchor="rm")
 
-    canvas = Image.new("RGBA", (_WIDTH, height), "#f1eee5")
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle((24, 26, 814, height - 22), 32, _PAPER, _INK, width=3)
-    draw.rounded_rectangle((27, 29, 811, 200), 29, _INK)
-    for inset in (0, 17, 34):
-        draw.arc(
-            (451 + inset, 49 + inset, 765 - inset, 183 - inset),
-            190,
-            348,
-            fill="#4b5875",
-            width=2,
-        )
-    draw.text(
-        (64, 91), "歌库", font=heading_font, fill=_PAPER, anchor="lm", stroke_width=1
-    )
-    draw.text(
-        (68, 153), f"{total} 首曲目", font=label_font, fill="#ffe3a2", anchor="lm"
-    )
-
-    with Image.open(_ASSETS / "kekeko-singing.png") as source:
-        sticker = source.convert("RGBA")
-    bounds = sticker.getbbox()
-    if bounds is None:
-        raise ValueError("歌库边框插画为空。")
-    sticker = sticker.crop(bounds)
-    sticker.thumbnail((223, 211), Image.Resampling.LANCZOS)
-    canvas.alpha_composite(sticker, (828 - sticker.width, 7))
-
-    draw.text((number_x, 234), "编号", font=label_font, fill=_MUTED, anchor="lm")
-    draw.text((title_x, 234), "歌名", font=label_font, fill=_MUTED, anchor="lm")
-    draw.text((scope_x, 234), "范围", font=label_font, fill=_MUTED, anchor="mm")
-
-    y = _TABLE_TOP
-    for (reference, _, scope), lines, row_height in zip(rows, wrapped_titles, heights):
-        center_y = y + row_height // 2
-        draw.rounded_rectangle((47, y, 791, y + row_height - 5), 12, "#f7f5ef")
-        draw.rounded_rectangle(
-            (number_x, center_y - 19, number_x + number_width, center_y + 17),
-            10,
-            "#e8eaf3",
-        )
+    y = _ROWS_TOP
+    for row in rows:
+        center_y = y + row.height // 2
         draw.text(
-            (number_x + 14, center_y),
-            reference,
+            (number_x, center_y),
+            row.reference,
             font=number_font,
-            fill=_INK,
+            fill=_GOLD,
             anchor="lm",
         )
-        for index, line in enumerate(lines):
+        title_y = center_y - (len(row.title_lines) - 1) * _LINE_HEIGHT // 2
+        for index, line in enumerate(row.title_lines):
             draw.text(
-                (title_x, y + 28 + index * _LINE_HEIGHT),
+                (title_x, title_y + index * _LINE_HEIGHT),
                 line,
                 font=song_font,
                 fill=_INK,
                 anchor="lm",
             )
-        if scope:
-            background, foreground = _BADGES[scope]
-            draw.rounded_rectangle(
-                (scope_x - 38, center_y - 19, scope_x + 38, center_y + 17),
-                10,
-                background,
-            )
+        if row.scope:
             draw.text(
                 (scope_x, center_y),
-                scope,
+                row.scope,
                 font=label_font,
-                fill=foreground,
-                anchor="mm",
+                fill=_SCOPE_COLORS[row.scope],
+                anchor="rm",
             )
-        y += row_height
+        y += row.height
+        draw.line((left, y, right, y), fill=_RULE)
 
-    draw.line((63, table_bottom + 7, 775, table_bottom + 7), fill="#deddd7", width=2)
+
+def render_list(rows, start=0):
+    """Return PNG bytes and the number of consecutive rows that fit from start."""
+    # Load Pillow here so a broken installation can still serve the text list.
+    from PIL import Image, ImageDraw, ImageFont
+
+    font_path = _ASSETS / "NotoSansSC-Regular.otf"
+    song_font = ImageFont.truetype(str(font_path), 28)
+    number_font = ImageFont.truetype(str(font_path), 22)
+    label_font = ImageFont.truetype(str(font_path), 20)
+
+    column_count = 2 if len(rows) - start > _SINGLE_COLUMN_ROWS else 1
+    available_height = _MAX_HEIGHT - _ROWS_TOP - _FOOTER_HEIGHT
+    max_rows = column_count * (available_height // _ROW_HEIGHT)
+    candidates = rows[start : start + max_rows]
+    if not candidates:
+        raise ValueError("歌库列表没有可排入图片的曲目。")
+    column_width = (
+        _WIDTH - 2 * _MARGIN - (column_count - 1) * _COLUMN_GAP
+    ) // column_count
+    widest_number = max(
+        ceil(number_font.getlength(reference)) for reference, _, _ in candidates
+    )
+    number_width = 16 + max(widest_number, 45)
+    title_width = column_width - 2 * _CELL_PADDING - number_width - _SCOPE_WIDTH
+
+    tracks = []
+    for reference, title, scope in candidates:
+        title = normalize("NFC", " ".join(title.split()))
+        lines = _wrap_title(title, song_font, title_width)
+        height = _ROW_HEIGHT + _LINE_HEIGHT * (len(lines) - 1)
+        tracks.append(_TrackRow(reference, lines, scope, height))
+    columns, body_height, count = _fit_columns(tracks, column_count, available_height)
+    characters = set(
+        "".join(line for row in tracks[:count] for line in row.title_lines)
+    )
+    missing = bytes(song_font.getmask("\U0010ffff"))
+    if any(bytes(song_font.getmask(char)) == missing for char in characters):
+        raise ValueError("歌库列表包含字体无法显示的字符。")
+
+    table_bottom = _ROWS_TOP + body_height
+    canvas = Image.new("RGB", (_WIDTH, table_bottom + _FOOTER_HEIGHT), _BACKDROP)
+    with Image.open(_ASSETS / "song-library-night-lake.png") as banner:
+        if banner.size != (_WIDTH, _BANNER_HEIGHT):
+            raise ValueError("夜湖歌库插画尺寸无效。")
+        canvas.paste(banner, (0, 0))
+    draw = ImageDraw.Draw(canvas)
     draw.text(
-        (64, table_bottom + 37),
-        f"点播示例  /点歌 {rows[0][0]}",
+        (62, 164), f"{len(rows)} 首曲目", font=song_font, fill=_MUTED, anchor="lm"
+    )
+    for index, column in enumerate(columns):
+        _draw_column(
+            draw,
+            column,
+            _MARGIN + index * (column_width + _COLUMN_GAP),
+            column_width,
+            number_width,
+            (song_font, number_font, label_font),
+        )
+    draw.text(
+        (_MARGIN + 3, table_bottom + 29),
+        f"点播示例  /点歌 {rows[start][0]}",
         font=label_font,
-        fill=_INK,
+        fill=_GOLD,
         anchor="lm",
     )
-    draw.text(
-        (775, table_bottom + 37),
-        f"{page_number} / {page_count} 页",
-        font=label_font,
-        fill=_MUTED,
-        anchor="rm",
-    )
-
     with BytesIO() as output:
-        canvas.convert("RGB").save(output, "PNG")
-        return output.getvalue()
+        canvas.save(output, "PNG")
+        return output.getvalue(), count

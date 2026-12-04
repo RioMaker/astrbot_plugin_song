@@ -806,30 +806,35 @@ async def test_library_lists_and_disambiguates_recordings(plugin, monkeypatch):
     )
 
 
-async def test_library_default_replies_with_paginated_png(plugin, monkeypatch):
+async def test_library_default_packs_many_tracks_into_one_png(plugin, monkeypatch):
     plugin.config.pop("library_image_enabled")
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
-    for number in range(1, 14):
-        stored = await add_stored(plugin, title=f"曲目 {number}", full_song=True)
+    for number in range(1, 37):
+        title = f"曲目 {number}"
+        if number == 5:
+            title = "那些年我们一起听过的歌（深夜电台现场版）"
+        stored = await add_stored(plugin, title=title, full_song=True)
         assert stored["song"]["number"] == number
 
+    render = Mock(wraps=plugin.main.library_image.render_list)
+    monkeypatch.setattr(plugin.main.library_image, "render_list", render)
     event = Event("/歌库")
     assert await collect(plugin.instance.command_library(event)) == []
-    assert len(event.sent) == 2
-    heights = []
-    for reply in event.sent:
-        assert isinstance(reply, Image)
-        with PILImage.open(BytesIO(reply.data)) as png:
-            assert png.format == "PNG"
-            heights.append(png.height)
-            png.verify()
-    assert heights[0] > heights[1]
+    [reply] = event.sent
+    assert isinstance(reply, Image)
+    with PILImage.open(BytesIO(reply.data)) as png:
+        assert png.format == "PNG"
+        assert png.height < 1400
+        png.verify()
+    render.assert_called_once()
+    rows, offset = render.call_args.args
+    assert offset == 0
+    assert [reference for reference, _, _ in rows] == [f"#{n}" for n in range(1, 37)]
 
-    lookup = Event("/歌库 #13")
-    render = Mock(wraps=plugin.main.library_image.render_page)
-    monkeypatch.setattr(plugin.main.library_image, "render_page", render)
+    lookup = Event("/歌库 #36")
+    render.reset_mock()
     assert await collect(plugin.instance.command_library(lookup)) == []
-    render.assert_called_once_with([("#13", "曲目 13", "整首")], 1, 1, 1)
+    render.assert_called_once_with([("#36", "曲目 36", "整首")], 0)
     assert len(lookup.sent) == 1 and isinstance(lookup.sent[0], Image)
 
 
@@ -848,7 +853,7 @@ async def test_library_page_can_disable_image_replies(plugin, monkeypatch):
     assert plugin.config.saved["library_image_enabled"] is False
 
     render = Mock()
-    monkeypatch.setattr(plugin.main.library_image, "render_page", render)
+    monkeypatch.setattr(plugin.main.library_image, "render_list", render)
     event = Event("/歌库 晴天")
     [reply] = await collect(plugin.instance.command_library(event))
     assert reply == "#1 晴天（片段）"
@@ -870,18 +875,36 @@ async def test_library_render_failure_falls_back_to_text(plugin, monkeypatch, tm
     assert not event.sent
 
 
-async def test_library_send_failure_falls_back_for_unsent_pages(plugin, monkeypatch):
+async def test_library_sends_overflow_in_order_and_falls_back_for_unsent_rows(
+    plugin, monkeypatch
+):
     plugin.config["library_image_enabled"] = True
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
-    monkeypatch.setattr(plugin.main, "LIBRARY_PAGE_SIZE", 1)
-    for title in ("晴天", "稻香", "夜曲"):
-        await add_stored(plugin, title=title, full_song=True)
+    renderer = plugin.main.library_image
+    limit = renderer._ROWS_TOP + renderer._FOOTER_HEIGHT + 2 * renderer._ROW_HEIGHT
+    monkeypatch.setattr(renderer, "_MAX_HEIGHT", limit)
+    render = Mock(wraps=renderer.render_list)
+    monkeypatch.setattr(renderer, "render_list", render)
+    for number in range(1, 18):
+        await add_stored(plugin, title=f"曲目 {number}", full_song=True)
+
+    complete = Event("/歌库")
+    assert await collect(plugin.instance.command_library(complete)) == []
+    expected_offsets = [0, 4, 8, 10, 12, 14, 16]
+    assert [attempt.args[1] for attempt in render.call_args_list] == expected_offsets
+    assert len(complete.sent) == len(expected_offsets)
+    for reply in complete.sent:
+        assert isinstance(reply, Image)
+        with PILImage.open(BytesIO(reply.data)) as png:
+            assert png.height <= limit
 
     event = Event("/歌库")
     send = AsyncMock(side_effect=[None, RuntimeError("image refused")])
     monkeypatch.setattr(event, "send", send)
     replies = await collect(plugin.instance.command_library(event))
-    assert replies == ["#2 稻香（整首）", "#3 夜曲（整首）"]
+    assert "\n".join(replies).splitlines() == [
+        f"#{number} 曲目 {number}（整首）" for number in range(5, 18)
+    ]
     assert all(reply.use_t2i_ is False for reply in replies)
     assert send.await_count == 2
     assert all(
