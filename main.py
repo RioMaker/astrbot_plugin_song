@@ -10,6 +10,7 @@ from contextlib import suppress
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
+from random import choice
 from time import monotonic, time_ns
 
 import astrbot.api.message_components as Comp
@@ -19,7 +20,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import PluginUploadFile, error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import flowbee, library, media, netease
+from . import flowbee, library, media, netease, spontaneous
 from .netease import MusicError
 from .replicate_api import ReplicateError
 from .settings import (
@@ -49,6 +50,7 @@ LIBRARY_JOB_LIMIT = 2
 LIBRARY_JOB_HISTORY = 5
 LIBRARY_TITLE_RETRY_SECONDS = 30
 GROUP_LIST_TIMEOUT = 3
+SPONTANEOUS_SEND_TIMEOUT = 60
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
 SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看歌曲编号。"
 SING_FAILED = "❌ 点歌失败，请稍后再试。"
@@ -68,6 +70,11 @@ def _gain(value):
         return max(VOLUME_MIN, min(VOLUME_MAX, int(value)))
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _record_chain(path):
+    path = str(path)
+    return MessageChain([Comp.Record(file=path, url=path)])
 
 
 async def _onebot_group_names(client, bot_id, allowed_ids):
@@ -105,6 +112,9 @@ class SongPlugin(Star):
             data_dir / "usage.json", legacy_full_song=config.get("full_song") is True
         )
         self.library = library.SongLibrary(data_dir / "library")
+        self._spontaneous_log = data_dir / "spontaneous.sqlite3"
+        self._spontaneous_task = None
+        self._spontaneous_slots = asyncio.Semaphore(4)
         self._tasks = set()
         self._queued = 0
         self._generating = {}
@@ -137,6 +147,10 @@ class SongPlugin(Star):
             context.register_web_api(
                 f"/{PLUGIN_NAME}/{path}", self._page(handler), [method], "AI 点歌"
             )
+
+    async def initialize(self):
+        if self._spontaneous_task is None or self._spontaneous_task.done():
+            self._spontaneous_task = self._spawn(self._run_spontaneous())
 
     # ---- shared helpers -----------------------------------------------------
 
@@ -404,7 +418,10 @@ class SongPlugin(Star):
                 await self._send_text(event, before)
             await self._send_audio(event, track.path)
 
-        task = self._spawn(send())
+        return self._spawn_playback(track, send())
+
+    def _spawn_playback(self, track, coroutine):
+        task = self._spawn(coroutine)
         self._playing[task] = track.id
         task.add_done_callback(self._playing.pop)
         return task
@@ -598,8 +615,7 @@ class SongPlugin(Star):
 
     async def _send_audio(self, event, path):
         try:
-            record = Comp.Record(file=str(path), url=str(path))
-            await event.send(MessageChain([record]))
+            await event.send(_record_chain(path))
         except Exception as exc:
             result = getattr(exc, "result", None)
             result = result if isinstance(result, dict) else {}
@@ -620,6 +636,67 @@ class SongPlugin(Star):
             await self._send_text(
                 event, "⚠️ 语音发送失败，可在 AstrBot 日志查看协议端返回信息。"
             )
+
+    async def _run_spontaneous(self):
+        while True:
+            try:
+                await self._schedule_spontaneous()
+            except Exception as exc:
+                logger.warning("[随心唱] 调度失败：%s", type(exc).__name__)
+            await asyncio.sleep(60 - spontaneous.beijing_now().timestamp() % 60)
+
+    async def _schedule_spontaneous(self):
+        slot = spontaneous.beijing_now().replace(second=0, microsecond=0)
+        targets = spontaneous.due_targets(self.settings(), slot)
+        if not targets:
+            return
+
+        for platform in self.context.platform_manager.get_insts():
+            meta = platform.meta()
+            if meta.name == "aiocqhttp":
+                break
+        else:
+            return
+
+        async with self._library_lock:
+            songs = library.primary_versions(await self.library.songs())
+            if not songs:
+                return
+            for target in targets:
+                track = choice(songs)
+                self._spawn_playback(
+                    track, self._send_spontaneous(meta.id, target, track, slot)
+                )
+
+    def _current_spontaneous_limit(self, slot, target):
+        if spontaneous.beijing_now().replace(second=0, microsecond=0) != slot:
+            return 0
+        settings = self.settings()
+        if target in spontaneous.due_targets(settings, slot):
+            return settings.spontaneous_daily_limit
+        return 0
+
+    async def _send_spontaneous(self, platform_id, target, track, slot):
+        async with self._spontaneous_slots:
+            try:
+                limit = self._current_spontaneous_limit(slot, target)
+                if not limit or not await asyncio.to_thread(
+                    spontaneous.claim_slot, self._spontaneous_log, slot, target, limit
+                ):
+                    return
+                # The owner can change the whitelist or stop sends during the claim.
+                if not self._current_spontaneous_limit(slot, target):
+                    return
+                sent = await asyncio.wait_for(
+                    self.context.send_message(
+                        f"{platform_id}:{target}", _record_chain(track.path)
+                    ),
+                    timeout=SPONTANEOUS_SEND_TIMEOUT,
+                )
+                if not sent:
+                    logger.warning("[随心唱] QQ 适配器不可用，语音未发送。")
+            except Exception as exc:
+                logger.warning("[随心唱] 语音发送失败：%s", type(exc).__name__)
 
     async def _library_songs_with_titles(self):
         async with self._title_lookup_lock:

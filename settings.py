@@ -32,6 +32,8 @@ _LOCAL_MODEL_ID = re.compile(r"[0-9a-f]{32}")
 _MODEL = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}/[a-z0-9][a-z0-9_.\-]{0,99}")
 _VERSION = re.compile(r"[0-9a-f]{64}")
 _QQ_ID = re.compile(r"[0-9]{1,30}")
+_TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+_SINGING_WINDOW = re.compile(rf"({_TIME})\s*[-－–—]\s*({_TIME}|24:00)")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _VOICE_WORD = re.compile(r"音\s*色|声\s*线|\bvoices?\b", re.IGNORECASE)
 
@@ -78,6 +80,12 @@ class Settings:
     allowed_group_ids: list[str] = field(default_factory=list)
     admin_qq_ids: list[str] = field(default_factory=list)
     allow_private: bool = False
+    spontaneous_group_enabled: bool = False
+    spontaneous_private_enabled: bool = False
+    spontaneous_group_ids: list[str] = field(default_factory=list)
+    spontaneous_user_ids: list[str] = field(default_factory=list)
+    spontaneous_windows: list[str] = field(default_factory=lambda: ["09:00-22:00"])
+    spontaneous_daily_limit: int = 1
     sing_pending_reply: str = "🎤 收到，{platform} 正在生成，请稍等。"
     sing_ready_reply: str = "🎤 {track}\n不是这首的话说一声，可以换一版。"
     sing_stored_reply: str = "🎵 正在发送歌库里的{track}。"
@@ -335,6 +343,23 @@ def _voices(items, strict):
     return result
 
 
+def _singing_windows(values):
+    if not isinstance(values, list):
+        raise SettingsError("随心唱时段必须为列表。")
+    windows = []
+    for value in values:
+        match = (
+            _SINGING_WINDOW.fullmatch(value.strip()) if isinstance(value, str) else None
+        )
+        if not match:
+            raise SettingsError("随心唱时段请填写 HH:MM-HH:MM，例如 09:00-12:00。")
+        start, end = match.groups()
+        if start == end:
+            raise SettingsError("随心唱时段的起止时间需不同，全天请填写 00:00-24:00。")
+        windows.append(f"{start}-{end}")
+    return list(dict.fromkeys(windows))
+
+
 def validate_patch(values, strict_voices=True):
     if not isinstance(values, dict):
         raise SettingsError("配置必须是 JSON 对象。")
@@ -347,6 +372,8 @@ def validate_patch(values, strict_voices=True):
         "open_library_to_all_groups",
         "library_only",
         "allow_private",
+        "spontaneous_group_enabled",
+        "spontaneous_private_enabled",
         "allow_user_mix",
         "full_song",
     ):
@@ -363,6 +390,7 @@ def validate_patch(values, strict_voices=True):
         ("per_user_daily", 0, 10000),
         ("per_group_daily", 0, 10000),
         ("total_daily", 0, 100000),
+        ("spontaneous_daily_limit", 0, 1440),
         ("clip_per_user_daily", -1, 10000),
         ("clip_per_group_daily", -1, 10000),
         ("clip_total_daily", -1, 100000),
@@ -417,7 +445,14 @@ def validate_patch(values, strict_voices=True):
     ):
         if key in result:
             result[key] = _sing_reply(result[key], label, fields) or allowed[key]
-    for key, label in (("allowed_group_ids", "群号"), ("admin_qq_ids", "管理员 QQ 号")):
+    if "spontaneous_windows" in result:
+        result["spontaneous_windows"] = _singing_windows(result["spontaneous_windows"])
+    for key, label in (
+        ("allowed_group_ids", "群号"),
+        ("admin_qq_ids", "管理员 QQ 号"),
+        ("spontaneous_group_ids", "随心唱群号"),
+        ("spontaneous_user_ids", "随心唱个人 QQ 号"),
+    ):
         if key not in result:
             continue
         ids = result[key]
@@ -429,7 +464,12 @@ def validate_patch(values, strict_voices=True):
             for value in ids
         ):
             raise SettingsError(f"{label}必须是纯数字。")
-        result[key] = list(dict.fromkeys(value.strip() for value in ids))
+        ids = [value.strip() for value in ids]
+        if key in ("spontaneous_group_ids", "spontaneous_user_ids"):
+            ids = [value.lstrip("0") for value in ids]
+            if "" in ids:
+                raise SettingsError(f"{label}必须大于 0。")
+        result[key] = list(dict.fromkeys(ids))
     if "voices" in result:
         result["voices"] = _voices(result["voices"], strict_voices)
     return result

@@ -8,6 +8,7 @@ const NUMBERS = [
   ["clip-duration", "clip_duration"], ["instrumental", "instrumental_volume"],
   ["backup", "backup_vocals_volume"], ["cooldown", "cooldown_seconds"],
   ["per-user", "per_user_daily"], ["per-group", "per_group_daily"], ["total", "total_daily"],
+  ["spontaneous-daily-limit", "spontaneous_daily_limit"],
   ["clip-per-user", "clip_per_user_daily"], ["clip-per-group", "clip_per_group_daily"],
   ["clip-total", "clip_total_daily"], ["concurrent", "max_concurrent"],
 ];
@@ -359,6 +360,11 @@ function render(next) {
   $("allow-user-mix").checked = s.allow_user_mix;
   $("groups").value = s.allowed_group_ids.join("\n");
   $("admin-qq-ids").value = s.admin_qq_ids.join("\n");
+  $("spontaneous-group-enabled").checked = s.spontaneous_group_enabled;
+  $("spontaneous-private-enabled").checked = s.spontaneous_private_enabled;
+  $("spontaneous-groups").value = s.spontaneous_group_ids.join("\n");
+  $("spontaneous-users").value = s.spontaneous_user_ids.join("\n");
+  $("spontaneous-windows").value = s.spontaneous_windows.join("\n");
   $("sing-pending-reply").value = s.sing_pending_reply;
   $("sing-ready-reply").value = s.sing_ready_reply;
   $("sing-stored-reply").value = s.sing_stored_reply;
@@ -457,6 +463,11 @@ function changes() {
     allow_user_mix: $("allow-user-mix").checked,
     allowed_group_ids: idList("groups"),
     admin_qq_ids: idList("admin-qq-ids"),
+    spontaneous_group_enabled: $("spontaneous-group-enabled").checked,
+    spontaneous_private_enabled: $("spontaneous-private-enabled").checked,
+    spontaneous_group_ids: idList("spontaneous-groups"),
+    spontaneous_user_ids: idList("spontaneous-users"),
+    spontaneous_windows: $("spontaneous-windows").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
     sing_pending_reply: $("sing-pending-reply").value.trim(),
     sing_ready_reply: $("sing-ready-reply").value.trim(),
     sing_stored_reply: $("sing-stored-reply").value.trim(),
@@ -537,7 +548,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   $("save").textContent = "保存中…";
   try {
     render(await bridge.apiPost("settings/save", payload));
-    notice("设置已保存，新的点歌请求会立即使用。");
+    notice("设置已保存，新的点歌请求和随心唱会使用最新设置。");
   } catch (error) {
     notice(error.message || "保存失败，请重试。", true);
   } finally {

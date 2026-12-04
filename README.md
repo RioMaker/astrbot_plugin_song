@@ -43,6 +43,14 @@
 
 成品和曲目索引保存在 AstrBot 数据目录 `data/plugin_data/astrbot_plugin_song/library/`，在线生成的整首和片段都会入库。更换容器或机器时，把这个目录和 `usage.json` 随 AstrBot 的持久卷一起迁移。单独的 `output/` 临时音频按 6 小时清理。
 
+## 随心唱
+
+在 AstrBot 插件页面的「随心唱」中，可分别开启群聊和私聊，填写各自允许接收的 QQ 群号和个人 QQ 号，再点「保存全部设置」。两个开关默认关闭，发送受「开放群聊和普通私聊」总开关控制。随心唱名单与点歌权限各自设置。
+
+- 时段按北京时间填写，每行一个 `HH:MM-HH:MM`。例如填 `09:00-12:00` 和 `19:00-22:00`，`23:00-01:00` 表示跨午夜，`00:00-24:00` 表示全天。重叠时段会合并，时段结束时间不包含在内。清空时段或把次数设为 `0` 即可暂停。
+- 插件每天为每个会话抽取发送时刻，每到一个时刻随机选择一首歌，发送该曲目的默认点播版本。聊天里只出现语音。错过的时刻不补发，同一会话的每日发送尝试次数在重启后保留，按北京时间午夜重新计数。
+- QQ 群聊和私聊通过 AstrBot 中首个加载的 OneBot v11（aiocqhttp）平台实例发送，目标需能被该机器人正常联系。
+
 ## 在线生成流程
 
 **FlowBee** 由网关搜索和下载网易云音源、换声与混音。插件通过 `sing-song` 任务接口提交翻唱，轮询结果并下载 MP3。费用计入配置的 FlowBee 账户。参见[参考插件接口说明](https://github.com/leicanxi/astrbot_plugin_deepseek_sing/blob/main/README.md)和 [sing-gateway](https://github.com/leicanxi/sing-gateway/blob/main/README.md)。

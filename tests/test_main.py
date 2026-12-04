@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -517,6 +518,83 @@ async def add_stored(plugin, **fields):
 
 async def check_test_audio(path, *, expected_seconds=None):
     assert path.read_bytes() == b"ID3fake"
+
+
+async def test_spontaneous_page_and_scheduler_send_only_the_default_voice(
+    plugin, monkeypatch
+):
+    instance = plugin.instance
+    now = datetime(2026, 12, 4, 19, tzinfo=plugin.main.spontaneous.BEIJING_TIME)
+    monkeypatch.setattr(plugin.main.spontaneous, "beijing_now", lambda: now)
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    platform = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp", id="qq-main")
+    )
+    instance.context.platform_manager = SimpleNamespace(get_insts=lambda: [platform])
+    sent = []
+    received = asyncio.Event()
+
+    async def send_message(session, message):
+        sent.append((session, message.chain))
+        if len(sent) == 2:
+            received.set()
+        return True
+
+    instance.context.send_message = send_message
+    state = await plugin.route("state")()
+    assert not state["settings"]["spontaneous_group_enabled"]
+    assert not state["settings"]["spontaneous_private_enabled"]
+    changes = {
+        "spontaneous_group_enabled": True,
+        "spontaneous_private_enabled": True,
+        "spontaneous_group_ids": ["0042", 42],
+        "spontaneous_user_ids": ["42"],
+        "spontaneous_windows": [" 19:00 — 19:01 ", "19:00-19:01"],
+        "spontaneous_daily_limit": 1,
+    }
+    plugin.request.payload = {"revision": state["revision"], "changes": changes}
+    saved = await plugin.route("settings/save")()
+    assert saved["settings"]["spontaneous_group_ids"] == ["42"]
+    assert saved["settings"]["spontaneous_windows"] == ["19:00-19:01"]
+    assert plugin.config.saved["spontaneous_user_ids"] == ["42"]
+
+    await instance._schedule_spontaneous()
+    assert not instance._playing  # An empty library stays silent.
+    clip = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
+    await add_stored(plugin, netease_id="123", full_song=True)
+    plugin.request.payload = {"reference": clip["reference"], "enabled": True}
+    assert (await plugin.route("library/default")())["is_default"]
+
+    await instance.initialize()
+    try:
+        await asyncio.wait_for(received.wait(), timeout=5)
+        await asyncio.gather(*list(instance._playing))
+    finally:
+        await instance.terminate()
+    assert instance._spontaneous_task.cancelled()
+
+    assert {session for session, _ in sent} == {
+        "qq-main:GroupMessage:42",
+        "qq-main:FriendMessage:42",
+    }
+    for _, components in sent:
+        (record,) = components
+        assert isinstance(record, Record)
+        assert clip["reference"][1:] in record.file
+        assert record.file == record.url
+    assert not plugin.fake.calls
+
+    reloaded = plugin.main.SongPlugin(instance.context, plugin.config)
+    await reloaded._schedule_spontaneous()
+    await asyncio.gather(*list(reloaded._playing))
+    assert len(sent) == 2
+
+    now += timedelta(days=1)
+    plugin.config["spontaneous_private_enabled"] = False
+    await reloaded._schedule_spontaneous()
+    await asyncio.gather(*list(reloaded._playing))
+    assert len(sent) == 3 and sent[-1][0] == "qq-main:GroupMessage:42"
+    await reloaded.terminate()
 
 
 async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):

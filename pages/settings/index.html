@@ -33,6 +33,33 @@
           <label class="check-row"><input id="library-only" type="checkbox">普通用户仅播放已入库歌曲</label>
         </section>
 
+        <section class="panel" aria-labelledby="spontaneous-heading">
+          <div class="section-head"><h3 id="spontaneous-heading">随心唱</h3></div>
+          <p class="help">总开关开启时，在设定时段随机抽取歌库歌曲，主动发送一条语音。</p>
+          <div class="grid two">
+            <div>
+              <label class="check-row"><input id="spontaneous-group-enabled" type="checkbox">开启群聊随心唱</label>
+              <label class="label" for="spontaneous-groups">随心唱群名单</label>
+              <textarea id="spontaneous-groups" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
+            </div>
+            <div>
+              <label class="check-row"><input id="spontaneous-private-enabled" type="checkbox">开启私聊随心唱</label>
+              <label class="label" for="spontaneous-users">随心唱个人名单</label>
+              <textarea id="spontaneous-users" rows="3" spellcheck="false" placeholder="每行一个 QQ 号"></textarea>
+            </div>
+            <div>
+              <label class="label" for="spontaneous-windows">允许发送时段（北京时间）</label>
+              <textarea id="spontaneous-windows" rows="3" spellcheck="false" placeholder="09:00-12:00&#10;19:00-22:00" aria-describedby="spontaneous-windows-help"></textarea>
+              <p id="spontaneous-windows-help" class="help">每行一个时段。<code>23:00-01:00</code> 表示跨午夜。留空暂停发送。</p>
+            </div>
+            <div>
+              <label class="label" for="spontaneous-daily-limit">每个会话每日次数上限</label>
+              <input id="spontaneous-daily-limit" type="number" required min="0" max="1440" step="1" aria-describedby="spontaneous-limit-help">
+              <p id="spontaneous-limit-help" class="help">每个群和私聊单独计数，午夜重置。填 0 暂停发送。</p>
+            </div>
+          </div>
+        </section>
+
         <section class="panel">
           <div class="section-head"><div><span class="step">02</span><h3>在线生成</h3></div></div>
           <div class="grid four">
