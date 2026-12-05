@@ -1031,6 +1031,67 @@ async def test_library_replays_the_import_without_an_online_token(plugin, monkey
     assert (await plugin.instance.usage.summary())["total_24h"] == 0
 
 
+async def test_random_sing_draws_one_full_version_per_song_and_records_playback(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    instance = plugin.instance
+    clip = (await add_stored(plugin, full_song=False))["song"]
+    first = (await add_stored(plugin, full_song=True))["song"]
+    await add_stored(plugin, full_song=True, voice="另一种音色")
+    second = (await add_stored(plugin, title="稻香", full_song=True))["song"]
+    await add_stored(plugin, title="只有片段", full_song=False)
+    await add_stored(plugin, title="未标注的旧曲")
+    plugin.request.payload = {"reference": clip["reference"]}
+    assert (await plugin.route("library/default")())["is_default"]
+    plugin.config["full_song"] = False
+
+    def choose(tracks):
+        assert [track.reference for track in tracks] == [
+            first["reference"],
+            second["reference"],
+        ]
+        return tracks[0]
+
+    monkeypatch.setattr(plugin.main, "choice", choose)
+    event = Event("/随机点歌")
+    (reply,) = await collect(instance.command_random_sing(event))
+    assert "晴天" in reply and "整首" in reply and "冰精" not in reply
+    await drain(instance)
+    (audio,) = event.sent
+    assert isinstance(audio, Record) and first["reference"][1:] in audio.file
+    (record,) = (await plugin.route("history/list")())["records"]
+    assert record["query"] == "/随机点歌" and record["source"] == "command"
+    assert record["status"] == "stored" and record["delivery"] == "sent"
+    assert record["song"]["reference"] == first["reference"]
+    assert not plugin.fake.calls
+    assert (await instance.usage.summary())["total_24h"] == 0
+
+
+async def test_random_sing_only_plays_clips_on_request_in_allowed_chats(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    instance = plugin.instance
+    default = Event("/随机点歌", group="999")
+    assert await collect(instance.command_random_sing(default)) == []
+
+    plugin.config["open_library_to_all_groups"] = True
+    clip = (await add_stored(plugin, full_song=False))["song"]
+    (reply,) = await collect(instance.command_random_sing(default))
+    assert "没有可播放的整首" in reply
+    assert not default.sent and not instance._tasks
+
+    await add_stored(plugin, full_song=True)
+    event = Event("/随机点歌 片段", group="999")
+    (reply,) = await collect(instance.command_random_sing(event))
+    assert "晴天" in reply and "片段" in reply
+    await drain(instance)
+    (audio,) = event.sent
+    assert isinstance(audio, Record) and clip["reference"][1:] in audio.file
+    assert not plugin.fake.calls
+
+
 async def test_library_lists_and_disambiguates_recordings(plugin, monkeypatch):
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
     first = (await add_stored(plugin))["song"]

@@ -1131,6 +1131,47 @@ class SongPlugin(Star):
         reply = await self._request_song(event, settings, song, command_request=True)
         yield event.plain_result(reply)
 
+    @filter.command("随机点歌")
+    async def command_random_sing(self, event: AstrMessageEvent):
+        """随机播放已入库的整首歌曲，可用「片段」抽取片段。"""
+        settings = self._session_settings(event)
+        if settings is None:
+            return
+        argument = command_arg(event, "随机点歌")
+        if argument not in ("", "片段"):
+            yield event.plain_result("请发送 /随机点歌 或 /随机点歌 片段。")
+            return
+        request_id = await self._start_song_request(
+            event, f"/随机点歌 {argument}".rstrip(), command_request=True
+        )
+        scope = "clip" if argument else "full"
+        try:
+            async with self._library_lock:
+                stored = await self.library.songs()
+                tracks = library.primary_versions(
+                    track for track in stored if track.scope == scope
+                )
+                reply = None
+                if tracks:
+                    reply = self._play_stored(
+                        event, settings, choice(tracks), False, request_id
+                    )
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("[点歌] 随机点歌读取歌库失败：%s", type(exc).__name__)
+            await self._update_song_request(
+                request_id, status="failed", level="error", message=SING_FAILED
+            )
+            yield event.plain_result(SING_FAILED)
+            return
+        if reply is None:
+            message = (
+                "歌库里没有可播放的片段。"
+                if argument
+                else "歌库里没有可播放的整首歌曲。可用 /随机点歌 片段 抽取片段。"
+            )
+            reply = await self._skip_song_request(request_id, message)
+        yield event.plain_result(reply)
+
     @filter.command("歌库")
     async def command_library(self, event: AstrMessageEvent):
         settings = self._session_settings(event)
