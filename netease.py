@@ -93,6 +93,7 @@ class Playback:
     url: str
     duration: float
     trial: tuple[float, float] | None
+    code: int | None = None
 
 
 def song_id_from_url(text):
@@ -229,9 +230,11 @@ async def _player_row(session, song_id):
     payload = await _json(
         session, PLAYER_URL, {"ids": json.dumps([int(song_id)]), "br": "320000"}
     )
-    rows = payload.get("data") if isinstance(payload, dict) else None
-    row = rows[0] if isinstance(rows, list) and rows else {}
-    return row if isinstance(row, dict) else {}
+    if not isinstance(payload, dict):
+        return {}
+    rows = payload.get("data")
+    row = rows[0] if isinstance(rows, list) and rows else None
+    return {"code": payload.get("code"), **(row if isinstance(row, dict) else {})}
 
 
 async def playback(session, song_id):
@@ -252,7 +255,8 @@ async def playback(session, song_id):
             trial = (0.0, 0.0)
     raw_ms = row.get("time")
     total = float(raw_ms) / 1000 if isinstance(raw_ms, (int, float)) else 0.0
-    return Playback(direct, total, trial)
+    code = row.get("code")
+    return Playback(direct, total, trial, code if type(code) is int else None)
 
 
 async def track(session, song_id):
@@ -307,9 +311,11 @@ async def lyric_timestamps(session, song_id):
     )
 
 
-async def window_has_lyrics(session, song_id, start, duration):
+async def window_has_lyrics(
+    session, song_id, start, duration, *, untimed_is_unknown=False
+):
     timestamps = await lyric_timestamps(session, song_id)
-    if timestamps is None:
+    if timestamps is None or (untimed_is_unknown and not timestamps):
         return None
     return any(start <= stamp < start + duration for stamp in timestamps)
 

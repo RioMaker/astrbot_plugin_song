@@ -43,6 +43,10 @@ class PitchError(Exception):
     """An unavailable or unreliable automatic analysis."""
 
 
+class InsufficientPitch(PitchError):
+    """The analyzed window has too little reliable pitch data."""
+
+
 class PitchModelBusy(PitchError):
     """The model cannot be changed while it is being prepared or used."""
 
@@ -290,8 +294,11 @@ class PitchAnalyzer:
         async with self._lock:
             try:
                 pcm = await media.decode_for_pitch(path, start, duration)
-                if len(pcm) / (4 * _SAMPLE_RATE) < expected - 2:
-                    raise PitchError("可读取的音源比生成区间短")
+                decoded_seconds = len(pcm) / (4 * _SAMPLE_RATE)
+                if decoded_seconds < expected - 2:
+                    raise PitchError(
+                        f"原唱片段只解码出 {decoded_seconds:g} 秒，需要 {expected:g} 秒音频"
+                    )
                 if self._rmvpe is None:
                     await self._ensure_weights()
                 cancel = threading.Event()
@@ -307,12 +314,20 @@ class PitchAnalyzer:
             except media.MediaError as exc:
                 raise PitchError(str(exc).rstrip("。")) from exc
             except ImportError as exc:
-                raise PitchError("服务器缺少音高分析依赖") from exc
+                raise PitchError(
+                    f"无法加载音高分析依赖（{type(exc).__name__}）"
+                ) from exc
             except Exception as exc:
                 _logger.warning("RMVPE 运行失败（%s）", type(exc).__name__)
-                raise PitchError("原唱音高分析失败") from exc
-        if sum(notes.values()) < max(100, len(pcm) / (4 * _HOP) * 0.035):
-            raise PitchError("生成区间内可确认的主唱音高不足")
+                raise PitchError(f"RMVPE 音高分析失败（{type(exc).__name__}）") from exc
+        frames = sum(notes.values())
+        minimum = max(100, len(pcm) / (4 * _HOP) * 0.035)
+        if frames < minimum:
+            frame_seconds = _HOP / _SAMPLE_RATE
+            raise InsufficientPitch(
+                f"{start:g}–{start + expected:g} 秒内检出 {frames * frame_seconds:.2f} 秒"
+                f"可靠音高，至少需要 {minimum * frame_seconds:.2f} 秒"
+            )
         return choose_shift(notes, vocal_range)
 
     def _notes(self, pcm, cancel):

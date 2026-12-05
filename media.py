@@ -145,6 +145,8 @@ async def decode_for_pitch(source: Path, start: int, duration: int):
         stderr=asyncio.subprocess.DEVNULL,
     )
     audio, _ = await _communicate(process, 30, "读取原唱音频超时。")
-    if process.returncode or not audio:
-        raise MediaError("无法读取原唱音频。")
+    if process.returncode:
+        raise MediaError(f"ffmpeg 解码原唱失败（退出码 {process.returncode}）。")
+    if not audio:
+        raise MediaError("ffmpeg 未从原唱解码出片段音频。")
     return audio

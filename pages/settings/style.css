@@ -560,7 +560,7 @@ audio{width:100%;height:36px}
   color: var(--ink);
   text-align: start;
 }
-.stored-track::after, .stored-generation summary::after {
+.stored-track::after, .stored-generation > summary::after {
   width: 6px;
   height: 6px;
   border: solid currentColor;
@@ -693,7 +693,7 @@ audio{width:100%;height:36px}
   font-size: 21px;
   line-height: 1;
 }
-:is(.version-menu, .stored-generation) summary::-webkit-details-marker { display: none; }
+:is(.version-menu, .stored-generation) > summary::-webkit-details-marker { display: none; }
 .version-actions {
   display: grid;
   position: absolute;
@@ -849,7 +849,7 @@ audio{width:100%;height:36px}
 }
 
 .stored-generation { margin-top: 15px; padding: 0; }
-.stored-generation summary {
+.stored-generation > summary {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto 9px;
   align-items: center;
@@ -861,8 +861,8 @@ audio{width:100%;height:36px}
   cursor: pointer;
   font-size: 12px;
 }
-.stored-generation summary::after { transform: rotate(135deg); }
-.stored-generation[open] summary::after { transform: rotate(-45deg); }
+.stored-generation > summary::after { transform: rotate(135deg); }
+.stored-generation[open] > summary::after { transform: rotate(-45deg); }
 #stored-job-latest { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 #stored-job-status { color: var(--accent); }
 #stored-job-status.error { color: var(--danger); }
@@ -876,6 +876,9 @@ audio{width:100%;height:36px}
   overflow-wrap: anywhere;
 }
 .stored-jobs li + li { margin-top: 5px; }
+.stored-job-log { margin-top: 5px; }
+.stored-job-log > summary { width: fit-content; cursor: pointer; color: var(--ink); }
+.stored-job-log > ol { margin: 4px 0 0; padding-inline-start: 19px; }
 
 .scope-filter {
   display: flex;
@@ -1100,7 +1103,7 @@ audio{width:100%;height:36px}
   .stored-versions-count, .stored-number { font-size: 11px; }
   .stored-results { padding: 7px 9px; }
   .stored-generation { margin-top: 10px; }
-  .stored-generation summary { gap: 5px 7px; padding-inline: 9px; font-size: 11px; }
+  .stored-generation > summary { gap: 5px 7px; padding-inline: 9px; font-size: 11px; }
   .stored-detail { padding-inline: 12px; }
   .save-bar, .save-actions { gap: 6px; }
   .save-bar .primary, .save-bar .secondary { padding-inline: 9px; font-size: 12px; }

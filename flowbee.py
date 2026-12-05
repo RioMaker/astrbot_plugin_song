@@ -14,9 +14,9 @@ import aiohttp
 
 from . import netease
 from .library import MAX_STORED_AUDIO_BYTES
-from .pitch import PitchError, PitchResult, manual_shift
+from .pitch import InsufficientPitch, PitchError, PitchResult, manual_shift
 from .request_history import generation_step
-from .settings import PLUGIN_NAME
+from .settings import CLIP_START_MAX, PLUGIN_NAME
 
 JOBS_URL = "https://flowbee.top/sing/v1/jobs"
 CHAT_URL = "https://flowbee.top/v1/chat/completions"
@@ -244,6 +244,20 @@ async def _set_automatic_clip_start(session, token, song, payload):
     return True
 
 
+def _request_error_detail(error):
+    if isinstance(error, aiohttp.ClientResponseError) and error.status:
+        return f"HTTP {error.status}"
+    if isinstance(error, asyncio.TimeoutError):
+        return "请求超时"
+    return type(error).__name__
+
+
+async def _log_pitch_source_issue(song_id, reason):
+    detail = f"网易云 {song_id} {reason}"
+    await generation_step(f"{detail}。")
+    return detail
+
+
 async def _source_for_pitch(
     session, token, payload, target, *, auto_clip_start=False, full_seconds=None
 ):
@@ -258,11 +272,16 @@ async def _source_for_pitch(
         candidate_id = candidate["id"]
         try:
             source = await asyncio.wait_for(netease.playback(session, candidate_id), 10)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            reason = "无法读取网易云播放接口"
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            reason = await _log_pitch_source_issue(
+                candidate_id, f"播放接口读取失败（{_request_error_detail(exc)}）"
+            )
             continue
         if not source.url:
-            reason = "网易云未向 AstrBot 服务器提供该版本的音频直链"
+            code = f"（接口 code={source.code}）" if source.code is not None else ""
+            reason = await _log_pitch_source_issue(
+                candidate_id, f"播放接口未返回音频直链{code}"
+            )
             continue
 
         total = source.duration
@@ -272,19 +291,27 @@ async def _source_for_pitch(
                 total = 0
         if source.trial is not None:
             if full_seconds is not None:
-                reason = "该网易云版本只提供试听，无法分析整首"
+                reason = await _log_pitch_source_issue(
+                    candidate_id, "只提供试听，无法分析整首"
+                )
                 continue
             # A preview must share the time origin used when FlowBee has the full track.
             preview_start, preview_end = source.trial
             total = min(total, preview_end) if total else preview_end
             if preview_start != 0 or total < duration:
-                reason = "该网易云版本的试听无法覆盖同一生成区间"
+                reason = await _log_pitch_source_issue(
+                    candidate_id,
+                    f"试听范围 {preview_start:g}–{preview_end:g} 秒，无法覆盖生成区间",
+                )
                 continue
         if 0 < total < 5:
-            reason = "该网易云版本的可用音频不足 5 秒"
+            reason = await _log_pitch_source_issue(
+                candidate_id, f"可用音频只有 {total:g} 秒"
+            )
             continue
 
         start = payload["start"]
+        timestamps = None
         if auto_clip_start:
             timestamps = await netease.lyric_timestamps(session, candidate_id)
             selected = await _clip_start_from_lyrics(
@@ -292,32 +319,61 @@ async def _source_for_pitch(
             )
             if selected is not None:
                 start = selected
-            elif timestamps is not None:
-                reason = "该网易云版本的可用音频内没有歌词时间标记"
+            elif timestamps:
+                reason = await _log_pitch_source_issue(
+                    candidate_id, "可用音频内没有歌词时间标记"
+                )
                 continue
         clamped = netease.clamp_start(start, duration, total)
         if source.trial is not None and start != clamped:
-            reason = "该网易云版本的试听无法覆盖同一生成区间"
+            reason = await _log_pitch_source_issue(
+                candidate_id,
+                f"试听只有 {total:g} 秒，无法对齐所选的 {start}–{start + duration} 秒",
+            )
             continue
         if (
             not auto_clip_start
             and not song_id
             and await netease.window_has_lyrics(
-                session, candidate_id, clamped, duration
+                session, candidate_id, clamped, duration, untimed_is_unknown=True
             )
             is False
         ):
-            reason = "网易云候选的指定片段内没有歌词时间标记"
+            reason = await _log_pitch_source_issue(
+                candidate_id, "指定片段内没有歌词时间标记"
+            )
             continue
         try:
             await asyncio.wait_for(
                 netease.download_audio(session, source.url, target), 45
             )
-        except (netease.MusicError, asyncio.TimeoutError):
-            reason = "无法下载该网易云版本的音频"
+        except (netease.MusicError, asyncio.TimeoutError) as exc:
+            detail = (
+                str(exc).rstrip("。")
+                if isinstance(exc, netease.MusicError) and exc.__cause__ is None
+                else _request_error_detail(exc.__cause__ or exc)
+            )
+            reason = await _log_pitch_source_issue(
+                candidate_id, f"音频下载失败（{detail}）"
+            )
             continue
-        expected = min(duration, total - clamped) if total else duration
-        return candidate_id, clamped, expected
+        starts = [clamped]
+        if auto_clip_start and not timestamps:
+            await generation_step(
+                f"网易云 {candidate_id} 无歌词时间轴，按参考起点分析原唱音频。"
+            )
+            if total > duration:
+                offset = duration // 2
+                latest = netease.clamp_start(CLIP_START_MAX, duration, total)
+                nearby = {
+                    max(0, clamped - offset),
+                    min(latest, clamped + offset),
+                }
+                nearby.discard(clamped)
+                starts.extend(
+                    sorted(nearby, key=lambda point: (abs(point - clamped), point))
+                )
+        return candidate_id, starts, total
     raise PitchError(reason)
 
 
@@ -333,7 +389,7 @@ async def _set_automatic_pitch(
     try:
         with tempfile.TemporaryDirectory(prefix="astrbot-song-pitch-") as work:
             original = Path(work) / "source.mp3"
-            song_id, start, expected = await asyncio.wait_for(
+            song_id, starts, total = await asyncio.wait_for(
                 _source_for_pitch(
                     session,
                     token,
@@ -344,19 +400,36 @@ async def _set_automatic_pitch(
                 ),
                 75,
             )
-            result = await analyzer.analyze(
-                original,
-                voice_range,
-                start=start,
-                duration=duration,
-                expected=expected,
-            )
-    except FlowBeeError:
-        raise PitchError("FlowBee 暂时无法查找该歌曲的网易云版本") from None
+            for index, start in enumerate(starts):
+                expected = min(duration, total - start) if total else duration
+                await generation_step(
+                    f"分析网易云 {song_id} 的 {start}–{start + expected:g} 秒原唱。"
+                )
+                try:
+                    result = await analyzer.analyze(
+                        original,
+                        voice_range,
+                        start=start,
+                        duration=duration,
+                        expected=expected,
+                    )
+                except InsufficientPitch as exc:
+                    await generation_step(f"{exc}。")
+                    if index == len(starts) - 1:
+                        raise
+                else:
+                    break
+    except FlowBeeError as exc:
+        detail = (
+            _request_error_detail(exc.__cause__)
+            if exc.__cause__
+            else str(exc).rstrip("。")
+        )
+        raise PitchError(f"FlowBee 搜歌失败（{detail}）") from exc
     except asyncio.TimeoutError:
-        raise PitchError("读取网易云原唱音频超时") from None
-    except OSError:
-        raise PitchError("无法读取或暂存原唱音频") from None
+        raise PitchError("查找和下载原唱音频超过 75 秒") from None
+    except OSError as exc:
+        raise PitchError(f"暂存原唱音频失败（{type(exc).__name__}）") from exc
     payload.pop("song", None)
     payload.update(
         url=f"https://music.163.com/song?id={song_id}",
@@ -446,6 +519,7 @@ async def generate(session, token, song, settings, mix=None, *, analyzer=None):
                 full_seconds=expected_seconds,
             )
         except PitchError as exc:
+            _logger.warning("FlowBee 自动移调回退（%s）", exc)
             pitch_result = pitch_result.fallback(str(exc))
     if auto_clip_start and pitch_result.mode != "auto":
         await generation_step("正在根据歌词时间轴选择翻唱片段。")

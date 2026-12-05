@@ -1905,12 +1905,19 @@ class SongPlugin(Star):
             "number": song.number,
             "version_number": song.version_number,
             "replacing": replacing,
+            "logs": [],
         }
+
+        async def record_step(*, message):
+            job["logs"].append(clean_text(message, 500))
+            del job["logs"][:-60]
+
         self._library_jobs.pop(reference, None)
         self._library_jobs[reference] = job
         self._library_pending[reference] = (signature, replacing)
         self._catalog_revision = uuid.uuid4().hex
-        self._spawn(self._generate_library(job, song, key, settings, previous))
+        with capture_generation(record_step):
+            self._spawn(self._generate_library(job, song, key, settings, previous))
         return {"job": job}
 
     def _library_progress(self):

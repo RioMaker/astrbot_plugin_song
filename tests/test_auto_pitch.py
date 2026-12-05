@@ -2,15 +2,22 @@ import asyncio
 from collections import Counter
 from unittest.mock import AsyncMock, call
 
+import aiohttp
 import pytest
-from astrbot_plugin_song import flowbee, netease
+from astrbot_plugin_song import flowbee, library, netease
 from astrbot_plugin_song.pitch import (
+    InsufficientPitch,
     PitchError,
     PitchResult,
     _lead_register,
     choose_shift,
 )
-from astrbot_plugin_song.settings import MISAKI_VOICE, Settings, SettingsError
+from astrbot_plugin_song.settings import (
+    CLIP_START_MAX,
+    MISAKI_VOICE,
+    Settings,
+    SettingsError,
+)
 
 
 def test_automatic_pitch_uses_the_stable_range_and_keeps_a_fitting_original_key():
@@ -122,9 +129,9 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
     [
         (0, 3, False, False, ""),
         (0, 60, True, False, ""),
-        (0, 60, False, False, "该网易云版本的试听无法覆盖同一生成区间"),
-        (10, 10, False, False, "该网易云版本的试听无法覆盖同一生成区间"),
-        (0, 0, False, True, "该网易云版本只提供试听，无法分析整首"),
+        (0, 60, False, False, "网易云 456 试听只有 30 秒，无法对齐所选的 60–85 秒"),
+        (10, 10, False, False, "网易云 456 试听范围 10–40 秒，无法覆盖生成区间"),
+        (0, 0, False, True, "网易云 456 只提供试听，无法分析整首"),
     ],
 )
 async def test_flowbee_uses_only_a_preview_that_covers_the_same_clip(
@@ -197,7 +204,7 @@ async def test_flowbee_auto_fallback_submits_once_and_reports_manual_total(monke
     error = "生成区间内可确认的主唱音高不足"
     analyzer = AsyncMock()
     analyzer.analyze.side_effect = PitchError(error)
-    source = AsyncMock(return_value=("456", 60, 25))
+    source = AsyncMock(return_value=("456", [60], 100))
     monkeypatch.setattr(flowbee, "_source_for_pitch", source)
     render = AsyncMock(return_value={"title": "歌曲"})
     monkeypatch.setattr(flowbee, "_wait_for_result", render)
@@ -221,3 +228,111 @@ async def test_flowbee_auto_fallback_submits_once_and_reports_manual_total(monke
         "male-to-female",
     )
     assert result.pitch_result == PitchResult(10, "fallback", error)
+
+
+@pytest.mark.parametrize("auto_clip_start", [True, False])
+async def test_library_regenerate_analyzes_recording_without_timed_lyrics(
+    plugin, monkeypatch, auto_clip_start
+):
+    instance = plugin.instance
+    plugin.config.update(flowbee_api_key="flowbee-test")
+    settings = Settings(auto_pitch=True, auto_clip_start=auto_clip_start)
+    song = instance.library.new_song(
+        {"title": "地獄の大王", "voice": MISAKI_VOICE},
+        provider="flowbee",
+        origin="preload",
+        parameters=library.version_parameters(settings),
+    )
+    monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
+    await instance.library.save_mp3(song, b"saved version")
+    monkeypatch.setattr(instance.singer, "session", AsyncMock(return_value=None))
+    monkeypatch.setattr(flowbee, "search", AsyncMock(return_value=[{"id": "4917021"}]))
+    monkeypatch.setattr(
+        netease, "_player_row", AsyncMock(return_value={"url": "full", "time": 142445})
+    )
+    monkeypatch.setattr(netease, "_json", AsyncMock(return_value={"pureMusic": True}))
+    monkeypatch.setattr(netease, "download_audio", AsyncMock())
+    error = "60–85 秒内检出 0.00 秒可靠音高，至少需要 1.00 秒"
+    detect = AsyncMock(side_effect=[InsufficientPitch(error), PitchResult(0, "auto")])
+    monkeypatch.setattr(instance.singer.pitch_analyzer, "analyze", detect)
+    render = AsyncMock(return_value={"title": song.title})
+    monkeypatch.setattr(flowbee, "_wait_for_result", render)
+    monkeypatch.setattr(
+        flowbee, "_download", AsyncMock(return_value=b"updated version")
+    )
+
+    plugin.request.payload = {"reference": song.reference}
+    assert (await plugin.route("library/regenerate")())["job"]["status"] == "running"
+    await asyncio.gather(*list(instance._tasks))
+
+    job = (await plugin.route("library/progress")())["job"]
+    assert job["status"] == "succeeded"
+    assert f"{error}。" in job["logs"]
+    render.assert_awaited_once()
+    payload = render.await_args.args[-1]
+    starts = [call.kwargs["start"] for call in detect.await_args_list]
+    if auto_clip_start:
+        assert starts == [60, 48]
+        assert payload["url"] == "https://music.163.com/song?id=4917021"
+        assert payload["start"] == 48
+        assert job["song"]["pitch_label"] == "实际移调 0 半音（自动）"
+    else:
+        assert starts == [60]
+        assert payload["start"] == 60
+        assert job["song"]["pitch_label"] == f"实际移调 0 半音（回退手动，{error}）"
+
+
+@pytest.mark.parametrize(
+    ("missing_url", "expected"),
+    [
+        (True, "网易云 456 播放接口未返回音频直链（接口 code=-110）"),
+        (False, "网易云 456 音频下载失败（HTTP 403）"),
+    ],
+)
+async def test_source_failure_keeps_provider_code_without_exposing_audio_url(
+    monkeypatch, tmp_path, missing_url, expected
+):
+    direct = "https://audio.example/source?token=temporary"
+    monkeypatch.setattr(
+        netease,
+        "_json",
+        AsyncMock(
+            return_value={
+                "data": [{"code": -110, "url": None if missing_url else direct}]
+            }
+        ),
+    )
+
+    async def download(*args):
+        response_error = aiohttp.ClientResponseError(
+            None, (), status=403, message=direct
+        )
+        raise netease.MusicError("下载歌曲失败，请稍后再试。") from response_error
+
+    monkeypatch.setattr(netease, "download_audio", download)
+    payload = {"url": "https://music.163.com/song?id=456", "start": 60, "duration": 25}
+    with pytest.raises(PitchError) as raised:
+        await flowbee._source_for_pitch(None, "key", payload, tmp_path / "source.mp3")
+    assert str(raised.value) == expected
+
+
+async def test_nearby_analysis_stays_within_the_flowbee_start_limit(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        netease,
+        "playback",
+        AsyncMock(return_value=netease.Playback("full", 4000, None)),
+    )
+    monkeypatch.setattr(netease, "lyric_timestamps", AsyncMock(return_value=()))
+    monkeypatch.setattr(netease, "download_audio", AsyncMock())
+    payload = {
+        "url": "https://music.163.com/song?id=456",
+        "start": CLIP_START_MAX,
+        "duration": 25,
+    }
+    _, starts, _ = await flowbee._source_for_pitch(
+        None, "key", payload, tmp_path / "source.mp3", auto_clip_start=True
+    )
+    assert starts == [CLIP_START_MAX, CLIP_START_MAX - 12]

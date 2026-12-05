@@ -1917,6 +1917,8 @@ function renderStoredJobs() {
   const jobs = [...running, ...finished];
   const first = jobs[0];
   const failures = finished.filter((job) => job.status === "failed").length;
+  const list = $("stored-jobs");
+  const openLogs = new Set(Array.from(list.querySelectorAll("details[open]"), (log) => log.dataset.jobId));
   $("stored-generation").hidden = !storedJobs.length;
   $("stored-job-count").textContent = `${running.length} / ${storedJobLimit}`;
   $("stored-job-active").hidden = !running.length;
@@ -1926,14 +1928,24 @@ function renderStoredJobs() {
   summary.textContent = running.length
     ? `${running.length} 项正在生成`
     : failures ? `${failures} 项失败` : `${finished.length} 项已完成`;
-  $("stored-jobs").replaceChildren(...jobs.map((job) => {
+  list.replaceChildren(...jobs.map((job) => {
     const action = job.replacing ? "重新生成" : "生成";
     const details = [`《${job.title}》`, job.version_name, storedVersionNumber(job.song || job), job.provider];
     let status = `正在${action}…`;
     if (job.status === "succeeded") status = job.replacing ? "已重新生成" : "已入库";
     const failed = job.status === "failed";
     if (failed) status = `${action}失败。${job.replacing ? "已保留原音频。" : ""}${job.error}`;
-    return el("li", failed ? "error" : "", [...details, status, job.song?.pitch_label].filter(Boolean).join(" · "));
+    const item = el("li", failed ? "error" : "", [...details, status, job.song?.pitch_label].filter(Boolean).join(" · "));
+    if (job.logs?.length) {
+      const log = el("details", "stored-job-log");
+      log.dataset.jobId = job.id;
+      log.open = openLogs.has(job.id);
+      const steps = el("ol");
+      steps.append(...job.logs.map((message) => el("li", "", message)));
+      log.append(el("summary", "", "生成日志"), steps);
+      item.append(log);
+    }
+    return item;
   }));
 }
 
