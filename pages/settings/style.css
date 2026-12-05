@@ -95,7 +95,7 @@ audio{width:100%;height:36px}
 .version-dialog{width:min(660px,calc(100% - 32px));max-height:calc(100% - 32px)}
 .stored-panel .danger{color:var(--danger)}
 .four{grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr))}
-@media(min-width:461px){.grid:has(> #version-provider-field[hidden]){grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(min-width:461px){.generation-identity:has(> .generation-provider[hidden]){grid-template-columns:repeat(2,minmax(0,1fr))}}
 .usage-details{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
 .usage-details summary{cursor:pointer;font-weight:600}
 .usage-period{max-width:11rem;margin-bottom:12px}
@@ -239,6 +239,12 @@ audio{width:100%;height:36px}
 
 .stored-add[open] {
   padding-bottom: 12px;
+}
+
+.stored-add-method {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 
 .stored-status,

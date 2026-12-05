@@ -371,23 +371,31 @@
         <div class="section-head"><h2 id="stored-heading">歌库</h2><span id="stored-count" class="small-status">正在读取…</span></div>
         <details class="stored-add">
           <summary>添加歌曲</summary>
-          <form id="stored-form">
-            <div class="grid four">
-              <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
-              <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
-              <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
-              <div><label class="label" for="stored-flowbee-choice">本次生成音色</label><select id="stored-flowbee-choice"></select></div>
-            </div>
-            <div class="grid stored-fields">
-              <div><label class="label" for="stored-voice">上传成品音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
-              <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
-              <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
-            </div>
-            <div class="inline-actions">
-              <button id="stored-import" class="primary" type="submit" disabled>导入歌库</button>
-              <button id="stored-generate" class="secondary" type="button" disabled>生成并入库</button>
-            </div>
-          </form>
+          <div class="grid three">
+            <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
+            <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
+            <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
+          </div>
+          <details class="stored-add-method" name="stored-add-method" open>
+            <summary id="add-heading">本次生成参数</summary>
+            <form id="add-form" aria-labelledby="add-heading">
+              <p class="help">初始值来自已保存的演唱设置。修改仅用于本次生成。</p>
+              <fieldset id="add-fields" disabled></fieldset>
+              <p id="add-help" class="help" role="status"></p>
+              <div class="inline-actions"><button id="add-generate" class="primary" type="submit" disabled>生成并入库</button></div>
+            </form>
+          </details>
+          <details class="stored-add-method" name="stored-add-method">
+            <summary>上传成品 MP3</summary>
+            <form id="stored-form">
+              <div class="grid stored-fields">
+                <div><label class="label" for="stored-voice">成品音色（可选）</label><input id="stored-voice" type="text" maxlength="128"></div>
+                <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
+                <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
+              </div>
+              <div class="inline-actions"><button id="stored-import" class="primary" type="submit" disabled>导入歌库</button></div>
+            </form>
+          </details>
         </details>
         <p id="stored-status" class="small-status stored-status" role="status" aria-live="polite"></p>
         <section id="stored-generation" class="stored-generation" aria-labelledby="stored-job-heading" hidden>
@@ -434,45 +442,7 @@
           <form id="version-form">
             <h3 id="version-heading">生成新版本</h3>
             <p id="version-song" class="help"></p>
-            <div class="grid three">
-              <div><label class="label" for="version-name">版本名称（可选）</label><input id="version-name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
-              <div id="version-provider-field" hidden><label class="label" for="version-provider">生成平台</label><select id="version-provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
-              <div><label class="label" for="version-scope">生成范围</label><select id="version-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
-            </div>
-            <div id="version-flowbee-field">
-              <label class="label" for="version-flowbee-choice">FlowBee 音色</label>
-              <select id="version-flowbee-choice"></select>
-              <div id="version-flowbee-custom" hidden>
-                <label class="label" for="version-flowbee-voice">完整音色名</label>
-                <input id="version-flowbee-voice" type="text" maxlength="128" spellcheck="false" required>
-              </div>
-            </div>
-            <div id="version-replicate-field" hidden>
-              <label class="label" for="version-replicate-voice">Replicate 音色</label>
-              <select id="version-replicate-voice" required></select>
-            </div>
-            <div class="grid three" id="version-clip-fields">
-              <div>
-                <label class="label" for="version-start-mode">选段方式</label>
-                <select id="version-start-mode"><option value="auto">按歌词自动选段</option><option value="fixed">固定起点</option></select>
-              </div>
-              <div><label id="version-start-label" class="label" for="version-start">参考起点（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
-              <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
-            </div>
-            <div class="grid four">
-              <div>
-                <label class="label" for="version-pitch-strategy">移调方式</label>
-                <select id="version-pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
-              </div>
-              <div>
-                <label class="label" for="version-pitch" id="version-pitch-label">手动移调（半音）</label>
-                <input id="version-pitch" type="number" required min="-24" max="24" step="1" aria-describedby="version-pitch-help">
-                <p id="version-pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
-              </div>
-              <div><label class="label" for="version-instrumental">伴奏音量（dB）</label><input id="version-instrumental" type="number" required min="-60" max="12" step="1"></div>
-              <div><label class="label" for="version-backup">和声音量（dB）</label><input id="version-backup" type="number" required min="-60" max="12" step="1"></div>
-            </div>
-            <p id="version-auto-pitch-help" class="help" hidden></p>
+            <fieldset id="version-fields"></fieldset>
             <p id="version-help" class="help" role="status"></p>
             <div class="inline-actions end">
               <button id="version-cancel" class="secondary" type="button">取消</button>
@@ -504,6 +474,47 @@
         <div id="preview-player-area" hidden><audio id="preview-player" controls></audio><a id="preview-download" download>下载 MP3</a></div>
       </section>
     </div>
+    <template id="generation-fields-template">
+      <div class="grid three generation-identity">
+        <div><label class="label" for="name">版本名称（可选）</label><input id="name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
+        <div class="generation-provider" id="provider-field" hidden><label class="label" for="provider">生成平台</label><select id="provider"><option value="flowbee">FlowBee</option><option value="replicate">Replicate</option></select></div>
+        <div><label class="label" for="scope">生成范围</label><select id="scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
+      </div>
+      <div id="flowbee-field">
+        <label class="label" for="flowbee-choice">FlowBee 音色</label>
+        <select id="flowbee-choice"></select>
+        <div id="flowbee-custom" hidden>
+          <label class="label" for="flowbee-voice">完整音色名</label>
+          <input id="flowbee-voice" type="text" maxlength="128" spellcheck="false" required>
+        </div>
+      </div>
+      <div id="replicate-field" hidden>
+        <label class="label" for="replicate-voice">Replicate 音色</label>
+        <select id="replicate-voice" required></select>
+      </div>
+      <div class="grid three" id="clip-fields">
+        <div>
+          <label class="label" for="start-mode">选段方式</label>
+          <select id="start-mode"><option value="auto">按歌词自动选段</option><option value="fixed">固定起点</option></select>
+        </div>
+        <div><label id="start-label" class="label" for="start">参考起点（秒）</label><input id="start" type="number" required min="0" max="3600" step="1"></div>
+        <div><label class="label" for="duration">片段时长（秒）</label><input id="duration" type="number" required min="5" max="300" step="1"></div>
+      </div>
+      <div class="grid four">
+        <div>
+          <label class="label" for="pitch-strategy">移调方式</label>
+          <select id="pitch-strategy"><option value="manual">手动移调</option><option value="auto">自动移调</option></select>
+        </div>
+        <div>
+          <label class="label" for="pitch" id="pitch-label">手动移调（半音）</label>
+          <input id="pitch" type="number" required min="-24" max="24" step="1" aria-describedby="pitch-help">
+          <p id="pitch-help" class="help">-24 到 +24，负数降调，正数升调，0 不调整。</p>
+        </div>
+        <div><label class="label" for="instrumental">伴奏音量（dB）</label><input id="instrumental" type="number" required min="-60" max="12" step="1"></div>
+        <div><label class="label" for="backup">和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
+      </div>
+      <p id="auto-pitch-help" class="help" hidden></p>
+    </template>
     <dialog id="pitch-model-delete-dialog" class="stored-dialog" aria-labelledby="pitch-model-delete-title" aria-describedby="pitch-model-delete-message">
       <form method="dialog">
         <h3 id="pitch-model-delete-title">删除音高分析模型缓存</h3>
