@@ -208,8 +208,10 @@ async def test_auto_clip_submits_the_resolved_recording_and_new_window(
     monkeypatch.setattr(flowbee, "search", search)
     monkeypatch.setattr(netease, "detail", detail)
     monkeypatch.setattr(netease, "lyric_timestamps", timestamps)
-    monkeypatch.setattr(netease, "track", AsyncMock(return_value=("full", 140, None)))
-    monkeypatch.setattr(netease, "download", AsyncMock())
+    monkeypatch.setattr(
+        netease, "playback", AsyncMock(return_value=netease.Playback("full", 140, None))
+    )
+    monkeypatch.setattr(netease, "download_audio", AsyncMock())
     monkeypatch.setattr(flowbee, "_wait_for_result", render)
     monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"MP3"))
 
@@ -223,14 +225,13 @@ async def test_auto_clip_submits_the_resolved_recording_and_new_window(
     assert (
         payload["url"] == "https://music.163.com/song?id=456" and "song" not in payload
     )
+    detail.assert_not_awaited()
     if by_link:
         search.assert_not_awaited()
-        detail.assert_awaited_once_with(None, "456")
         assert analyzer.analyze.await_args.kwargs["start"] == payload["start"]
         assert payload["pitch"] == -2
     else:
         search.assert_awaited_once_with(None, "fake", "测试歌曲", limit=1)
-        detail.assert_not_awaited()
 
 
 @pytest.mark.parametrize("automatic", [True, False])

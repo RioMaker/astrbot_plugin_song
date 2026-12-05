@@ -88,6 +88,13 @@ class Pick:
     preview_only: bool
 
 
+@dataclass(frozen=True)
+class Playback:
+    url: str
+    duration: float
+    trial: tuple[float, float] | None
+
+
 def song_id_from_url(text):
     match = _SONG_URL.search(text or "")
     return match.group(1) if match else None
@@ -227,21 +234,32 @@ async def _player_row(session, song_id):
     return row if isinstance(row, dict) else {}
 
 
-async def track(session, song_id):
-    """Return ``(direct_url, total_seconds, trial_seconds_or_None)``."""
+async def playback(session, song_id):
+    """Resolve a recording's audio URL and any preview bounds in seconds."""
     row = await _player_row(session, song_id)
     direct = str(row.get("url") or "").strip()
-    trial = row.get("freeTrialInfo")
-    trial_seconds = None
-    if isinstance(trial, dict):
-        start, end = trial.get("start"), trial.get("end")
-        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
-            trial_seconds = max(0.0, float(end) - float(start))
+    preview = row.get("freeTrialInfo")
+    trial = None
+    if isinstance(preview, dict):
+        start, end = preview.get("start"), preview.get("end")
+        if (
+            type(start) in (int, float)
+            and type(end) in (int, float)
+            and 0 <= start < end < math.inf
+        ):
+            trial = (float(start), float(end))
         else:
-            trial_seconds = 0.0
+            trial = (0.0, 0.0)
     raw_ms = row.get("time")
     total = float(raw_ms) / 1000 if isinstance(raw_ms, (int, float)) else 0.0
-    return direct, total, trial_seconds
+    return Playback(direct, total, trial)
+
+
+async def track(session, song_id):
+    """Return ``(direct_url, total_seconds, trial_seconds_or_None)``."""
+    source = await playback(session, song_id)
+    trial_seconds = None if source.trial is None else source.trial[1] - source.trial[0]
+    return source.url, source.duration, trial_seconds
 
 
 def parse_lrc(text):
@@ -408,10 +426,18 @@ async def pick(
 async def download(session, song_id, target: Path, *, require_full=False):
     try:
         direct, _, trial = await track(session, song_id)
-        if not direct:
-            raise MusicError("网易云没有返回音频直链，该歌曲可能需要 VIP。")
-        if require_full and trial is not None:
-            raise MusicError("网易云只返回了试听音源，请换一首有完整音源的歌曲。")
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise MusicError("下载歌曲失败，请稍后再试。") from exc
+    if not direct:
+        raise MusicError("网易云没有返回音频直链，该歌曲可能需要 VIP。")
+    if require_full and trial is not None:
+        raise MusicError("网易云只返回了试听音源，请换一首有完整音源的歌曲。")
+    await download_audio(session, direct, target)
+
+
+async def download_audio(session, direct, target: Path):
+    """Download a playback URL already resolved through the player API."""
+    try:
         async with session.get(direct, headers=HEADERS) as response:
             response.raise_for_status()
             size = 0

@@ -1,9 +1,9 @@
 import asyncio
 from collections import Counter
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
-from astrbot_plugin_song import flowbee
+from astrbot_plugin_song import flowbee, netease
 from astrbot_plugin_song.pitch import (
     PitchError,
     PitchResult,
@@ -35,8 +35,11 @@ def test_each_flowbee_voice_has_its_own_normalized_range():
         Settings.read({"flowbee_voice_ranges": ranges + ranges}, strict=True)
 
 
+@pytest.mark.parametrize(
+    ("auto_clip_start", "expected_start"), [(False, 74), (True, 53)]
+)
 async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_library(
-    plugin, monkeypatch
+    plugin, monkeypatch, auto_clip_start, expected_start
 ):
     instance = plugin.instance
     plugin.config.update(
@@ -47,7 +50,7 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
         pitch_mode="male-to-female",
         clip_start=90,
         clip_duration=25,
-        auto_clip_start=False,
+        auto_clip_start=auto_clip_start,
         auto_pitch=True,
     )
     monkeypatch.setattr(instance.singer, "session", AsyncMock(return_value=None))
@@ -56,28 +59,34 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
     monkeypatch.setattr(
         flowbee,
         "search",
-        AsyncMock(return_value=[{"id": "123"}, {"id": "456"}]),
+        AsyncMock(return_value=[{"id": "123"}, {"id": "222"}, {"id": "456"}]),
     )
-    monkeypatch.setattr(
-        flowbee.netease,
-        "track",
-        AsyncMock(side_effect=[("preview", 100, 30), ("full", 100, None)]),
+    player = AsyncMock(
+        side_effect=[
+            {"url": "preview", "time": 20000, "freeTrialInfo": {"start": 0, "end": 20}},
+            {"url": "unavailable", "time": 100000},
+            {"url": "full", "time": 100000},
+        ]
     )
+    monkeypatch.setattr(netease, "_player_row", player)
+    monkeypatch.setattr(netease, "window_has_lyrics", AsyncMock(return_value=True))
     monkeypatch.setattr(
-        flowbee.netease, "window_has_lyrics", AsyncMock(return_value=True)
+        netease, "lyric_timestamps", AsyncMock(return_value=(50, 54, 58, 62, 66, 70))
     )
 
-    async def download(session, song_id, path, *, require_full):
-        assert require_full and song_id == "456"
+    async def download(session, direct, path):
+        if direct == "unavailable":
+            raise netease.MusicError("下载歌曲失败，请稍后再试。")
+        assert direct == "full"
         path.write_bytes(b"source")
 
     async def analyze(path, voice_range, *, start, duration, expected):
         assert path.read_bytes() == b"source"
         assert voice_range == ("F3", "D5")
-        assert (start, duration, expected) == (74, 25, 25)
+        assert (start, duration, expected) == (expected_start, 25, 25)
         return PitchResult(-2, "auto")
 
-    monkeypatch.setattr(flowbee.netease, "download", download)
+    monkeypatch.setattr(netease, "download_audio", download)
     detect = AsyncMock(side_effect=analyze)
     monkeypatch.setattr(instance.singer.pitch_analyzer, "analyze", detect)
     render = AsyncMock(return_value={"title": "测试歌曲", "duration_seconds": 25})
@@ -87,12 +96,17 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
     plugin.request.payload = {"title": "测试歌曲"}
     assert (await plugin.route("library/generate")())["job"]["status"] == "running"
     await asyncio.gather(*list(instance._tasks))
+    assert player.await_args_list == [
+        call(None, "123"),
+        call(None, "222"),
+        call(None, "456"),
+    ]
     detect.assert_awaited_once()
     render.assert_awaited_once()
     request = render.await_args.args[-1]
     assert request["url"] == "https://music.163.com/song?id=456"
     assert "song" not in request
-    assert (request["start"], request["duration"]) == (74, 25)
+    assert (request["start"], request["duration"]) == (expected_start, 25)
     assert (request["pitch"], request["pitch_mode"]) == (-2, "no-change")
     state = await plugin.route("library/list")()
     assert state["job"]["status"] == "succeeded"
@@ -103,13 +117,88 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
     assert saved["pitch_label"] == "实际移调 -2 半音（自动）"
 
 
+@pytest.mark.parametrize(
+    ("trial_start", "clip_start", "auto_clip_start", "full_song", "fallback_detail"),
+    [
+        (0, 3, False, False, ""),
+        (0, 60, True, False, ""),
+        (0, 60, False, False, "该网易云版本的试听无法覆盖同一生成区间"),
+        (10, 10, False, False, "该网易云版本的试听无法覆盖同一生成区间"),
+        (0, 0, False, True, "该网易云版本只提供试听，无法分析整首"),
+    ],
+)
+async def test_flowbee_uses_only_a_preview_that_covers_the_same_clip(
+    monkeypatch, trial_start, clip_start, auto_clip_start, full_song, fallback_detail
+):
+    url = "https://music.163.com/song?id=456"
+    search = AsyncMock()
+    monkeypatch.setattr(flowbee, "search", search)
+    monkeypatch.setattr(flowbee, "_full_source", AsyncMock(return_value=(url, 150)))
+    monkeypatch.setattr(
+        netease,
+        "_player_row",
+        AsyncMock(
+            return_value={
+                "url": "preview",
+                "time": 30000,
+                "freeTrialInfo": {"start": trial_start, "end": trial_start + 30},
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        netease, "lyric_timestamps", AsyncMock(return_value=(5, 9, 13, 17, 21, 25))
+    )
+    download = AsyncMock()
+    monkeypatch.setattr(netease, "download_audio", download)
+    render = AsyncMock(return_value={"title": "歌曲"})
+    monkeypatch.setattr(flowbee, "_wait_for_result", render)
+    monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"ID3fake"))
+    analyzer = AsyncMock()
+    analyzer.analyze.return_value = PitchResult(-3, "auto")
+
+    result = await flowbee.generate(
+        None,
+        "key",
+        flowbee.SongQuery("歌曲", MISAKI_VOICE, netease_id="456"),
+        Settings(
+            auto_clip_start=auto_clip_start,
+            auto_pitch=True,
+            clip_start=clip_start,
+            full_song=full_song,
+        ),
+        analyzer=analyzer,
+    )
+
+    search.assert_not_awaited()
+    render.assert_awaited_once()
+    payload = render.await_args.args[-1]
+    assert (result.netease_id, payload["url"]) == ("456", url)
+    if fallback_detail:
+        assert result.pitch_result == PitchResult(0, "fallback", fallback_detail)
+        assert (payload["start"], payload["pitch"]) == (clip_start, 0)
+        download.assert_not_awaited()
+        analyzer.analyze.assert_not_awaited()
+    else:
+        assert result.pitch_result == PitchResult(-3, "auto")
+        download.assert_awaited_once()
+        analyzer.analyze.assert_awaited_once()
+        assert analyzer.analyze.await_args.kwargs == {
+            "start": 4 if auto_clip_start else clip_start,
+            "duration": 25,
+            "expected": 25,
+        }
+        assert (payload["start"], payload["pitch"]) == (
+            analyzer.analyze.await_args.kwargs["start"],
+            -3,
+        )
+
+
 async def test_flowbee_auto_fallback_submits_once_and_reports_manual_total(monkeypatch):
     error = "生成区间内可确认的主唱音高不足"
     analyzer = AsyncMock()
     analyzer.analyze.side_effect = PitchError(error)
-    source = AsyncMock(return_value=("456", 60, 100))
+    source = AsyncMock(return_value=("456", 60, 25))
     monkeypatch.setattr(flowbee, "_source_for_pitch", source)
-    monkeypatch.setattr(flowbee.netease, "download", AsyncMock())
     render = AsyncMock(return_value={"title": "歌曲"})
     monkeypatch.setattr(flowbee, "_wait_for_result", render)
     monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"ID3fake"))
