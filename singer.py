@@ -219,7 +219,6 @@ class Singer:
                     if not (voice.vocal_low and voice.vocal_high):
                         raise PitchError("该 Replicate 音色没有配置擅长音域")
                     pitch_result = await self.pitch_analyzer.analyze(
-                        session,
                         model_input,
                         (voice.vocal_low, voice.vocal_high),
                         start=0,

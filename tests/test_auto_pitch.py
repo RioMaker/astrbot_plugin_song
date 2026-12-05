@@ -70,7 +70,7 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
         assert require_full and song_id == "456"
         path.write_bytes(b"source")
 
-    async def analyze(session, path, voice_range, *, start, duration, expected):
+    async def analyze(path, voice_range, *, start, duration, expected):
         assert path.read_bytes() == b"source"
         assert voice_range == ("F3", "D5")
         assert (start, duration, expected) == (74, 25, 25)

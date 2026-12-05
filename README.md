@@ -18,7 +18,9 @@
 
 在「音色库」编辑音色时，可填写带八度的最低音和最高音。Misaki Suzuhara（500 epochs，Japanese dub）预置了可编辑的 F3～D5 起始音域。生成完成的提示和歌库版本都会显示实际使用的半音数及移调方式。
 
-第一次自动分析会下载约 362 MB 的 RMVPE 模型，缓存到 AstrBot 数据目录的 `plugin_data/astrbot_plugin_song/pitch/`。服务器需能访问 Hugging Face。分析原曲在本机进行，FlowBee 自动移调成功后会用同一个网易云歌曲 ID 提交一次任务。 [RMVPE 模型来源](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI/blob/main/docs/en/README.en.md)
+第一次自动分析会从 Hugging Face 下载约 362 MB 的 RMVPE 模型。如果连接、下载或文件校验失败，会自动改用魔搭（ModelScope）。模型下载支持 AstrBot 进程的 `HTTPS_PROXY` 环境变量。模型缓存通过校验后，后续自动移调直接读取本地文件。FlowBee 成功分析原曲后，会用同一个网易云歌曲 ID 提交翻唱任务。
+
+要**离线安装模型**，将 `rmvpe.onnx` 放到 AstrBot 数据目录下的 `plugin_data/astrbot_plugin_song/pitch/rmvpe.onnx`。Docker 部署使用挂载的数据卷。下次自动移调时，插件会校验并加载这个文件。正确文件为 361,688,443 字节，SHA-256 为 `5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd`。[Hugging Face 下载](https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.onnx) · [魔搭下载](https://modelscope.cn/models/licyks/rvc-model/resolve/c443c93cffbeb98680f79607eaa9a2ff468cc450/rmvpe/rmvpe.onnx)
 
 ## 整首与片段额度
 

@@ -1,6 +1,7 @@
 """Estimate the lead vocal register with RMVPE and choose a whole-mix shift."""
 
 import asyncio
+import errno
 import hashlib
 import logging
 import tempfile
@@ -9,6 +10,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -16,13 +18,15 @@ from . import media
 from .settings import PITCH_MAX, PITCH_MIN, PITCH_OFFSETS, PLUGIN_NAME, note_number
 
 # The CPU ONNX export linked by RVC-WebUI, pinned to its published revision.
-_MODEL_URL = (
+_MODEL_URLS = (
     "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/"
-    "e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.onnx"
+    "e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.onnx",
+    "https://modelscope.cn/models/licyks/rvc-model/resolve/"
+    "c443c93cffbeb98680f79607eaa9a2ff468cc450/rmvpe/rmvpe.onnx",
 )
 _MODEL_BYTES = 361688443
 _MODEL_SHA256 = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
-_MODEL_DOWNLOAD = aiohttp.ClientTimeout(total=180, connect=15, sock_read=30)
+_MODEL_DOWNLOAD = aiohttp.ClientTimeout(total=20 * 60, connect=15, sock_read=45)
 _SAMPLE_RATE = 16000
 _FFT_SIZE = 1024
 _HOP = 160
@@ -127,44 +131,76 @@ def _verified_model(path):
     return digest.hexdigest() == _MODEL_SHA256
 
 
+async def _download_model(session, url, path):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("wb") as stream:
+        async with session.get(url) as response:
+            response.raise_for_status()
+            async for chunk in response.content.iter_chunked(256 * 1024):
+                size += len(chunk)
+                if size > _MODEL_BYTES:
+                    raise PitchError("音高分析模型大小校验失败")
+                stream.write(chunk)
+                digest.update(chunk)
+    if size != _MODEL_BYTES or digest.hexdigest() != _MODEL_SHA256:
+        raise PitchError("音高分析模型校验失败")
+
+
+async def _fetch_weights(path):
+    # Public weights can use the host's proxy without changing provider sessions.
+    async with aiohttp.ClientSession(
+        trust_env=True, timeout=_MODEL_DOWNLOAD
+    ) as session:
+        for url in _MODEL_URLS:
+            try:
+                await _download_model(session, url, path)
+            except aiohttp.ClientResponseError as exc:
+                reason = f"音高分析模型下载失败（HTTP {exc.status}）"
+            except asyncio.TimeoutError:
+                reason = "音高分析模型下载超时"
+            except aiohttp.ClientError as exc:
+                reason = "音高分析模型下载连接失败"
+                _logger.debug("RMVPE 网络异常类型 %s", type(exc).__name__)
+            except PitchError as exc:
+                reason = str(exc)
+            else:
+                return
+            _logger.warning("%s，来源 %s", reason, urlsplit(url).hostname)
+    raise PitchError(f"{reason}，可手动放置 rmvpe.onnx")
+
+
 class PitchAnalyzer:
     def __init__(self, data_dir):
         self.model_path = data_dir / "rmvpe.onnx"
         self._lock = asyncio.Lock()
         self._rmvpe = None
 
-    async def _ensure_weights(self, session):
-        if await asyncio.to_thread(_verified_model, self.model_path):
-            return
-        self.model_path.parent.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256()
+    async def _ensure_weights(self):
         try:
+            if await asyncio.to_thread(_verified_model, self.model_path):
+                return
+            self.model_path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=self.model_path.parent) as work:
-                path = Path(work) / "rmvpe.onnx"
-                async with session.get(_MODEL_URL, timeout=_MODEL_DOWNLOAD) as response:
-                    response.raise_for_status()
-                    size = 0
-                    with path.open("wb") as stream:
-                        async for chunk in response.content.iter_chunked(256 * 1024):
-                            size += len(chunk)
-                            if size > _MODEL_BYTES:
-                                raise PitchError("音高分析模型校验失败")
-                            digest.update(chunk)
-                            stream.write(chunk)
-                if size != _MODEL_BYTES or digest.hexdigest() != _MODEL_SHA256:
-                    raise PitchError("音高分析模型校验失败")
+                path = Path(work) / self.model_path.name
+                await _fetch_weights(path)
                 path.replace(self.model_path)
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-            raise PitchError("音高分析模型暂时无法下载或保存") from exc
+        except OSError as exc:
+            _logger.warning("无法读写 RMVPE 缓存 %s：%s", self.model_path, exc)
+            if exc.errno == errno.ENOSPC:
+                raise PitchError("音高分析模型缓存磁盘空间不足") from exc
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise PitchError("音高分析模型缓存无法读写，请检查目录权限") from exc
+            raise PitchError("音高分析模型缓存读写失败，请检查缓存路径") from exc
 
-    async def analyze(self, session, path, vocal_range, *, start, duration, expected):
+    async def analyze(self, path, vocal_range, *, start, duration, expected):
         async with self._lock:
             try:
                 pcm = await media.decode_for_pitch(path, start, duration)
                 if len(pcm) / (4 * _SAMPLE_RATE) < expected - 2:
                     raise PitchError("可读取的音源比生成区间短")
                 if self._rmvpe is None:
-                    await self._ensure_weights(session)
+                    await self._ensure_weights()
                 cancel = threading.Event()
                 work = asyncio.create_task(asyncio.to_thread(self._notes, pcm, cancel))
                 try:

@@ -256,7 +256,6 @@ async def _set_automatic_pitch(session, token, song, settings, payload, analyzer
                 netease.download(session, song_id, original, require_full=True), 45
             )
             result = await analyzer.analyze(
-                session,
                 original,
                 voice_range,
                 start=start,
