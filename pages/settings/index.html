@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>AI 点歌 · 设置与歌库</title>
+  <title>AI 点歌 · 插件管理</title>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
@@ -16,6 +16,7 @@
       </div>
       <nav class="workspace-nav" aria-label="插件页面">
         <a id="nav-library" href="#song-library"><span class="nav-icon library-icon" aria-hidden="true"></span>歌库管理</a>
+        <a id="nav-requests" href="#song-requests"><span class="nav-icon requests-icon" aria-hidden="true"></span>点歌记录</a>
         <a id="nav-settings" href="#settings-access" aria-current="page"><span class="nav-icon" aria-hidden="true">⚙︎</span>插件设置<span class="nav-caret" aria-hidden="true"></span></a>
       </nav>
       <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
@@ -432,6 +433,55 @@
         </div>
       </form>
     </div>
+
+    <section id="song-requests" aria-labelledby="request-heading" hidden>
+      <header class="page-head">
+        <h1 id="request-heading">点歌记录</h1>
+        <button id="request-refresh" class="secondary" type="button">刷新记录</button>
+      </header>
+      <div id="request-player" class="panel request-player" hidden>
+        <div class="preview-title"><strong>试听</strong><span id="request-player-title"></span></div>
+        <audio id="request-audio" controls preload="none" aria-label="点歌记录试听" hidden></audio>
+        <button id="request-player-close" class="secondary" type="button">关闭试听</button>
+        <p id="request-audio-status" class="small-status" role="status" hidden></p>
+      </div>
+      <section class="panel request-list-panel" aria-label="点歌记录列表">
+        <div class="request-tools">
+          <div class="stored-search">
+            <input id="request-search" type="search" maxlength="120" aria-label="搜索歌名、原唱、点歌人、群名或号码" placeholder="搜索歌名、点歌人、群名或号码">
+          </div>
+          <span id="request-count" class="small-status"></span>
+        </div>
+        <p id="request-list-status" class="library-empty" role="status">正在读取点歌记录…</p>
+        <div id="request-columns" class="request-row request-columns" aria-hidden="true" hidden>
+          <span>歌曲</span><span>点歌人</span><span>会话</span><span>点歌时间</span><span>状态</span><span>操作</span>
+        </div>
+        <ul id="request-list" class="request-list" aria-label="点歌记录"></ul>
+        <div id="request-pages" class="request-pages" aria-label="记录分页" hidden>
+          <button id="request-prev" class="secondary" type="button">上一页</button>
+          <span id="request-page-number" class="small-status"></span>
+          <button id="request-next" class="secondary" type="button">下一页</button>
+        </div>
+      </section>
+      <dialog id="request-detail" class="stored-dialog version-dialog request-detail" aria-labelledby="request-detail-heading">
+        <header class="section-head">
+          <div><h2 id="request-detail-heading">点歌详情</h2><p id="request-detail-title" class="muted"></p></div>
+          <form method="dialog"><button class="secondary" type="submit" autofocus>关闭</button></form>
+        </header>
+        <p id="request-detail-status" class="small-status" role="status"></p>
+        <div id="request-detail-body" hidden>
+          <dl id="request-detail-fields" class="request-facts"></dl>
+          <section id="request-generation" class="request-detail-section" aria-labelledby="request-generation-heading" hidden>
+            <h3 id="request-generation-heading">生成信息</h3>
+            <dl id="request-generation-fields" class="request-facts"></dl>
+          </section>
+          <section class="request-detail-section" aria-labelledby="request-log-heading">
+            <h3 id="request-log-heading">任务日志</h3>
+            <ol id="request-log" class="request-log"></ol>
+          </section>
+        </div>
+      </dialog>
+    </section>
 
     <section id="song-library" class="library-workspace" aria-labelledby="stored-heading" hidden>
       <header class="page-head library-head">

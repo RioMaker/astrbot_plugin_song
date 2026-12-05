@@ -12,6 +12,7 @@ import aiohttp
 from . import flowbee, media, netease
 from .pitch import PitchAnalyzer, PitchError, PitchResult, manual_shift
 from .replicate_api import Replicate, ReplicateError, ascii_url
+from .request_history import generation_step
 from .settings import VOLUME_MAX, VOLUME_MIN
 from .voice_files import VoiceFiles
 
@@ -171,6 +172,7 @@ class Singer:
         result = await flowbee.generate(
             session, key, song, settings, mix, analyzer=self.pitch_analyzer
         )
+        await generation_step("正在校验生成的 MP3。")
         target.write_bytes(result.audio)
         await media.validate_mp3(target, expected_seconds=result.expected_seconds)
         return Cover(
@@ -197,6 +199,7 @@ class Singer:
         source = self.work_dir / target.name
         clip = source.with_suffix(".wav")
         try:
+            await generation_step("正在查找网易云音源。")
             pick = await netease.pick(
                 session,
                 query,
@@ -204,6 +207,10 @@ class Singer:
                 settings.clip_duration,
                 full_song=settings.full_song,
                 auto_clip_start=settings.auto_clip_start,
+            )
+            await generation_step(
+                f"已匹配《{pick.song.title}》，从第 {pick.start} 秒开始，"
+                f"时长 {pick.duration} 秒。正在下载原唱音频。"
             )
             await netease.download(
                 session, pick.song.id, source, require_full=settings.full_song
@@ -216,6 +223,7 @@ class Singer:
                 model_input = clip
             pitch_result = PitchResult(manual_shift(settings, voice.pitch))
             if settings.auto_pitch:
+                await generation_step("正在分析原唱音高。")
                 try:
                     if not (voice.vocal_low and voice.vocal_high):
                         raise PitchError("该 Replicate 音色没有配置擅长音域")
@@ -228,6 +236,8 @@ class Singer:
                     )
                 except PitchError as exc:
                     pitch_result = pitch_result.fallback(str(exc))
+            await generation_step(pitch_result.label())
+            await generation_step("正在准备 Replicate 模型并上传输入音频。")
             version = await self.replicate.version(
                 token, settings.replicate_model, settings.replicate_model_version
             )
@@ -237,13 +247,16 @@ class Singer:
                 voice = replace(voice, model_url=model_url)
             payload = build_payload(settings, voice, song_url, mix)
             payload["pitch_change_all"] = pitch_result.semitones
+            await generation_step("正在向 Replicate 提交生成请求。")
             output_url = await self.replicate.predict(
                 token,
                 version,
                 payload,
                 settings.prediction_timeout_seconds,
             )
+            await generation_step("正在下载 Replicate 返回的 MP3。")
             await self.replicate.download(output_url, target)
+            await generation_step("正在校验生成的 MP3。")
             await media.validate_mp3(
                 target, expected_seconds=pick.duration if settings.full_song else None
             )

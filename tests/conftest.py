@@ -231,7 +231,7 @@ def plugin(tmp_path, monkeypatch):
         return singer.Cover(path, "晴天", "周杰伦", voice.label, 25, False)
 
     instance.singer.sing = sing
-    return types.SimpleNamespace(
+    yield types.SimpleNamespace(
         instance=instance,
         main=main,
         singer=singer,
@@ -240,3 +240,4 @@ def plugin(tmp_path, monkeypatch):
         fake=fake,
         route=lambda path: context.routes[f"/astrbot_plugin_song/{path}"],
     )
+    instance.request_history.close()

@@ -6,9 +6,10 @@ import json
 import re
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from random import choice
 from time import monotonic, time_ns
@@ -39,6 +40,7 @@ from . import (
 from .netease import MusicError
 from .pitch import PitchError, PitchModelBusy
 from .replicate_api import ReplicateError
+from .request_history import RequestHistory, capture_generation, clean_text, now_ms
 from .settings import (
     FLOWBEE_VOICE_PLAZA,
     GENDERS,
@@ -140,6 +142,45 @@ async def _onebot_group_names(client, bot_id, allowed_ids):
     return names
 
 
+def _event_field(value, key):
+    return value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
+
+
+def _request_song_snapshot(track):
+    return {
+        "title": track.display_title(),
+        "original_title": track.title,
+        "artist": track.artist,
+        "voice": track.voice,
+        "scope": track.scope,
+        "provider": track.provider,
+        "reference": track.reference,
+        "audio_revision": track.audio_revision,
+        "size_bytes": track.size_bytes,
+        "netease_id": track.netease_id,
+        "version_name": track.version_name,
+        "number": track.number,
+        "version_number": track.version_number,
+        "created_at": track.created_at_ns // 1_000_000,
+        "parameters": track.parameters or {},
+        "pitch_label": track.pitch_result.label() if track.pitch_result else "",
+    }
+
+
+def _history_generation_error(exc, settings):
+    if isinstance(exc, SingError):
+        message = str(exc)
+        if message.startswith(
+            ("Replicate 生成失败：", "Replicate 拒绝了输入参数：", "截取歌曲片段失败：")
+        ):
+            message = message.split("：", 1)[0] + "。"
+        for secret in (settings.flowbee_key(), settings.token()):
+            if secret:
+                message = message.replace(secret, "[已隐藏]")
+        return message
+    return f"生成或入库失败（{type(exc).__name__}），请查看 AstrBot 日志。"
+
+
 class SongPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -150,6 +191,7 @@ class SongPlugin(Star):
             data_dir / "usage.json", legacy_full_song=config.get("full_song") is True
         )
         self.library = library.SongLibrary(data_dir / "library")
+        self.request_history = RequestHistory(data_dir / "song_requests.sqlite3")
         self._spontaneous_log = data_dir / "spontaneous.sqlite3"
         self._spontaneous_task = None
         self._spontaneous_slots = asyncio.Semaphore(4)
@@ -168,6 +210,8 @@ class SongPlugin(Star):
         for path, handler, method in (
             ("state", self.page_state, "GET"),
             ("groups/names", self.page_group_names, "GET"),
+            ("history/list", self.page_request_list, "GET"),
+            ("history/detail", self.page_request_detail, "GET"),
             ("settings/save", self.page_save, "POST"),
             ("pitch-model", self.page_pitch_model, "GET"),
             ("pitch-model/download", self.page_pitch_model_download, "POST"),
@@ -193,7 +237,12 @@ class SongPlugin(Star):
 
     async def initialize(self):
         if self._spontaneous_task is None or self._spontaneous_task.done():
+            first_start = self._spontaneous_task is None
             self._spontaneous_task = self._spawn(self._run_spontaneous())
+            if first_start:
+                await self._write_request_history(
+                    self.request_history.interrupt_unfinished
+                )
 
     # ---- shared helpers -----------------------------------------------------
 
@@ -236,15 +285,127 @@ class SongPlugin(Star):
         task.add_done_callback(self._tasks.discard)
         return task
 
+    async def _write_request_history(self, write, *args, **kwargs):
+        task = asyncio.create_task(asyncio.to_thread(write, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Let the current write settle before shutdown marks pending requests.
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("[点歌] 无法保存点歌记录：%s", type(exc).__name__)
+
+    async def _update_song_request(self, request_id, **changes):
+        if request_id is not None:
+            await self._write_request_history(
+                self.request_history.update, request_id, **changes
+            )
+
+    async def _start_song_request(self, event, song, *, command_request):
+        requested_at = now_ms()
+        user_id, group_id = self._keys(event)
+        platform = event.get_platform_name()
+        message = getattr(event, "message_obj", None)
+        raw = _event_field(message, "raw_message")
+        sender = _event_field(raw, "sender")
+        user_name = clean_text(_event_field(sender, "card"))
+        if not user_name:
+            with suppress(Exception):
+                user_name = clean_text(event.get_sender_name())
+        user_name = user_name or clean_text(_event_field(sender, "nickname"))
+        group_name = clean_text(
+            _event_field(_event_field(message, "group"), "group_name")
+        )
+        group_name = group_name or clean_text(_event_field(raw, "group_name"))
+        netease_id = netease.song_id_from_url(song)
+        query = f"https://music.163.com/song?id={netease_id}" if netease_id else song
+        request_id = await self._write_request_history(
+            self.request_history.begin,
+            requested_at=requested_at,
+            source="command" if command_request else "tool",
+            platform=platform,
+            user_id=user_id,
+            user_name=user_name,
+            group_id=group_id,
+            group_name=group_name if group_id else "",
+            query=clean_text(query, 256),
+        )
+        if request_id is not None and group_id and not group_name:
+            action = getattr(getattr(event, "bot", None), "call_action", None)
+            bot_id = _event_field(message, "self_id") or _event_field(raw, "self_id")
+            if (
+                platform == "aiocqhttp"
+                and callable(action)
+                and group_id.isascii()
+                and group_id.isdecimal()
+                and len(group_id) <= 19
+            ):
+                routing = {"self_id": bot_id} if bot_id else {}
+                self._spawn(
+                    self._fill_request_group_name(
+                        request_id,
+                        partial(
+                            action, "get_group_info", group_id=int(group_id), **routing
+                        ),
+                    )
+                )
+            elif callable(get_group := getattr(event, "get_group", None)):
+                self._spawn(self._fill_request_group_name(request_id, get_group))
+        return request_id
+
+    async def _fill_request_group_name(self, request_id, lookup):
+        try:
+            group = await asyncio.wait_for(lookup(), GROUP_LIST_TIMEOUT)
+        except Exception as exc:
+            logger.debug("[点歌] 无法读取点歌会话的群名：%s", type(exc).__name__)
+            return
+        if isinstance(group, Mapping) and "status" in group:
+            group = group.get("data", group) if group["status"] == "ok" else None
+        name = clean_text(_event_field(group, "group_name"))
+        if name:
+            await self._update_song_request(request_id, group_name=name)
+
+    async def _skip_song_request(self, request_id, reply):
+        await self._update_song_request(request_id, status="skipped", message=reply)
+        return reply
+
     async def _request_song(
         self, event, settings, song, voice_name="", mix=None, *, command_request=False
+    ):
+        request_id = await self._start_song_request(
+            event, song, command_request=command_request
+        )
+        try:
+            return await self._resolve_song_request(
+                event,
+                settings,
+                song,
+                voice_name,
+                mix,
+                request_id,
+                command_request=command_request,
+            )
+        except Exception as exc:
+            await self._update_song_request(
+                request_id,
+                status="failed",
+                level="error",
+                message=f"处理点歌请求失败（{type(exc).__name__}）。",
+            )
+            raise
+
+    async def _resolve_song_request(
+        self, event, settings, song, voice_name, mix, request_id, *, command_request
     ):
         reference = library.is_reference(song)
         mix = mix if settings.allow_user_mix and mix else {}
         mix_key = ""
         if mix:
             if reference or settings.library_only:
-                return "歌库音频按成品播放，去掉伴奏或和声参数即可点播。"
+                return await self._skip_song_request(
+                    request_id, "歌库音频按成品播放，去掉伴奏或和声参数即可点播。"
+                )
             instrumental = mix.get("instrumental_volume", settings.instrumental_volume)
             backup = mix.get("backup_vocals_volume", settings.backup_vocals_volume)
             mix_key = f"{instrumental},{backup}"
@@ -281,9 +442,11 @@ class SongPlugin(Star):
                 if command_request and not matches and not reference:
                     first_word, *extra = song.split(maxsplit=1)
                     if extra and library.is_reference(first_word):
-                        return SING_USAGE
+                        return await self._skip_song_request(request_id, SING_USAGE)
                     if _EFFECT_ARGUMENT.search(song):
-                        return f"指令点歌使用已保存的演唱设置。{SING_USAGE}"
+                        return await self._skip_song_request(
+                            request_id, f"指令点歌使用已保存的演唱设置。{SING_USAGE}"
+                        )
                 if (
                     matches
                     or source_checked
@@ -304,6 +467,7 @@ class SongPlugin(Star):
                         mix_key,
                         songs,
                         matches,
+                        request_id,
                         command_request=command_request,
                     )
             # Keep playback and library edits available during the online lookup.
@@ -330,6 +494,7 @@ class SongPlugin(Star):
         mix_key,
         songs,
         matches,
+        request_id,
         *,
         command_request,
     ):
@@ -337,12 +502,17 @@ class SongPlugin(Star):
         include_voice = not (event.get_group_id() or command_request)
         if len(matches) > 1:
             if not command_request:
-                return "歌库匹配到多个结果，请调用 confirm_song 获取候选，再用对应的 reference 点播。"
+                return await self._skip_song_request(
+                    request_id,
+                    "歌库匹配到多个结果，请调用 confirm_song 获取候选，再用对应的 reference 点播。",
+                )
             listed = "\n".join(
                 f"{item.command_reference} {item.label(include_voice=include_voice)}"
                 for item in matches[:5]
             )
-            return f"歌库匹配到多首歌曲，可用 /点歌 #编号 选择一首。\n{listed}"
+            return await self._skip_song_request(
+                request_id, f"歌库匹配到多首歌曲，可用 /点歌 #编号 选择一首。\n{listed}"
+            )
         track = matches[0] if matches else None
         by_number = track is not None and track.command_reference == song
         if (
@@ -383,9 +553,9 @@ class SongPlugin(Star):
                 )
             ):
                 self._spawn(self._cleanup_clips(track))
-            return self._play_stored(event, settings, track, include_voice)
+            return self._play_stored(event, settings, track, include_voice, request_id)
         if (reference and not track) or settings.library_only:
-            return LIBRARY_MISS
+            return await self._skip_song_request(request_id, LIBRARY_MISS)
         return await self._submit(
             event,
             settings,
@@ -394,6 +564,7 @@ class SongPlugin(Star):
             mix,
             mix_key,
             track,
+            request_id,
             command_request=command_request,
             include_voice=include_voice,
         )
@@ -407,6 +578,7 @@ class SongPlugin(Star):
         mix,
         mix_key,
         clip,
+        request_id,
         *,
         command_request,
         include_voice,
@@ -416,14 +588,22 @@ class SongPlugin(Star):
         try:
             voice = settings.singing_voice(voice_name)
         except SettingsError as exc:
-            return SELECTION_UNAVAILABLE if event.get_group_id() else str(exc)
+            reply = SELECTION_UNAVAILABLE if event.get_group_id() else str(exc)
+            return await self._skip_song_request(request_id, reply)
         if not voice_name and clip:
             if settings.generation_provider == "replicate":
                 voice = settings.find_voice(clip.voice) or voice
             elif clip.provider == "flowbee":
                 saved_voice = settings.find_flowbee_voice(clip.voice)
                 if saved_voice is not None and not saved_voice["enabled"]:
-                    return self._play_stored(event, settings, clip, include_voice)
+                    return self._play_stored(
+                        event,
+                        settings,
+                        clip,
+                        include_voice,
+                        request_id,
+                        reason="原音色已停用，播放已入库的片段。",
+                    )
                 voice = clip.voice
         if not settings.generation_key():
             refusal = f"管理员还没有配置 {settings.generation_key_label}。"
@@ -450,11 +630,11 @@ class SongPlugin(Star):
         else:
             refusal = ""
         if refusal:
-            return (
-                self._play_stored(event, settings, clip, include_voice)
-                if clip
-                else refusal
-            )
+            if clip:
+                return self._play_stored(
+                    event, settings, clip, include_voice, request_id, reason=refusal
+                )
+            return await self._skip_song_request(request_id, refusal)
 
         notice, ticket = "", None
         if not is_admin:
@@ -463,11 +643,11 @@ class SongPlugin(Star):
                 settings, user, group, allow_clip=clip is None
             )
             if ticket is None:
-                return (
-                    self._play_stored(event, settings, clip, include_voice)
-                    if clip
-                    else notice
-                )
+                if clip:
+                    return self._play_stored(
+                        event, settings, clip, include_voice, request_id, reason=notice
+                    )
+                return await self._skip_song_request(request_id, notice)
             settings = replace(settings, full_song=ticket.full_song)
 
         query = song
@@ -492,10 +672,33 @@ class SongPlugin(Star):
         )
         if key in self._generating:
             await self.usage.release(ticket)
+            pending = "这首歌正在生成，完成后可以从歌库点播。"
             if clip:
-                return self._play_stored(event, settings, clip, include_voice)
-            return "这首歌正在生成，完成后可以从歌库点播。"
+                return self._play_stored(
+                    event, settings, clip, include_voice, request_id, reason=pending
+                )
+            return await self._skip_song_request(request_id, pending)
 
+        generation = {
+            "provider": settings.generation_provider,
+            "voice": voice_label or "FlowBee 默认音色",
+            "parameters": library.version_parameters(settings, mix),
+            "timeout_seconds": settings.prediction_timeout_seconds,
+        }
+        try:
+            await self._update_song_request(
+                request_id,
+                status="queued",
+                generation=generation,
+                message=(
+                    f"{notice} 本次生成片段，已加入生成队列。"
+                    if notice
+                    else "已加入生成队列。"
+                ),
+            )
+        except asyncio.CancelledError:
+            await self.usage.release(ticket)
+            raise
         self._queued += 1
         self._generating[key] = ticket
         self._spawn(
@@ -507,6 +710,8 @@ class SongPlugin(Star):
                 mix,
                 ticket,
                 include_voice,
+                request_id=request_id,
+                generation=generation,
                 key=key,
                 alias=alias,
                 mix_key=mix_key,
@@ -521,11 +726,21 @@ class SongPlugin(Star):
             pending = "已开始生成，完成后音频会自动发送到当前会话，请告诉用户稍等。"
         return f"{notice}\n本次生成片段。\n{pending}" if notice else pending
 
-    def _schedule_playback(self, event, track, *, before=""):
+    def _schedule_playback(self, event, track, request_id, *, before="", reason=""):
         async def send():
+            await self._update_song_request(
+                request_id,
+                status="fallback" if before else "stored",
+                song=_request_song_snapshot(track),
+                delivery="pending",
+                message=reason
+                or (
+                    "整首生成未完成，使用已入库的片段。" if before else "命中歌库版本。"
+                ),
+            )
             if before:
                 await self._send_text(event, before)
-            await self._send_audio(event, track.path)
+            await self._send_requested_audio(event, track.path, request_id)
 
         return self._spawn_playback(track, send())
 
@@ -535,8 +750,10 @@ class SongPlugin(Star):
         task.add_done_callback(self._playing.pop)
         return task
 
-    def _play_stored(self, event, settings, track, include_voice):
-        self._schedule_playback(event, track)
+    def _play_stored(
+        self, event, settings, track, include_voice, request_id, *, reason=""
+    ):
+        self._schedule_playback(event, track, request_id, reason=reason)
         return settings.sing_stored_reply.format(
             track=track.label(include_voice=include_voice),
             title=track.display_title(include_voice=include_voice),
@@ -553,20 +770,36 @@ class SongPlugin(Star):
         ticket,
         include_voice,
         *,
+        request_id,
+        generation,
         key,
         alias,
         mix_key,
         clip,
         created_at_ns,
     ):
-        self._queued -= 1
+        waiting_to_start = True
         error = ""
+        failure_log = ""
+        generation["started_at"] = now_ms()
+        started_at = monotonic()
         try:
-            started_at = monotonic()
-            cover = await self.singer.sing(
-                settings, query, voice, mix, skip_concurrency_limit=ticket is None
+            await self._update_song_request(
+                request_id,
+                status="generating",
+                generation=generation,
+                message=f"开始使用 {GENERATION_PROVIDERS[settings.generation_provider]} 生成。",
             )
+            self._queued -= 1
+            waiting_to_start = False
+            with capture_generation(partial(self._update_song_request, request_id)):
+                cover = await self.singer.sing(
+                    settings, query, voice, mix, skip_concurrency_limit=ticket is None
+                )
             elapsed_seconds = monotonic() - started_at
+            generation.update(
+                finished_at=now_ms(), elapsed_seconds=round(elapsed_seconds, 3)
+            )
             if clip and cover.title_from_query and not clip.title_from_query:
                 cover = replace(
                     cover,
@@ -583,21 +816,40 @@ class SongPlugin(Star):
                 mix,
                 created_at_ns=created_at_ns,
             )
+            await self._update_song_request(
+                request_id, message="正在将生成的音频保存到歌库。"
+            )
             stored = await self._save_cover(entry, cover.path, clip)
             await self.usage.commit(ticket)
         except SingError as exc:
+            failure_log = _history_generation_error(exc, settings)
             if not include_voice:
                 logger.warning("[点歌] 生成失败：%s", exc)
                 error = SING_FAILED
             else:
                 error = f"❌ 点歌失败：{exc}"
         except Exception as exc:
+            failure_log = _history_generation_error(exc, settings)
             logger.warning("[点歌] 生成失败：%s", type(exc).__name__, exc_info=True)
             error = SING_FAILED
         finally:
+            if waiting_to_start:
+                self._queued -= 1
             await self.usage.release(ticket)
             self._generating.pop(key, None)
         if error:
+            if "finished_at" not in generation:
+                generation.update(
+                    finished_at=now_ms(),
+                    elapsed_seconds=round(monotonic() - started_at, 3),
+                )
+            await self._update_song_request(
+                request_id,
+                status="failed",
+                generation=generation,
+                message=failure_log,
+                level="error",
+            )
             playback = None
             async with self._library_lock:
                 if clip:
@@ -609,12 +861,27 @@ class SongPlugin(Star):
                     before = f"{error}\n先播放已保存的片段。"
                     if clip.remark:
                         before += f"\n{clip.label(include_voice=include_voice)}"
-                    playback = self._schedule_playback(event, clip, before=before)
+                    playback = self._schedule_playback(
+                        event, clip, request_id, before=before
+                    )
             if playback:
                 await playback
             else:
                 await self._send_text(event, error)
             return
+        generation.update(
+            audio_seconds=cover.seconds,
+            source_preview=cover.preview_only,
+            pitch_label=cover.pitch_result.label() if cover.pitch_result else "",
+        )
+        await self._update_song_request(
+            request_id,
+            status="generated",
+            song=_request_song_snapshot(stored),
+            generation=generation,
+            delivery="pending",
+            message="生成成功，音频已入库。",
+        )
         title = stored.remark or cover.title
         track = f"《{title}》"
         if event.get_group_id() and cover.title_from_query and not stored.remark:
@@ -640,7 +907,7 @@ class SongPlugin(Star):
             elapsed_seconds,
         )
         await self._send_text(event, message)
-        await self._send_audio(event, cover.path)
+        await self._send_requested_audio(event, cover.path, request_id)
         if entry.full_song:
             await self._cleanup_clips(stored)
 
@@ -724,6 +991,15 @@ class SongPlugin(Star):
         except Exception as exc:
             logger.warning("[点歌] 文字发送失败：%s", type(exc).__name__)
 
+    async def _send_requested_audio(self, event, path, request_id):
+        error = await self._send_audio(event, path)
+        await self._update_song_request(
+            request_id,
+            delivery="failed" if error else "sent",
+            message=error or "音频已发到点歌会话。",
+            level="error" if error else "info",
+        )
+
     async def _send_audio(self, event, path):
         try:
             await event.send(_record_chain(path))
@@ -747,6 +1023,9 @@ class SongPlugin(Star):
             await self._send_text(
                 event, "⚠️ 语音发送失败，可在 AstrBot 日志查看协议端返回信息。"
             )
+            if type(retcode) is int:
+                return f"语音发送失败（协议返回码 {retcode}）。"
+            return "语音发送失败，请查看 AstrBot 日志。"
 
     async def _run_spontaneous(self):
         while True:
@@ -1217,6 +1496,37 @@ class SongPlugin(Star):
             names.update(result)
         return {"names": names}
 
+    async def page_request_list(self):
+        raw_page = request.query.get("page") or ""
+        page = max(1, int(raw_page)) if re.fullmatch(r"[0-9]{1,9}", raw_page) else 1
+        keyword = clean_text(request.query.get("keyword"), 120)
+        return await asyncio.to_thread(self._request_history_page, page, keyword)
+
+    def _request_history_page(self, page, keyword):
+        result = self.request_history.list(page, keyword)
+        revisions = {}
+        for record in result["records"]:
+            song = record["song"]
+            reference = song.get("reference")
+            if reference and reference not in revisions:
+                try:
+                    _, revisions[reference] = self.library.audio_source(reference)
+                except (OSError, SettingsError):
+                    revisions[reference] = None
+            revision = revisions.get(reference)
+            record["audio_available"] = bool(
+                revision and revision == song.get("audio_revision")
+            )
+        return result
+
+    async def page_request_detail(self):
+        raw_id = request.query.get("id") or ""
+        if re.fullmatch(r"[0-9]{1,18}", raw_id):
+            record = await asyncio.to_thread(self.request_history.detail, int(raw_id))
+            if record is not None:
+                return record
+        raise SettingsError("点歌记录不存在。", 404)
+
     async def page_library_list(self):
         async with self._library_lock:
             revision = self._catalog_revision
@@ -1667,4 +1977,6 @@ class SongPlugin(Star):
             await self.usage.release(ticket)
         self._generating.clear()
         self._queued = 0
+        await self._write_request_history(self.request_history.interrupt_unfinished)
+        await self._write_request_history(self.request_history.close)
         await self.singer.close()

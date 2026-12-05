@@ -28,6 +28,15 @@ const NUMBERS = [
   ["clip-total", "clip_total_daily"], ["concurrent", "max_concurrent"],
 ];
 const STORED_SCOPE = { full: "整首", clip: "片段", unknown: "未标注" };
+const REQUEST_STATES = {
+  received: "已收到", queued: "排队中", generating: "生成中", generated: "生成成功",
+  stored: "歌库点播", fallback: "已回退片段", failed: "失败", skipped: "未播放", interrupted: "已中断",
+};
+const REQUEST_DELIVERY = { pending: "发送中", sent: "已发送", failed: "发送失败", interrupted: "发送中断" };
+const requestDateTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
 const SPONTANEOUS_MODE_HELP = {
   all: "从全歌库抽取符合播放范围的曲目。",
   whitelist: "只抽取勾选的曲目。名单为空时暂停发送。",
@@ -83,6 +92,9 @@ let recentAudioBytes = 0;
 let preloadBatch = null;
 const preloadSelection = new Set();
 let settingsPanel = settingsPanels[0];
+const requestList = { page: 1, pages: 1, version: 0, pending: false, snapshot: "" };
+const requestDetail = { id: 0, version: 0, pending: false, snapshot: "" };
+const requestAudio = { id: 0, version: 0, url: "" };
 
 for (const prefix of GENERATION_FORMS) {
   const fields = $("generation-fields-template").content.cloneNode(true);
@@ -96,21 +108,30 @@ for (const prefix of GENERATION_FORMS) {
 
 function showWorkspace(route) {
   const libraryOpen = route === "song-library";
+  const requestsOpen = route === "song-requests";
+  const settingsOpen = !libraryOpen && !requestsOpen;
   const nextPanel = settingsPanels.find((panel) => panel.id === route) || settingsPanel;
-  const changed = $("settings-workspace").hidden !== libraryOpen || nextPanel !== settingsPanel;
+  const changed = $("song-library").hidden === libraryOpen
+    || $("song-requests").hidden === requestsOpen || nextPanel !== settingsPanel;
   settingsPanel = nextPanel;
-  $("settings-workspace").hidden = libraryOpen;
-  $("settings-nav").hidden = libraryOpen;
+  $("settings-workspace").hidden = !settingsOpen;
+  $("settings-nav").hidden = !settingsOpen;
   if (!libraryOpen && !$("song-library").hidden) {
     for (const dialog of $("song-library").querySelectorAll("dialog[open]")) dialog.close("cancel");
     $("song-library").removeAttribute("data-detail-open");
   }
+  if (!requestsOpen && !$("song-requests").hidden) {
+    if ($("request-detail").open) $("request-detail").close();
+    resetRequestAudio();
+  }
   $("song-library").hidden = !libraryOpen;
+  $("song-requests").hidden = !requestsOpen;
 
   const settingsHash = `#${settingsPanel.id}`;
   $("nav-settings").href = settingsHash;
-  $("nav-settings").setAttribute("aria-current", libraryOpen ? "false" : "page");
+  $("nav-settings").setAttribute("aria-current", settingsOpen ? "page" : "false");
   $("nav-library").setAttribute("aria-current", libraryOpen ? "page" : "false");
+  $("nav-requests").setAttribute("aria-current", requestsOpen ? "page" : "false");
   $("settings-heading").textContent = settingsLinks.find((link) => link.hash === settingsHash).textContent;
   const intro = settingsIntros[settingsPanel.id];
   $("settings-intro").textContent = intro || "";
@@ -134,6 +155,7 @@ window.addEventListener("hashchange", () => {
   if (showWorkspace(window.location.hash.slice(1))) {
     window.scrollTo(0, 0);
     refreshPitchModel();
+    refreshSongRequests();
   }
 });
 
@@ -154,6 +176,274 @@ function button(text, onClick, cls = "secondary") {
   node.addEventListener("click", onClick);
   return node;
 }
+
+function requestStatus(id, message, failed = false) {
+  const node = $(id);
+  node.textContent = message;
+  node.hidden = !message;
+  node.classList.toggle("request-error", failed);
+}
+
+function requestTime(timestamp) {
+  return Number.isFinite(timestamp) ? requestDateTime.format(timestamp) : "";
+}
+
+function requestUser(record) {
+  return record.user_name || "用户名未获取";
+}
+
+function requestGroup(record) {
+  return record.group_id ? record.group_name || "群名未获取" : "私聊";
+}
+
+function requestCell(primary, secondary = "", cls = "") {
+  const node = el("div", `request-cell ${cls}`);
+  node.append(el("strong", "", primary));
+  if (secondary) node.append(el("small", "muted", secondary));
+  return node;
+}
+
+function requestRow(record) {
+  const { song } = record;
+  const title = song.title || record.query;
+  const row = el("li", "request-row");
+  const stateLabel = el("div", "request-cell request-state");
+  stateLabel.append(el("span", `request-badge request-${record.status}`, REQUEST_STATES[record.status]));
+  if (record.delivery === "failed") stateLabel.append(el("small", "request-error", "发送失败"));
+  if (song.reference && !record.audio_available) stateLabel.append(el("small", "muted", "音频已移除或更新"));
+  const actions = el("div", "request-actions");
+  const play = button("", () => playRequestedSong(record), "play-control");
+  play.dataset.requestId = record.id;
+  play.dataset.label = `《${title}》`;
+  play.disabled = !record.audio_available;
+  if (play.disabled) play.title = song.reference ? "歌库音频已移除或更新" : "暂无试听音频";
+  const detail = button("详情", () => openRequestDetail(record));
+  detail.setAttribute("aria-label", `查看《${title}》的点歌详情`);
+  actions.append(play, detail);
+  const time = el("time", "request-time", requestTime(record.requested_at));
+  time.dateTime = new Date(record.requested_at).toISOString();
+  row.append(
+    requestCell(title, song.artist, "request-song"),
+    requestCell(requestUser(record), record.user_id, "request-user"),
+    requestCell(requestGroup(record), record.group_id, "request-chat"),
+    time, stateLabel, actions,
+  );
+  return row;
+}
+
+async function refreshSongRequests(page = requestList.page, quiet = false) {
+  if (!state || $("song-requests").hidden || (quiet && (page > 1 || requestList.pending))) return;
+  const keyword = $("request-search").value.trim();
+  const version = ++requestList.version;
+  requestList.pending = true;
+  try {
+    const result = await bridge.apiGet("history/list", { page: String(page), keyword });
+    if (version !== requestList.version || $("song-requests").hidden) return;
+    const { records, total, pages } = result;
+    requestList.page = result.page;
+    requestList.pages = pages;
+    const status = total ? "" : keyword ? "没有符合条件的点歌记录。" : "暂无点歌记录。";
+    requestStatus("request-list-status", status);
+    const snapshot = JSON.stringify(result);
+    if (snapshot === requestList.snapshot) return;
+    requestList.snapshot = snapshot;
+    $("request-list").replaceChildren(...records.map(requestRow));
+    $("request-columns").hidden = !total;
+    $("request-count").textContent = `共 ${total} 条`;
+    $("request-pages").hidden = pages < 2;
+    $("request-prev").disabled = result.page <= 1;
+    $("request-next").disabled = result.page >= pages;
+    $("request-page-number").textContent = `第 ${result.page} / ${pages} 页`;
+    renderRequestPlayback();
+  } catch (error) {
+    if (version === requestList.version) {
+      requestStatus("request-list-status", error.message || "无法读取点歌记录。", true);
+    }
+  } finally {
+    if (version === requestList.version) requestList.pending = false;
+  }
+}
+
+function renderRequestFacts(id, fields) {
+  const facts = fields.filter(([, value]) => value !== "" && value != null).map(([label, value]) => {
+    const fact = el("div");
+    fact.append(el("dt", "", label), el("dd", "", String(value)));
+    return fact;
+  });
+  $(id).replaceChildren(...facts);
+}
+
+function requestSeconds(value) {
+  return Number.isFinite(value) ? `${value.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} 秒` : "";
+}
+
+function renderRequestDetail(record) {
+  const { song, generation, logs } = record;
+  const parameters = generation.parameters || song.parameters || {};
+  const provider = generation.provider || song.provider;
+  const pitch = Number.isFinite(parameters.pitch) ? displayedPitch(parameters) : null;
+  const gain = (value) => Number.isFinite(value) ? `${value} dB` : "";
+  $("request-detail-title").textContent = song.title || record.query;
+  renderRequestFacts("request-detail-fields", [
+    ["点歌人", [requestUser(record), record.user_id].filter(Boolean).join(" · ")],
+    ["会话", [requestGroup(record), record.group_id].filter(Boolean).join(" · ")],
+    ["点歌时间", requestTime(record.requested_at)],
+    ["点歌方式", record.source === "command" ? "/点歌" : "自然语言点歌"],
+    ["状态", [REQUEST_STATES[record.status], REQUEST_DELIVERY[record.delivery]].filter(Boolean).join(" · ")],
+    ["请求内容", record.query],
+    ["原曲名", song.original_title !== song.title ? song.original_title : ""],
+    ["原唱", song.artist],
+    ["网易云歌曲 ID", song.netease_id],
+    ["播放范围", !generation.provider || record.status === "fallback" ? STORED_SCOPE[song.scope] : ""],
+    ["成品音色", !provider ? song.voice : ""],
+    ["歌库版本", [storedVersionNumber(song), song.version_name].filter(Boolean).join(" · ")],
+    ["版本创建时间", record.status === "generated" ? "" : requestTime(song.created_at)],
+  ]);
+  $("request-generation").hidden = !provider;
+  renderRequestFacts("request-generation-fields", [
+    ["生成平台", PROVIDER_NAMES[provider]],
+    ["演唱音色", generation.voice || song.voice],
+    ["生成范围", parameters.full_song == null ? "" : parameters.full_song ? "整首" : "片段"],
+    ["开始时间", requestTime(generation.started_at)],
+    ["结束时间", requestTime(generation.finished_at)],
+    ["生成耗时", requestSeconds(generation.elapsed_seconds)],
+    ["音频时长", requestSeconds(generation.audio_seconds)],
+    ["原曲音源", generation.source_preview ? "试听音源" : ""],
+    ["选段方式", !Number.isFinite(parameters.clip_start) ? "" : parameters.auto_clip_start ? "按歌词选段" : "固定起点"],
+    ["设置起点", requestSeconds(parameters.clip_start)],
+    ["设置片段时长", requestSeconds(parameters.clip_duration)],
+    ["移调设置", pitch == null ? "" : parameters.auto_pitch ? `自动移调（回退 ${pitch} 半音）` : `${pitch} 半音`],
+    ["生成移调结果", generation.pitch_label || (generation.provider ? "" : song.pitch_label)],
+    ["伴奏", gain(parameters.instrumental_volume)],
+    ["和声", gain(parameters.backup_vocals_volume)],
+    ["等待上限", requestSeconds(generation.timeout_seconds)],
+    ["Replicate 模型", parameters.replicate_model],
+    ["模型版本", parameters.replicate_model_version],
+  ]);
+  $("request-log").replaceChildren(...logs.map((log) => {
+    const item = el("li", `request-log-${log.level}`);
+    const time = el("time", "muted", requestTime(log.occurred_at));
+    time.dateTime = new Date(log.occurred_at).toISOString();
+    item.append(time, el("span", "", log.message));
+    return item;
+  }));
+  $("request-detail-body").hidden = false;
+}
+
+async function refreshRequestDetail() {
+  if (!$("request-detail").open || requestDetail.pending) return;
+  const version = ++requestDetail.version;
+  requestDetail.pending = true;
+  try {
+    const record = await bridge.apiGet("history/detail", { id: String(requestDetail.id) });
+    if (version !== requestDetail.version || !$("request-detail").open) return;
+    requestStatus("request-detail-status", "");
+    const snapshot = JSON.stringify(record);
+    if (snapshot !== requestDetail.snapshot) {
+      requestDetail.snapshot = snapshot;
+      renderRequestDetail(record);
+    }
+  } catch (error) {
+    if (version === requestDetail.version) {
+      requestStatus("request-detail-status", error.message || "无法读取点歌详情。", true);
+    }
+  } finally {
+    if (version === requestDetail.version) requestDetail.pending = false;
+  }
+}
+
+function openRequestDetail(record) {
+  requestDetail.id = record.id;
+  requestDetail.version++;
+  requestDetail.pending = false;
+  requestDetail.snapshot = "";
+  $("request-detail-title").textContent = record.song.title || record.query;
+  $("request-detail-body").hidden = true;
+  requestStatus("request-detail-status", "正在读取详情…");
+  $("request-detail").showModal();
+  refreshRequestDetail();
+}
+
+function renderRequestPlayback() {
+  const player = $("request-audio");
+  for (const control of $("request-list").querySelectorAll(".play-control")) {
+    const playing = Number(control.dataset.requestId) === requestAudio.id && !player.paused && !player.ended;
+    control.classList.toggle("is-playing", playing);
+    control.setAttribute("aria-label", control.disabled ? control.title : `${playing ? "暂停" : "试听"}${control.dataset.label}`);
+  }
+}
+
+function resetRequestAudio() {
+  requestAudio.version++;
+  requestAudio.id = 0;
+  const player = $("request-audio");
+  if (requestAudio.url) {
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+    URL.revokeObjectURL(requestAudio.url);
+    requestAudio.url = "";
+  }
+  player.hidden = true;
+  $("request-player").hidden = true;
+  requestStatus("request-audio-status", "");
+  renderRequestPlayback();
+}
+
+async function playRequestedSong(record) {
+  const player = $("request-audio");
+  if (requestAudio.id === record.id && requestAudio.url && !player.error) {
+    if (!player.paused && !player.ended) {
+      player.pause();
+      return;
+    }
+  } else {
+    resetRequestAudio();
+    requestAudio.id = record.id;
+    $("request-player").hidden = false;
+    $("request-player-title").textContent = [record.song.title, record.song.artist].filter(Boolean).join(" · ");
+    requestStatus("request-audio-status", "正在读取歌库音频…");
+    $("request-player").scrollIntoView({ block: "nearest" });
+  }
+  const version = requestAudio.version;
+  try {
+    if (!requestAudio.url) {
+      const audio = await loadStoredAudio(record.song);
+      if (version !== requestAudio.version) return;
+      requestAudio.url = URL.createObjectURL(audio);
+      player.src = requestAudio.url;
+      player.hidden = false;
+      requestStatus("request-audio-status", "");
+    }
+    await player.play();
+  } catch (error) {
+    if (version !== requestAudio.version || error.name === "AbortError") return;
+    const blocked = error.name === "NotAllowedError";
+    requestStatus("request-audio-status", blocked ? "点击播放器上的播放键试听。" : error.message || "这条记录的音频无法播放。", !blocked);
+  }
+}
+
+$("request-refresh").addEventListener("click", () => refreshSongRequests());
+$("request-prev").addEventListener("click", () => refreshSongRequests(requestList.page - 1));
+$("request-next").addEventListener("click", () => refreshSongRequests(requestList.page + 1));
+let requestSearchTimer;
+$("request-search").addEventListener("input", () => {
+  clearTimeout(requestSearchTimer);
+  requestList.page = 1;
+  requestSearchTimer = setTimeout(() => refreshSongRequests(), 250);
+});
+$("request-player-close").addEventListener("click", resetRequestAudio);
+for (const event of ["play", "pause", "ended"]) {
+  $("request-audio").addEventListener(event, renderRequestPlayback);
+}
+$("request-audio").addEventListener("play", ({ currentTarget }) => {
+  for (const audio of document.querySelectorAll("audio")) if (audio !== currentTarget) audio.pause();
+  requestStatus("request-audio-status", "");
+});
+window.addEventListener("beforeunload", () => {
+  if (requestAudio.url) URL.revokeObjectURL(requestAudio.url);
+});
+
 function hasSettingsDraft() {
   return dirty || !$("voice-editor").hidden || !$("flowbee-editor").hidden;
 }
@@ -2170,9 +2460,14 @@ async function initialize() {
   await bridge.ready();
   render(await bridge.apiGet("state"));
   refreshPitchModel();
+  refreshSongRequests();
   const refresh = () => {
     refreshSettings();
     refreshPitchModel();
+    if (!document.hidden) {
+      refreshSongRequests(requestList.page, true);
+      refreshRequestDetail();
+    }
   };
   window.addEventListener("focus", refresh);
   document.addEventListener("visibilitychange", refresh);

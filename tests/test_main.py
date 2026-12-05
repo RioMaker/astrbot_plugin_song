@@ -228,15 +228,30 @@ async def test_tool_checks_voice_and_starts(plugin):
     assert "小雪" not in event.sent[0].text and "音色" not in event.sent[0].text
 
 
-async def test_burst_is_limited_at_submit(plugin):
+async def test_burst_is_limited_at_submit(plugin, monkeypatch):
     plugin.config["max_concurrent"] = 1
+    instance = plugin.instance
+    starting, logged = asyncio.Event(), asyncio.Event()
+    update = instance._update_song_request
+
+    async def delay_start_log(request_id, **changes):
+        if changes.get("status") == "generating":
+            starting.set()
+            await logged.wait()
+        await update(request_id, **changes)
+
+    monkeypatch.setattr(instance, "_update_song_request", delay_start_log)
     events = [Event("/点歌 晴天", sender=str(i)) for i in range(3)]
-    replies = [await collect(plugin.instance.command_sing(e)) for e in events]
-    assert "收到" in replies[0][0]
-    assert all("太多了" in r[0] for r in replies[1:])
-    await drain(plugin.instance)
+    try:
+        assert "收到" in (await collect(instance.command_sing(events[0])))[0]
+        await asyncio.wait_for(starting.wait(), timeout=5)
+        replies = [await collect(instance.command_sing(event)) for event in events[1:]]
+        assert all("太多了" in reply[0] for reply in replies)
+    finally:
+        logged.set()
+        await drain(instance)
     assert len(plugin.fake.calls) == 1
-    assert plugin.instance._queued == 0
+    assert instance._queued == 0
 
 
 async def test_odd_gain_values_do_not_crash(plugin):

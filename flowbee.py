@@ -15,6 +15,7 @@ import aiohttp
 from . import netease
 from .library import MAX_STORED_AUDIO_BYTES
 from .pitch import PitchError, PitchResult, manual_shift
+from .request_history import generation_step
 from .settings import PLUGIN_NAME
 
 JOBS_URL = "https://flowbee.top/sing/v1/jobs"
@@ -312,8 +313,25 @@ async def _set_automatic_pitch(
 async def _wait_for_result(session, headers, payload):
     job = await _json_request(session, "POST", JOBS_URL, headers, json=payload)
     job_id = job["id"]
+    await generation_step(f"已提交 FlowBee 任务 {job_id}。")
+    states = {
+        "queued": "排队中",
+        "pending": "等待处理",
+        "running": "生成中",
+        "processing": "处理中",
+        "succeeded": "生成成功",
+        "failed": "生成失败",
+        "canceled": "已取消",
+        "cancelled": "已取消",
+        "expired": "已过期",
+    }
+    previous = None
     while True:
         status = job.get("status")
+        label = states.get(status) if isinstance(status, str) else None
+        if label and label != previous:
+            await generation_step(f"FlowBee 任务状态为{label}。")
+            previous = label
         if status == "succeeded":
             return job
         if status in ("failed", "canceled", "cancelled", "expired"):
@@ -350,20 +368,25 @@ async def _download(session, url):
 async def generate(session, token, song, settings, mix=None, *, analyzer=None):
     clip_selected = False
     if settings.full_song:
+        await generation_step("正在查找原曲并确认整首时长。")
         payload, expected_seconds = await build_full_payload(
             session, token, song, settings, mix
         )
     else:
         payload, expected_seconds = build_payload(song, settings, mix), None
         if settings.auto_clip_start:
+            await generation_step("正在根据歌词时间轴选择翻唱片段。")
             try:
                 clip_selected = await asyncio.wait_for(
                     _set_automatic_clip_start(session, token, song, payload), 12
                 )
             except (FlowBeeError, asyncio.TimeoutError):
                 pass
+            if not clip_selected:
+                await generation_step("未能从歌词自动选段，使用设置中的参考起点。")
     pitch_result = PitchResult(manual_shift(settings))
     if settings.auto_pitch:
+        await generation_step("正在分析原唱音高。")
         try:
             pitch_result = await _set_automatic_pitch(
                 session,
@@ -376,12 +399,18 @@ async def generate(session, token, song, settings, mix=None, *, analyzer=None):
             )
         except PitchError as exc:
             pitch_result = pitch_result.fallback(str(exc))
+    await generation_step(
+        f"生成区间从第 {payload['start']} 秒开始，时长 {payload['duration']} 秒。"
+    )
+    await generation_step(pitch_result.label())
     headers = {"Authorization": f"Bearer {token}"}
     try:
+        await generation_step("正在向 FlowBee 提交生成请求。")
         result = await asyncio.wait_for(
             _wait_for_result(session, headers, payload),
             settings.prediction_timeout_seconds,
         )
+        await generation_step("正在下载 FlowBee 返回的 MP3。")
         audio = await _download(session, result.get("audio_url"))
     except asyncio.TimeoutError as exc:
         raise FlowBeeError("等待 FlowBee 超时，请先在 FlowBee 确认任务结果。") from exc

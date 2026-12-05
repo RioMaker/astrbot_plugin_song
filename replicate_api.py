@@ -9,6 +9,8 @@ from urllib.parse import quote
 
 import aiohttp
 
+from .request_history import generation_step
+
 API_BASE = "https://api.replicate.com/v1"
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_OUTPUT_BYTES = 50 * 1024 * 1024
@@ -172,12 +174,24 @@ class Replicate:
             json={"version": version, "input": payload},
         )
         prediction_id = str(job["id"])
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", prediction_id):
+            await generation_step(f"已提交 Replicate 任务 {prediction_id}。")
         deadline = time.monotonic() + timeout
         last_status = None
+        states = {
+            "starting": "正在启动",
+            "processing": "生成中",
+            "succeeded": "生成成功",
+            "failed": "生成失败",
+            "canceled": "已取消",
+        }
         while True:
             status = str(job.get("status") or "")
-            if status != last_status and on_status:
-                on_status(status)
+            if status != last_status:
+                if on_status:
+                    on_status(status)
+                if status in states:
+                    await generation_step(f"Replicate 任务状态为{states[status]}。")
             last_status = status
             if status == "succeeded":
                 output = job.get("output")
