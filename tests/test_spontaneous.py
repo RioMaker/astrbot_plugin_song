@@ -29,6 +29,13 @@ PRIVATE = "FriendMessage:42"
         {"spontaneous_group_enabled": 1},
         {"spontaneous_user_ids": [True]},
         {"spontaneous_group_ids": ["000"]},
+        {"spontaneous_full_enabled": 1},
+        {"spontaneous_clip_enabled": "false"},
+        {"spontaneous_song_mode": "unknown"},
+        {"spontaneous_song_mode": []},
+        {"spontaneous_song_whitelist": "netease:123"},
+        {"spontaneous_song_whitelist": [" "]},
+        {"spontaneous_song_blacklist": [123]},
     ],
 )
 def test_spontaneous_rejects_invalid_settings(changes):

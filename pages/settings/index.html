@@ -88,6 +88,46 @@
                 </div>
               </div>
             </section>
+            <section class="panel" aria-labelledby="spontaneous-songs-heading">
+              <div class="section-head">
+                <h2 id="spontaneous-songs-heading">随心唱清单</h2>
+                <span id="spontaneous-song-count" class="small-status" role="status"></span>
+              </div>
+              <div class="grid two">
+                <div>
+                  <label class="label" for="spontaneous-song-mode">曲目模式</label>
+                  <select id="spontaneous-song-mode" aria-describedby="spontaneous-mode-help">
+                    <option value="all">全歌库</option>
+                    <option value="whitelist">白名单</option>
+                    <option value="blacklist">黑名单</option>
+                  </select>
+                  <p id="spontaneous-mode-help" class="help"></p>
+                </div>
+                <div role="group" aria-labelledby="spontaneous-scope-label" aria-describedby="spontaneous-scope-help">
+                  <div id="spontaneous-scope-label" class="label">播放范围</div>
+                  <div class="spontaneous-scopes">
+                    <label class="switch-label"><input id="spontaneous-full-enabled" type="checkbox">允许整曲</label>
+                    <label class="switch-label"><input id="spontaneous-clip-enabled" type="checkbox">允许片段</label>
+                  </div>
+                  <p id="spontaneous-scope-help" class="help">两个开关都关闭时暂停发送。</p>
+                </div>
+                <div data-nodirty>
+                  <label class="label" for="spontaneous-song-search">搜索曲目</label>
+                  <input id="spontaneous-song-search" type="search" placeholder="歌名、原唱或编号">
+                </div>
+                <div data-nodirty>
+                  <label class="label" for="spontaneous-song-view">显示</label>
+                  <select id="spontaneous-song-view">
+                    <option value="all">全部曲目</option>
+                    <option value="listed" disabled>已加入名单</option>
+                    <option value="playable">可随机播放</option>
+                  </select>
+                </div>
+              </div>
+              <ul id="spontaneous-song-list" class="group-list spontaneous-song-list" aria-label="随心唱曲目" tabindex="0" data-nodirty>
+                <li class="muted">正在读取歌库…</li>
+              </ul>
+            </section>
           </div>
 
           <div id="settings-generation" class="settings-group" data-settings-panel hidden>

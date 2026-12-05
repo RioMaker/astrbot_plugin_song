@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from threading import Event as ThreadEvent
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -599,6 +600,149 @@ async def test_spontaneous_page_and_scheduler_send_only_the_default_voice(
     await asyncio.gather(*list(reloaded._playing))
     assert len(sent) == 3 and sent[-1][0] == "qq-main:GroupMessage:42"
     await reloaded.terminate()
+
+
+async def test_spontaneous_song_lists_and_scopes_filter_before_version_selection(
+    plugin, monkeypatch
+):
+    instance = plugin.instance
+    now = datetime(2026, 12, 4, 19, tzinfo=plugin.main.spontaneous.BEIJING_TIME)
+    monkeypatch.setattr(plugin.main.spontaneous, "beijing_now", lambda: now)
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    platform = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp", id="qq-main")
+    )
+    instance.context.platform_manager = SimpleNamespace(get_insts=lambda: [platform])
+    send = AsyncMock(return_value=True)
+    instance.context.send_message = send
+    choices = []
+
+    def choose(songs):
+        choices.append([song.reference for song in songs])
+        return songs[0]
+
+    monkeypatch.setattr(plugin.main, "choice", choose)
+
+    async def save(**changes):
+        state = await plugin.route("state")()
+        plugin.request.payload = {"revision": state["revision"], "changes": changes}
+        return (await plugin.route("settings/save")())["settings"]
+
+    async def schedule():
+        await instance._schedule_spontaneous()
+        await drain(instance)
+
+    retired = (await add_stored(plugin, title="旧曲"))["song"]
+    clip = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
+    full = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
+    recording = full["recording"]
+    other = (await add_stored(plugin, title="另一首", full_song=False))["song"]
+    legacy = (await add_stored(plugin, title="未标注"))["song"]
+    plugin.request.payload = {"reference": clip["reference"], "enabled": True}
+    assert (await plugin.route("library/default")())["is_default"]
+
+    await save(
+        spontaneous_group_enabled=True,
+        spontaneous_group_ids=["42"],
+        spontaneous_windows=["19:00-19:01"],
+        spontaneous_song_mode="whitelist",
+        spontaneous_song_blacklist=[recording],
+        spontaneous_clip_enabled=False,
+    )
+    await schedule()
+    send.assert_not_awaited()
+    assert not instance._spontaneous_log.exists()
+
+    saved = await save(spontaneous_song_whitelist=[recording, recording])
+    assert saved["spontaneous_song_whitelist"] == [recording]
+    assert plugin.config.saved["spontaneous_song_whitelist"] == [recording]
+    plugin.request.payload = {"reference": retired["reference"]}
+    assert (await plugin.route("library/delete")())["reference"] == retired["reference"]
+    plugin.request.payload = {"confirmed": True}
+    renumbered = await plugin.route("library/renumber")()
+    assert any(
+        song["reference"] == full["reference"] and song["number"] != full["number"]
+        for song in renumbered["songs"]
+    )
+    await schedule()
+    send.assert_awaited_once()
+    assert full["reference"][1:] in send.await_args.args[1].chain[0].file
+
+    now += timedelta(days=1)
+    saved = await save(
+        spontaneous_song_mode="blacklist",
+        spontaneous_full_enabled=False,
+        spontaneous_clip_enabled=True,
+    )
+    assert saved["spontaneous_song_blacklist"] == saved["spontaneous_song_whitelist"]
+    await schedule()
+    assert send.await_count == 2
+    assert other["reference"][1:] in send.await_args.args[1].chain[0].file
+
+    now += timedelta(days=1)
+    await save(spontaneous_song_mode="all", spontaneous_clip_enabled=False)
+    await schedule()
+    assert send.await_count == 2
+    await save(
+        spontaneous_song_mode="whitelist",
+        spontaneous_full_enabled=True,
+        spontaneous_clip_enabled=True,
+        spontaneous_song_whitelist=[legacy["recording"]],
+    )
+    await schedule()
+    assert send.await_count == 3
+    assert legacy["reference"][1:] in send.await_args.args[1].chain[0].file
+    assert choices == [[full["reference"]], [other["reference"]], [legacy["reference"]]]
+    assert not plugin.fake.calls
+
+
+async def test_spontaneous_rechecks_the_song_list_after_claiming_slot(
+    plugin, monkeypatch
+):
+    instance = plugin.instance
+    now = datetime(2026, 12, 4, 19, tzinfo=plugin.main.spontaneous.BEIJING_TIME)
+    monkeypatch.setattr(plugin.main.spontaneous, "beijing_now", lambda: now)
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+    platform = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp", id="qq-main")
+    )
+    instance.context.platform_manager = SimpleNamespace(get_insts=lambda: [platform])
+    send = AsyncMock(return_value=True)
+    instance.context.send_message = send
+    plugin.config.update(
+        spontaneous_group_enabled=True,
+        spontaneous_group_ids=["42"],
+        spontaneous_windows=["19:00-19:01"],
+    )
+    song = (await add_stored(plugin, full_song=True))["song"]
+    state = await plugin.route("state")()
+    loop = asyncio.get_running_loop()
+    claiming = asyncio.Event()
+    release = ThreadEvent()
+
+    def claim(*args):
+        loop.call_soon_threadsafe(claiming.set)
+        return release.wait(timeout=5)
+
+    monkeypatch.setattr(plugin.main.spontaneous, "claim_slot", claim)
+    await instance._schedule_spontaneous()
+    playback = next(iter(instance._playing))
+    try:
+        await asyncio.wait_for(claiming.wait(), timeout=5)
+        plugin.request.payload = {
+            "revision": state["revision"],
+            "changes": {
+                "spontaneous_song_mode": "blacklist",
+                "spontaneous_song_blacklist": [song["recording"]],
+            },
+        }
+        assert (await plugin.route("settings/save")())["settings"][
+            "spontaneous_song_mode"
+        ] == "blacklist"
+    finally:
+        release.set()
+        await asyncio.wait_for(playback, timeout=5)
+    send.assert_not_awaited()
 
 
 async def test_saved_reply_templates_apply_and_can_reset(plugin, monkeypatch):

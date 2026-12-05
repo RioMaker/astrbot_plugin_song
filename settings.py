@@ -29,6 +29,7 @@ PITCH_OFFSETS = {
     "female-to-male": -12,
 }
 GENDERS = {"female": "女声", "male": "男声", "other": "其他"}
+SPONTANEOUS_SONG_MODES = ("all", "whitelist", "blacklist")
 
 _VOICE_NAME = re.compile(r"[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}")
 _LOCAL_MODEL_ID = re.compile(r"[0-9a-f]{32}")
@@ -112,6 +113,11 @@ class Settings:
     spontaneous_user_ids: list[str] = field(default_factory=list)
     spontaneous_windows: list[str] = field(default_factory=lambda: ["09:00-22:00"])
     spontaneous_daily_limit: int = 1
+    spontaneous_full_enabled: bool = True
+    spontaneous_clip_enabled: bool = True
+    spontaneous_song_mode: str = "all"
+    spontaneous_song_whitelist: list[str] = field(default_factory=list)
+    spontaneous_song_blacklist: list[str] = field(default_factory=list)
     sing_pending_reply: str = "🎤 收到，{platform} 正在生成，请稍等。"
     sing_ready_reply: str = "🎤 {track}\n不是这首的话说一声，可以换一版。"
     sing_stored_reply: str = "🎵 正在发送歌库里的{track}。"
@@ -495,6 +501,17 @@ def _singing_windows(values):
     return list(dict.fromkeys(windows))
 
 
+def _singing_recordings(values, label):
+    if not isinstance(values, list):
+        raise SettingsError(f"{label}必须为列表。")
+    if any(
+        not isinstance(value, str) or not value.strip() or _CONTROL.search(value)
+        for value in values
+    ):
+        raise SettingsError(f"{label}包含无效的曲目标识。")
+    return list(dict.fromkeys(value.strip() for value in values))
+
+
 def validate_patch(values, strict_voices=True):
     if not isinstance(values, dict):
         raise SettingsError("配置必须是 JSON 对象。")
@@ -511,6 +528,8 @@ def validate_patch(values, strict_voices=True):
         "allow_private",
         "spontaneous_group_enabled",
         "spontaneous_private_enabled",
+        "spontaneous_full_enabled",
+        "spontaneous_clip_enabled",
         "allow_user_mix",
         "full_song",
         "auto_clip_start",
@@ -590,6 +609,17 @@ def validate_patch(values, strict_voices=True):
             result[key] = _sing_reply(result[key], label, fields) or allowed[key]
     if "spontaneous_windows" in result:
         result["spontaneous_windows"] = _singing_windows(result["spontaneous_windows"])
+    if (
+        "spontaneous_song_mode" in result
+        and result["spontaneous_song_mode"] not in SPONTANEOUS_SONG_MODES
+    ):
+        raise SettingsError("随心唱曲目模式必须选择全歌库、白名单或黑名单。")
+    for key, label in (
+        ("spontaneous_song_whitelist", "随心唱曲目白名单"),
+        ("spontaneous_song_blacklist", "随心唱曲目黑名单"),
+    ):
+        if key in result:
+            result[key] = _singing_recordings(result[key], label)
     for key, label in (
         ("allowed_group_ids", "群号"),
         ("admin_qq_ids", "管理员 QQ 号"),

@@ -23,6 +23,11 @@ const NUMBERS = [
   ["clip-total", "clip_total_daily"], ["concurrent", "max_concurrent"],
 ];
 const STORED_SCOPE = { full: "整首", clip: "片段", unknown: "未标注" };
+const SPONTANEOUS_MODE_HELP = {
+  all: "从全歌库抽取符合播放范围的曲目。",
+  whitelist: "只抽取勾选的曲目。名单为空时暂停发送。",
+  blacklist: "排除勾选的曲目。名单为空时可从全歌库抽取。",
+};
 const PROVIDER_NAMES = { flowbee: "FlowBee", replicate: "Replicate" };
 const SHOW_REPLICATE = false;
 const CUSTOM_FLOWBEE_VOICE = "custom";
@@ -39,10 +44,12 @@ let groupNames = null;
 let voices = [];
 let flowbeeVoices = [];
 let storedSongs = [];
+let spontaneousLists = { whitelist: new Set(), blacklist: new Set() };
 let storedJobs = [];
 let storedJobLimit = 1;
 let catalogRevision = "";
 let catalogRequest = 0;
+let catalogLoadFailed = false;
 let usageSnapshot = null;
 let busy = false;
 let storedBusy = false;
@@ -594,6 +601,14 @@ function render(next) {
   $("spontaneous-groups").value = s.spontaneous_group_ids.join("\n");
   $("spontaneous-users").value = s.spontaneous_user_ids.join("\n");
   $("spontaneous-windows").value = s.spontaneous_windows.join("\n");
+  $("spontaneous-full-enabled").checked = s.spontaneous_full_enabled;
+  $("spontaneous-clip-enabled").checked = s.spontaneous_clip_enabled;
+  $("spontaneous-song-mode").value = s.spontaneous_song_mode;
+  spontaneousLists = {
+    whitelist: new Set(s.spontaneous_song_whitelist),
+    blacklist: new Set(s.spontaneous_song_blacklist),
+  };
+  renderSpontaneousSongs();
   $("sing-pending-reply").value = s.sing_pending_reply;
   $("sing-ready-reply").value = s.sing_ready_reply;
   $("sing-stored-reply").value = s.sing_stored_reply;
@@ -788,6 +803,11 @@ function changes() {
     spontaneous_group_ids: idList("spontaneous-groups"),
     spontaneous_user_ids: idList("spontaneous-users"),
     spontaneous_windows: $("spontaneous-windows").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+    spontaneous_full_enabled: $("spontaneous-full-enabled").checked,
+    spontaneous_clip_enabled: $("spontaneous-clip-enabled").checked,
+    spontaneous_song_mode: $("spontaneous-song-mode").value,
+    spontaneous_song_whitelist: [...spontaneousLists.whitelist],
+    spontaneous_song_blacklist: [...spontaneousLists.blacklist],
     sing_pending_reply: $("sing-pending-reply").value.trim(),
     sing_ready_reply: $("sing-ready-reply").value.trim(),
     sing_stored_reply: $("sing-stored-reply").value.trim(),
@@ -828,6 +848,15 @@ $("settings-form").addEventListener("input", (event) => {
   if (["singing-range", "clip-start-mode"].includes(event.target.id)) renderSingingRange();
   if (event.target.id === "generation-provider") renderProviderFields();
   if (["pitch-strategy", "generation-provider", "default-voice"].includes(event.target.id)) renderOnlinePitchHelp();
+});
+for (const id of [
+  "spontaneous-full-enabled", "spontaneous-clip-enabled", "spontaneous-song-mode",
+  "spontaneous-song-search", "spontaneous-song-view",
+]) {
+  $(id).addEventListener("input", renderSpontaneousSongs);
+}
+$("spontaneous-song-search").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing) event.preventDefault();
 });
 $("flowbee-voice-add").addEventListener("click", () => openFlowbeeEditor());
 $("flowbee-voice-search").addEventListener("input", renderFlowbeeVoices);
@@ -988,6 +1017,98 @@ function preferredVersion(versions) {
   return versions.find((song) => song.is_default) || versions.find((song) => song.full_song) || versions[0];
 }
 
+function missingRecordingTitle(key) {
+  if (key.startsWith("netease:")) return `网易云 ${key.slice("netease:".length)}`;
+  try {
+    const [title, artist] = JSON.parse(key);
+    return recordingTitle({ title, artist });
+  } catch {
+    return key;
+  }
+}
+
+function spontaneousMembership(key, title, selected, action) {
+  const label = el("label", "switch-label");
+  const input = el("input");
+  input.type = "checkbox";
+  input.value = key;
+  input.checked = selected.has(key);
+  input.setAttribute("aria-label", `${action}《${title}》`);
+  input.addEventListener("change", () => {
+    if (input.checked) selected.add(key);
+    else selected.delete(key);
+    markDirty();
+    renderSpontaneousSongs();
+  });
+  label.append(input, action);
+  return label;
+}
+
+function renderSpontaneousSongs() {
+  const mode = $("spontaneous-song-mode").value;
+  const selected = spontaneousLists[mode];
+  const list = $("spontaneous-song-list");
+  const count = $("spontaneous-song-count");
+  const view = $("spontaneous-song-view");
+  $("spontaneous-mode-help").textContent = SPONTANEOUS_MODE_HELP[mode] || "";
+  view.querySelector('option[value="listed"]').disabled = !selected;
+  if (!selected && view.value === "listed") view.value = "all";
+  if (!catalogRevision) {
+    count.textContent = "";
+    list.replaceChildren(el("li", "muted", catalogLoadFailed ? "无法读取歌库，请刷新页面。" : "正在读取歌库…"));
+    return;
+  }
+
+  const full = $("spontaneous-full-enabled").checked;
+  const clip = $("spontaneous-clip-enabled").checked;
+  const scopes = { full, clip, unknown: full && clip };
+  const query = $("spontaneous-song-search").value.trim().toLowerCase();
+  const recordings = storedRecordings();
+  for (const key of selected || []) {
+    if (!recordings.has(key)) recordings.set(key, []);
+  }
+  const action = mode === "whitelist" ? "加入白名单" : "加入黑名单";
+  const focusKey = list.contains(document.activeElement) ? document.activeElement.value : null;
+  const rows = document.createDocumentFragment();
+  let nextFocus = null;
+  let playableCount = 0;
+  for (const [key, versions] of recordings) {
+    const listed = selected?.has(key);
+    const allowed = mode === "all" || (mode === "whitelist" ? listed : !listed);
+    const playable = allowed && preferredVersion(versions.filter((song) => scopes[song.scope]));
+    if (playable) playableCount++;
+    if ((view.value === "listed" && !listed) || (view.value === "playable" && !playable)) continue;
+    const song = preferredVersion(versions);
+    const title = song ? recordingTitle(song) : missingRecordingTitle(key);
+    const number = song ? `#${song.number}` : "";
+    const searchText = [title, song?.original_title, song?.netease_id, number].join(" ").toLowerCase();
+    if (!searchText.includes(query)) continue;
+    const identity = el("div");
+    identity.append(el("strong", "", title));
+    if (number) identity.append(el("code", "", number));
+    const available = [...new Set(versions.map((entry) => STORED_SCOPE[entry.scope]))].join(" / ");
+    const playback = playable ? `可播 ${STORED_SCOPE[playable.scope]}` : "暂不抽取";
+    const detail = song ? `版本 ${available} · ${playback}` : "歌库中已无此曲目";
+    identity.append(el("small", "muted", detail));
+    const row = el("li");
+    row.append(identity);
+    if (selected) {
+      const member = spontaneousMembership(key, title, selected, action);
+      row.append(member);
+      if (key === focusKey) nextFocus = member.firstElementChild;
+    }
+    rows.append(row);
+  }
+  const summary = `可随机播放 ${playableCount} 首`;
+  count.textContent = selected ? `名单 ${selected.size} 首 · ${summary}` : summary;
+  if (!rows.childElementCount) {
+    rows.append(el("li", "muted", recordings.size ? "当前筛选没有匹配的曲目。" : "歌库暂无曲目。"));
+  }
+  list.replaceChildren(rows);
+  if (nextFocus) nextFocus.focus({ preventScroll: true });
+  else if (focusKey) view.focus();
+}
+
 function versionDetails(song) {
   const voice = song.voice || (song.provider === "flowbee" ? "平台默认音色" : "");
   const details = [
@@ -1091,6 +1212,7 @@ function renderStoredSongs() {
 
 function renderCatalog() {
   renderStoredSongs();
+  renderSpontaneousSongs();
   renderPreview();
   renderConnection();
 }
@@ -1650,6 +1772,8 @@ async function initialize() {
   try {
     await loadStoredSongs();
   } catch (error) {
+    catalogLoadFailed = true;
+    renderSpontaneousSongs();
     $("stored-count").textContent = "读取失败";
     $("preview-song").replaceChildren(new Option("读取失败", ""));
     storedStatus(error.message || "无法读取歌库，请刷新页面。", true);

@@ -1,4 +1,4 @@
-"""Daily randomized slots and persistent attempt limits for spontaneous singing."""
+"""Song eligibility, daily randomized slots and attempt limits for spontaneous singing."""
 
 import sqlite3
 from contextlib import closing
@@ -12,6 +12,20 @@ BEIJING_TIME = timezone(timedelta(hours=8))
 
 def beijing_now():
     return datetime.now(BEIJING_TIME)
+
+
+def song_filter(settings):
+    full = settings.spontaneous_full_enabled
+    clip = settings.spontaneous_clip_enabled
+    # Old imports may have no scope metadata. Keep them when both are allowed.
+    scopes = {"full": full, "clip": clip, "unknown": full and clip}
+    if settings.spontaneous_song_mode == "whitelist":
+        allowed = set(settings.spontaneous_song_whitelist)
+        return lambda song: scopes[song.scope] and song.recording_key in allowed
+    if settings.spontaneous_song_mode == "blacklist":
+        blocked = set(settings.spontaneous_song_blacklist)
+        return lambda song: scopes[song.scope] and song.recording_key not in blocked
+    return lambda song: scopes[song.scope]
 
 
 def _parse_minute(clock_time):

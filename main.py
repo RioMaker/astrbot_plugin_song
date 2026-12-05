@@ -741,7 +741,8 @@ class SongPlugin(Star):
 
     async def _schedule_spontaneous(self):
         slot = spontaneous.beijing_now().replace(second=0, microsecond=0)
-        targets = spontaneous.due_targets(self.settings(), slot)
+        settings = self.settings()
+        targets = spontaneous.due_targets(settings, slot)
         if not targets:
             return
 
@@ -753,7 +754,11 @@ class SongPlugin(Star):
             return
 
         async with self._library_lock:
-            songs = library.primary_versions(await self.library.songs())
+            eligible = spontaneous.song_filter(settings)
+            stored = await self.library.songs()
+            songs = library.primary_versions(
+                [song for song in stored if eligible(song)]
+            )
             if not songs:
                 return
             for target in targets:
@@ -762,24 +767,25 @@ class SongPlugin(Star):
                     track, self._send_spontaneous(meta.id, target, track, slot)
                 )
 
-    def _current_spontaneous_limit(self, slot, target):
+    def _current_spontaneous_limit(self, slot, target, track):
         if spontaneous.beijing_now().replace(second=0, microsecond=0) != slot:
             return 0
         settings = self.settings()
-        if target in spontaneous.due_targets(settings, slot):
-            return settings.spontaneous_daily_limit
-        return 0
+        if target not in spontaneous.due_targets(settings, slot):
+            return 0
+        eligible = spontaneous.song_filter(settings)
+        return settings.spontaneous_daily_limit if eligible(track) else 0
 
     async def _send_spontaneous(self, platform_id, target, track, slot):
         async with self._spontaneous_slots:
             try:
-                limit = self._current_spontaneous_limit(slot, target)
+                limit = self._current_spontaneous_limit(slot, target, track)
                 if not limit or not await asyncio.to_thread(
                     spontaneous.claim_slot, self._spontaneous_log, slot, target, limit
                 ):
                     return
-                # The owner can change the whitelist or stop sends during the claim.
-                if not self._current_spontaneous_limit(slot, target):
+                # The owner can change the recipients or eligible songs during the claim.
+                if not self._current_spontaneous_limit(slot, target, track):
                     return
                 sent = await asyncio.wait_for(
                     self.context.send_message(
