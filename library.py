@@ -137,6 +137,13 @@ def _metadata(data):
     return fields
 
 
+def _audio_revision(path, snapshot):
+    identity = (
+        f"{path.name}:{snapshot.st_ino}:{snapshot.st_mtime_ns}:{snapshot.st_size}"
+    )
+    return hashlib.blake2s(identity.encode("ascii"), digest_size=16).hexdigest()
+
+
 @dataclass(frozen=True)
 class StoredSong:
     id: str
@@ -160,6 +167,7 @@ class StoredSong:
     is_default: bool = False
     managed: bool = False
     size_bytes: int = 0
+    audio_revision: str = ""
     remark: str = ""
     recording_group: str = ""
     aliases: tuple[str, ...] = ()
@@ -266,6 +274,7 @@ class StoredSong:
             "recording": self.recording_key,
             "version_number": self.version_number,
             "size_bytes": self.size_bytes,
+            "audio_revision": self.audio_revision,
             "is_default": self.is_default,
             "version_name": self.version_name,
             "provider": self.provider,
@@ -456,23 +465,33 @@ class SongLibrary:
     def __init__(self, root: Path):
         self.root = root
 
+    def _audio_entry(self, info):
+        entry = info.parent
+        if entry.is_symlink() or info.is_symlink():
+            return None
+        data = json.loads(info.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        filename = data.get("audio", "audio.mp3")
+        if not isinstance(filename, str) or not _AUDIO_FILE.fullmatch(filename):
+            return None
+        audio = entry / filename
+        snapshot = audio.lstat()
+        if S_ISREG(snapshot.st_mode) and snapshot.st_size:
+            return data, audio, snapshot
+        return None
+
     def _stored_songs(self):
         songs = []
         for info in self.root.glob("*/track.json"):
             entry = info.parent
-            if not _ID.fullmatch(entry.name) or entry.is_symlink() or info.is_symlink():
+            if not _ID.fullmatch(entry.name):
                 continue
             try:
-                data = json.loads(info.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
+                stored = self._audio_entry(info)
+                if stored is None:
                     continue
-                filename = data.get("audio", "audio.mp3")
-                if not isinstance(filename, str) or not _AUDIO_FILE.fullmatch(filename):
-                    continue
-                audio = entry / filename
-                audio_stat = audio.lstat()
-                if not S_ISREG(audio_stat.st_mode) or audio_stat.st_size == 0:
-                    continue
+                data, audio, audio_stat = stored
                 created_at_ns = data.get("created_at_ns")
                 if type(created_at_ns) is not int or not 0 < created_at_ns < 2**63:
                     directory = entry.stat()
@@ -508,6 +527,7 @@ class SongLibrary:
                         audio,
                         created_at_ns=created_at_ns,
                         size_bytes=audio_stat.st_size,
+                        audio_revision=_audio_revision(audio, audio_stat),
                         full_song=data.get("full_song") is True,
                         origin=origin
                         if origin in ("online", "preload", "upload")
@@ -842,17 +862,40 @@ class SongLibrary:
             raise SettingsError("歌库曲目不存在。", 404)
         return target
 
-    def read_audio(self, song):
-        self._existing_directory(song)
+    def audio_source(self, reference):
+        if not isinstance(reference, str) or not reference.startswith("#"):
+            raise SettingsError("歌库曲目不存在。", 404)
+        song_id = reference[1:]
+        entry = self.root / song_id
+        if (
+            not _ID.fullmatch(song_id)
+            or entry.resolve() != self.root.resolve() / song_id
+        ):
+            raise SettingsError("歌库曲目不存在。", 404)
         try:
-            with song.path.open("rb") as audio:
+            stored = self._audio_entry(entry / "track.json")
+        except (OSError, ValueError):
+            stored = None
+        if stored is None:
+            raise SettingsError("歌库音频不存在。", 404)
+        _, path, snapshot = stored
+        if snapshot.st_size > MAX_STORED_AUDIO_BYTES:
+            raise SettingsError("歌库音频超过 50 MiB，无法预览。", 413)
+        return path, _audio_revision(path, snapshot)
+
+    def read_audio(self, path, revision):
+        try:
+            with path.open("rb") as audio:
                 data = audio.read(MAX_STORED_AUDIO_BYTES + 1)
+                snapshot = os.fstat(audio.fileno())
         except FileNotFoundError:
             raise SettingsError("歌库音频不存在。", 404) from None
         if not data:
             raise SettingsError("歌库音频为空。", 404)
         if len(data) > MAX_STORED_AUDIO_BYTES:
             raise SettingsError("歌库音频超过 50 MiB，无法预览。", 413)
+        if revision != _audio_revision(path, snapshot):
+            raise SettingsError("歌库音频已更新，请重新试听或预载。", 409)
         return base64.b64encode(data).decode("ascii")
 
     def delete(self, song):
@@ -1002,13 +1045,19 @@ class SongLibrary:
 
     async def _save_audio(self, song, stage, previous):
         audio = stage / "audio.mp3"
-        song = replace(song, size_bytes=audio.stat().st_size)
+        snapshot = audio.stat()
+        song = replace(song, size_bytes=snapshot.st_size)
         if previous is None:
+            song = replace(song, audio_revision=_audio_revision(song.path, snapshot))
             return await asyncio.to_thread(self._publish, song, stage)
         target = self._existing_directory(previous)
         if song.parameters is None:
             audio.replace(previous.path)
-            return song
+            return replace(
+                song,
+                path=previous.path,
+                audio_revision=_audio_revision(previous.path, snapshot),
+            )
 
         # Publish the new audio and its parameters together through the track index.
         updated = replace(
@@ -1024,7 +1073,7 @@ class SongLibrary:
             with suppress(OSError):
                 updated.path.unlink()
             raise
-        return updated
+        return replace(updated, audio_revision=_audio_revision(updated.path, snapshot))
 
     def _write_track(self, song, stage):
         fields = {

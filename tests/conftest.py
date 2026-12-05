@@ -129,6 +129,7 @@ class Request:
     username = "admin"
     payload = None
     query = {}
+    headers = {}
     uploads = ()
 
     async def json(self, default=None):

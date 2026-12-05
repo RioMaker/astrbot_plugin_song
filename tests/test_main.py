@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, call
 from conftest import LONG_FLOWBEE_VOICE, TOKEN, Event, Image, Plain, Record
 from PIL import Image as PILImage
 from PIL import ImageColor
+from starlette.responses import JSONResponse
 
 
 async def collect(generator):
@@ -508,6 +509,50 @@ async def test_preview_reads_the_selected_version_without_generating(
     assert (await plugin.route("library/audio")())["status"] == 404
     assert not plugin.fake.calls
     assert (await plugin.instance.usage.summary())["total_24h"] == 0
+
+
+async def test_versioned_audio_revalidates_without_reading_mp3_and_rejects_old_revision(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
+    library = plugin.instance.library
+    song = await library.save_mp3(library.new_song({"title": "晴天"}), b"ID3first")
+    catalog = await plugin.route("library/list")()
+    assert catalog["songs"][0]["audio_revision"] == song.audio_revision
+    assert song.audio_revision
+    monkeypatch.setattr(plugin.main, "json_response", JSONResponse)
+    read_audio = Mock(wraps=library.read_audio)
+    monkeypatch.setattr(library, "read_audio", read_audio)
+    plugin.request.query = {
+        "reference": song.reference,
+        "revision": song.audio_revision,
+    }
+
+    original = await plugin.route("library/audio")()
+    assert original.status_code == 200
+    assert original.headers["cache-control"] == "private, no-cache"
+    assert {"Authorization", "Cookie"} <= set(original.headers["vary"].split(", "))
+    assert base64.b64decode(json.loads(original.body)["audio_base64"]) == b"ID3first"
+    plugin.request.headers = {"If-None-Match": original.headers["etag"]}
+    unchanged = await plugin.route("library/audio")()
+    assert unchanged.status_code == 304 and unchanged.body == b""
+    assert unchanged.headers["etag"] == original.headers["etag"]
+    assert read_audio.call_count == 1
+
+    updated = await library.save_mp3(song, b"ID3fresh", previous=song)
+    assert updated.size_bytes == song.size_bytes
+    assert updated.audio_revision != song.audio_revision
+    assert (await plugin.route("library/audio")())["status"] == 409
+    assert read_audio.call_count == 1
+    plugin.request.query["revision"] = updated.audio_revision
+    refreshed = await plugin.route("library/audio")()
+    assert refreshed.status_code == 200
+    assert refreshed.headers["etag"] != original.headers["etag"]
+    assert base64.b64decode(json.loads(refreshed.body)["audio_base64"]) == b"ID3fresh"
+
+    plugin.request.username = ""
+    plugin.request.headers = {"If-None-Match": refreshed.headers["etag"]}
+    assert (await plugin.route("library/audio")())["status"] == 401
 
 
 async def add_stored(plugin, **fields):
@@ -1756,7 +1801,9 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     assert (await plugin.route("library/regenerate")())["job"]["replacing"]
     await drain(plugin.instance)
     assert received[1][1] == received[2][1]
-    assert (await plugin.route("library/progress")())["job"]["song"] == second
+    regenerated = (await plugin.route("library/progress")())["job"]["song"]
+    assert regenerated["audio_revision"] != second["audio_revision"]
+    assert regenerated == {**second, "audio_revision": regenerated["audio_revision"]}
 
     plugin.request.payload = {
         "reference": second["reference"],
@@ -1936,7 +1983,13 @@ async def test_library_regeneration_replaces_only_the_selected_audio(
 
     state = await plugin.route("library/list")()
     assert state["job"]["status"] == "succeeded"
-    updated = {**original.dashboard(), "size_bytes": len(new_audio)}
+    revision = state["job"]["song"]["audio_revision"]
+    assert revision != original.audio_revision
+    updated = {
+        **original.dashboard(),
+        "size_bytes": len(new_audio),
+        "audio_revision": revision,
+    }
     assert state["job"]["song"] == updated
     assert len(state["songs"]) == 2 and updated in state["songs"]
     assert original.path.read_bytes() == new_audio

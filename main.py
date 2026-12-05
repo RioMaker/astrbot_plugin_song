@@ -19,6 +19,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 from astrbot.api.web import PluginUploadFile, error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from starlette.responses import Response
 
 from . import flowbee, library, library_image, media, netease, spontaneous
 from .netease import MusicError
@@ -1093,7 +1094,8 @@ class SongPlugin(Star):
             if not request.username:
                 return error_response("请先登录 AstrBot 管理面板。", status_code=401)
             try:
-                return json_response(await handler(**params))
+                result = await handler(**params)
+                return result if isinstance(result, Response) else json_response(result)
             except SettingsError as exc:
                 return error_response(str(exc), status_code=exc.status_code)
             except PitchModelBusy as exc:
@@ -1364,10 +1366,28 @@ class SongPlugin(Star):
         return {"reference": song.reference, "is_default": enabled}
 
     async def page_library_audio(self):
+        reference = request.query.get("reference")
+        requested_revision = request.query.get("revision")
+        headers = None
         async with self._library_lock:
-            song = await self.library.get(request.query.get("reference"))
-            audio = await asyncio.to_thread(self.library.read_audio, song)
-        return {"content_type": "audio/mpeg", "audio_base64": audio}
+            path, revision = await asyncio.to_thread(
+                self.library.audio_source, reference
+            )
+            if requested_revision is not None:
+                if requested_revision != revision:
+                    raise SettingsError("歌库音频已更新，请重新试听或预载。", 409)
+                etag = f'W/"{revision}"'
+                headers = {
+                    "Cache-Control": "private, no-cache",
+                    "ETag": etag,
+                    "Vary": "Authorization, Cookie, Accept-Encoding",
+                }
+                validators = request.headers.get("If-None-Match", "").split(",")
+                if etag in (value.strip() for value in validators):
+                    return Response(status_code=304, headers=headers)
+            audio = await asyncio.to_thread(self.library.read_audio, path, revision)
+        data = {"content_type": "audio/mpeg", "audio_base64": audio}
+        return json_response(data, headers=headers) if headers else data
 
     async def page_library_delete(self):
         reference = (await self._body()).get("reference")

@@ -473,7 +473,30 @@ audio{width:100%;height:36px}
 
 .stored-status { margin: -6px 0 10px; overflow-wrap: anywhere; }
 .stored-status:empty { display: none; }
-.stored-jobs .error, .stored-status.error { color: var(--danger); }
+.stored-jobs .error, .stored-status.error, #preload-status.error { color: var(--danger); }
+
+.stored-preload-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.stored-preload-progress > div { flex: 1; min-width: 0; }
+#preload-status, #preload-summary { margin: 0; overflow-wrap: anywhere; }
+#preload-progress { display: block; width: 100%; height: 9px; margin-top: 6px; accent-color: var(--accent); }
+#preload-stop { flex-shrink: 0; }
+#preload-picker { margin-top: 12px; }
+.preload-list {
+  max-height: min(240px, 32vh);
+  overflow: auto;
+  list-style: none;
+  padding: 0;
+  margin: 6px 0 0;
+}
+.preload-list .switch-label { padding: 6px 2px; }
+.preload-list span { min-width: 0; }
+.preload-actions { margin: 10px 0 0; }
 
 .library-columns {
   display: grid;

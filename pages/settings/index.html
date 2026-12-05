@@ -437,6 +437,7 @@
       <header class="page-head library-head">
         <h1 id="stored-heading">歌库管理</h1>
         <div class="page-actions">
+          <button id="stored-preload-trigger" class="secondary" type="button" disabled>预载音频</button>
           <button id="stored-renumber" class="secondary" type="button" disabled>整理序号</button>
           <button id="stored-add-trigger" class="primary" type="button" disabled><span aria-hidden="true">＋</span> 添加歌曲</button>
         </div>
@@ -452,6 +453,13 @@
         <div><dt>生成任务</dt><dd><strong id="stored-job-count">—</strong><span id="stored-job-active" class="job-active" hidden>进行中</span></dd></div>
       </dl>
       <p id="stored-status" class="small-status stored-status" role="status"></p>
+      <div id="stored-preload-progress" class="stored-preload-progress" hidden>
+        <div>
+          <p id="preload-status" class="small-status" role="status"></p>
+          <progress id="preload-progress" aria-label="音频预载进度" hidden></progress>
+        </div>
+        <button id="preload-stop" class="secondary" type="button" hidden>停止预载</button>
+      </div>
       <div class="library-columns">
         <section class="panel library-list" aria-label="曲目列表">
           <div class="stored-toolbar">
@@ -479,6 +487,7 @@
             <div class="stored-detail-meta">
               <button id="stored-copy-command" class="secondary stored-command" type="button" title="复制点歌命令"></button>
               <span id="stored-source-display" class="small-status" hidden></span>
+              <button id="stored-preload-track" class="secondary soft" type="button">预载此曲</button>
             </div>
             <div class="section-head stored-versions-head">
               <h3>歌曲版本 <span id="stored-detail-count" class="small-status"></span></h3>
@@ -510,6 +519,35 @@
         <summary><strong>生成任务</strong><span id="stored-job-latest"></span><span id="stored-job-status"></span></summary>
         <ul id="stored-jobs" class="stored-jobs" aria-live="polite"></ul>
       </details>
+
+      <dialog id="stored-preload-dialog" class="stored-dialog" aria-labelledby="stored-preload-title">
+        <div class="section-head">
+          <h2 id="stored-preload-title">预载音频</h2>
+          <form method="dialog"><button class="secondary" type="submit" value="cancel">关闭</button></form>
+        </div>
+        <form id="stored-preload-form">
+          <div class="grid two">
+            <div>
+              <label class="label" for="preload-target">曲目范围</label>
+              <select id="preload-target" autofocus><option value="all">全歌库</option><option value="selection">选择曲目</option></select>
+            </div>
+            <div>
+              <label class="label" for="preload-scope">版本类型</label>
+              <select id="preload-scope"><option value="all">全部版本</option><option value="full">整首</option><option value="clip">片段</option></select>
+            </div>
+          </div>
+          <div id="preload-picker" hidden>
+            <label class="label" for="preload-search">查找曲目</label>
+            <input id="preload-search" type="search" placeholder="搜索歌名、原唱或编号">
+            <ul id="preload-list" class="preload-list" aria-label="可预载曲目"></ul>
+          </div>
+          <p class="help">预载会占用当前浏览器的缓存空间。浏览器回收缓存后会按需重新下载。</p>
+          <div class="section-head preload-actions">
+            <p id="preload-summary" class="small-status" role="status"></p>
+            <button id="preload-start" class="primary" type="submit">开始预载</button>
+          </div>
+        </form>
+      </dialog>
 
         <dialog id="stored-add-dialog" class="stored-dialog version-dialog" aria-labelledby="stored-add-heading">
           <div class="section-head">
