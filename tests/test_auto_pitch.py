@@ -47,6 +47,7 @@ async def test_flowbee_auto_pitches_the_submitted_window_and_records_it_in_libra
         pitch_mode="male-to-female",
         clip_start=90,
         clip_duration=25,
+        auto_clip_start=False,
         auto_pitch=True,
     )
     monkeypatch.setattr(instance.singer, "session", AsyncMock(return_value=None))
@@ -112,7 +113,9 @@ async def test_flowbee_auto_fallback_submits_once_and_reports_manual_total(monke
     render = AsyncMock(return_value={"title": "歌曲"})
     monkeypatch.setattr(flowbee, "_wait_for_result", render)
     monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"ID3fake"))
-    settings = Settings(auto_pitch=True, pitch=-2, pitch_mode="male-to-female")
+    settings = Settings(
+        auto_clip_start=False, auto_pitch=True, pitch=-2, pitch_mode="male-to-female"
+    )
     result = await flowbee.generate(
         None,
         "key",

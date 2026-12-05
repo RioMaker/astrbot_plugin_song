@@ -13,6 +13,8 @@ from pathlib import Path
 
 import aiohttp
 
+from .settings import CLIP_START_MAX
+
 SEARCH_URL = "https://music.163.com/api/search/get"
 DETAIL_URL = "https://music.163.com/api/song/detail/"
 PLAYER_URL = "https://music.163.com/api/song/enhance/player/url"
@@ -30,8 +32,13 @@ DETAIL_BATCH_SIZE = 50
 _SONG_URL = re.compile(r"music\.163\.com/.*?(?:song\?id=|/song/)(\d{1,20})")
 _TIME = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 _CREDIT = re.compile(
-    r"^(作词|作曲|编曲|制作人|监制|出品|录音|混音|母带|吉他|贝斯|鼓|键盘|和声|弦乐|词|曲|OP|SP)"
+    r"^(作词|作曲|作词作曲|编曲|词曲|制作人|监制|出品|录音|混音|母带|吉他|贝斯|鼓|键盘|和声|"
+    r"弦乐|词|曲|OP|SP|lyrics|composer|arranger|producer)"
     r"\s*[:：]",
+    re.IGNORECASE,
+)
+_INSTRUMENTAL = re.compile(
+    r"(前奏|间奏|尾奏|纯音乐(?:[，, ]*请欣赏)?|intro|interlude|instrumental|outro)",
     re.IGNORECASE,
 )
 _NOISE = re.compile(r"[\s\-_·・,，。.、!！?？'\"“”‘’()（）\[\]【】《》]+")
@@ -240,32 +247,53 @@ async def track(session, song_id):
 def parse_lrc(text):
     lines = []
     for raw in (text or "").splitlines():
-        line = raw.strip()
-        match = _TIME.match(line)
-        if match:
-            seconds = int(match.group(1)) * 60 + float(match.group(2))
-            lines.append((seconds, line[match.end() :].strip()))
+        line = raw.strip().lstrip("\ufeff")
+        times = []
+        while match := _TIME.match(line):
+            times.append(int(match.group(1)) * 60 + float(match.group(2)))
+            line = line[match.end() :].lstrip()
+        lines.extend((seconds, line) for seconds in times)
     return lines
 
 
-async def window_has_lyrics(session, song_id, start, duration):
-    """``None`` when the lyric timeline is unavailable."""
+async def lyric_timestamps(session, song_id):
+    """Return sorted lyric onsets, or None when the timing data is unavailable."""
     try:
-        payload = await _json(
-            session, LYRIC_URL, {"id": song_id, "lv": "1", "kv": "1", "tv": "-1"}
+        payload = await asyncio.wait_for(
+            _json(
+                session, LYRIC_URL, {"id": song_id, "lv": "1", "kv": "1", "tv": "-1"}
+            ),
+            timeout=5,
         )
     except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
         return None
-    if payload.get("pureMusic") or payload.get("nolyric"):
-        return False
-    lyric = str((payload.get("lrc") or {}).get("lyric") or "")
-    if not lyric.strip():
+    if not isinstance(payload, dict):
         return None
-    return any(
-        start <= stamp <= start + duration
-        for stamp, text in parse_lrc(lyric)
-        if text and not _CREDIT.match(text)
+    if payload.get("pureMusic") or payload.get("nolyric"):
+        return ()
+    lrc = payload.get("lrc")
+    lyric = lrc.get("lyric") if isinstance(lrc, dict) else None
+    lines = parse_lrc(lyric) if isinstance(lyric, str) else []
+    if not lines:
+        return None
+    return tuple(
+        sorted(
+            {
+                seconds
+                for seconds, line in lines
+                if any(char.isalnum() for char in line)
+                and not _CREDIT.match(line)
+                and not _INSTRUMENTAL.fullmatch(line.strip(" ()（）[]【】.!。！…"))
+            }
+        )
     )
+
+
+async def window_has_lyrics(session, song_id, start, duration):
+    timestamps = await lyric_timestamps(session, song_id)
+    if timestamps is None:
+        return None
+    return any(start <= stamp < start + duration for stamp in timestamps)
 
 
 def clamp_start(start, duration, total):
@@ -274,7 +302,55 @@ def clamp_start(start, duration, total):
     return max(0, min(start, int(total) - duration - 1))
 
 
-async def pick(session, query, start, duration, *, full_song=False):
+def select_clip_start(timestamps, start, duration, total):
+    """Prefer a nearby clip with an early lyric and enough estimated singing."""
+    # Without a track length, fit the clip within the known lyric timeline.
+    if total <= 0:
+        total = timestamps[-1] if timestamps else 0
+        if total < duration:
+            return None
+    last_start = clamp_start(CLIP_START_MAX, duration, total)
+    preferred = min(start, last_start)
+    latest_lyric = min(total, last_start + duration)
+    starts = {preferred}
+    spans = []
+    for stamp in timestamps:
+        if stamp >= latest_lyric:
+            break
+        starts.add(min(max(0, int(stamp) - 1), last_start))
+        # LRC gives starts only. Cap the estimated length so a line cannot
+        # cover a long gap before the next verse.
+        end = min(stamp + 4, total)
+        if spans and stamp <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], end)
+        else:
+            spans.append((stamp, end))
+    best_start, best_score = None, None
+    for candidate in starts:
+        end = candidate + duration
+        overlaps = [
+            (max(candidate, left), min(end, right))
+            for left, right in spans
+            if left < end and right > candidate
+        ]
+        if not overlaps:
+            continue
+        coverage = sum(right - left for left, right in overlaps)
+        lead_in = overlaps[0][0] - candidate
+        tail = end - overlaps[-1][1]
+        distance = abs(candidate - preferred)
+        if coverage >= duration * 0.6 and lead_in <= 3 and tail <= 6:
+            score = (1, -distance, coverage, -candidate)
+        else:
+            score = (0, coverage - lead_in / 2, -distance, -candidate)
+        if best_score is None or score > best_score:
+            best_start, best_score = candidate, score
+    return best_start
+
+
+async def pick(
+    session, query, start, duration, *, full_song=False, auto_clip_start=False
+):
     """Pick the best-matching free recording whose clip window has singing."""
     song_id = song_id_from_url(query)
     if song_id:
@@ -291,9 +367,9 @@ async def pick(session, query, start, duration, *, full_song=False):
             continue
         if not direct:
             continue
+        total = total if math.isfinite(total) else 0
         if full_song:
-            reported_seconds = int(total) if math.isfinite(total) else 0
-            length = max(reported_seconds, song.duration)
+            length = max(int(total), song.duration)
             if trial is None and length >= 5:
                 return Pick(song, 0, length, False)
             continue
@@ -306,7 +382,15 @@ async def pick(session, query, start, duration, *, full_song=False):
         if length < 5:
             continue
         clip_start = clamp_start(start, length, total)
-        if await window_has_lyrics(session, song.id, clip_start, length) is False:
+        if auto_clip_start:
+            timestamps = await lyric_timestamps(session, song.id)
+            if timestamps == ():
+                continue
+            if timestamps:
+                selected = select_clip_start(timestamps, clip_start, length, total)
+                if selected is not None:
+                    clip_start = selected
+        elif await window_has_lyrics(session, song.id, clip_start, length) is False:
             continue
         return Pick(song, clip_start, length, False)
     if full_song:

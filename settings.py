@@ -20,6 +20,7 @@ VOICE_TEMPLATE = "voice"
 MAX_VOICES = 100
 VOLUME_MIN = -60
 VOLUME_MAX = 12
+CLIP_START_MAX = 3600
 PITCH_MIN = -24
 PITCH_MAX = 24
 PITCH_OFFSETS = {
@@ -121,6 +122,7 @@ class Settings:
     default_voice: str = ""
     voices: list[dict] = field(default_factory=list)
     full_song: bool = False
+    auto_clip_start: bool = True
     clip_start: int = 60
     clip_duration: int = 25
     pitch: int = 0
@@ -511,13 +513,14 @@ def validate_patch(values, strict_voices=True):
         "spontaneous_private_enabled",
         "allow_user_mix",
         "full_song",
+        "auto_clip_start",
         "auto_pitch",
     ):
         if key in result and type(result[key]) is not bool:
             raise SettingsError(f"{key} 必须为开关值。")
     for key, minimum, maximum in (
         ("prediction_timeout_seconds", 120, 1800),
-        ("clip_start", 0, 3600),
+        ("clip_start", 0, CLIP_START_MAX),
         ("clip_duration", 5, 300),
         ("pitch", PITCH_MIN, PITCH_MAX),
         ("instrumental_volume", VOLUME_MIN, VOLUME_MAX),

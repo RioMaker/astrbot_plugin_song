@@ -203,6 +203,7 @@ class Singer:
                 settings.clip_start,
                 settings.clip_duration,
                 full_song=settings.full_song,
+                auto_clip_start=settings.auto_clip_start,
             )
             await netease.download(
                 session, pick.song.id, source, require_full=settings.full_song

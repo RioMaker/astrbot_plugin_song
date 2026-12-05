@@ -95,6 +95,38 @@ async def test_window_without_lyrics_is_skipped():
     assert picked.song.id == "2"
 
 
+@pytest.mark.parametrize(("reference", "expected"), [(0, 99), (60, 99), (101, 101)])
+async def test_auto_clip_uses_lyrics_from_the_requested_recording(reference, expected):
+    lyrics = {
+        "1": {
+            "lrc": {
+                "lyric": (
+                    "[00:02.00]作词：x\n[00:10]（前奏）\n[01:09]…\n"
+                    "[01:40.20][01:44]第一句\n[01:48]第二句\n"
+                    "[01:52]第三句\n[01:56]第四句\n[02:00]第五句"
+                )
+            }
+        }
+    }
+    session = Session([song(1), song(2)], {"1": player(140), "2": player(140)}, lyrics)
+    picked = await netease.pick(
+        session, "https://music.163.com/song?id=1", reference, 25, auto_clip_start=True
+    )
+    assert (picked.song.id, picked.start, picked.duration) == ("1", expected, 25)
+
+
+async def test_auto_clip_uses_reference_if_lyric_timing_is_unavailable():
+    session = Session([song(1)], {"1": player(150)}, {"1": {"lrc": "invalid data"}})
+    picked = await netease.pick(session, "晴天", 60, 25, auto_clip_start=True)
+    assert (picked.start, picked.duration) == (60, 25)
+
+
+def test_auto_clip_near_the_end_fits_the_recording():
+    timestamps = (110.0, 116.0, 120.0, 124.0, 129.0, 140.0)
+    start = netease.select_clip_start(timestamps, 140, 25, 133)
+    assert start == 107 and start + 25 <= 133
+
+
 async def test_full_song_uses_the_entire_free_recording():
     session = Session(
         [song(1), song(2)],

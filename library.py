@@ -34,10 +34,10 @@ MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
 VERSION_NAME_MAX_LENGTH = 40
 SONG_REMARK_MAX_LENGTH = 80
+_CLIP_PARAMETERS = ("clip_start", "clip_duration", "auto_clip_start")
 VERSION_PARAMETERS = (
     "full_song",
-    "clip_start",
-    "clip_duration",
+    *_CLIP_PARAMETERS,
     "pitch",
     "pitch_mode",
     "auto_pitch",
@@ -94,12 +94,13 @@ def _version_name(value):
 def version_parameters(settings, mix=None):
     keys = VERSION_PARAMETERS
     if settings.full_song:
-        keys = tuple(key for key in keys if key not in ("clip_start", "clip_duration"))
+        keys = tuple(key for key in keys if key not in _CLIP_PARAMETERS)
     if settings.generation_provider == "replicate":
         keys += _MODEL_PARAMETERS
     parameters = {key: getattr(settings, key) for key in keys}
-    if not settings.auto_pitch:
-        parameters.pop("auto_pitch")
+    for key in ("auto_pitch", "auto_clip_start"):
+        if parameters.get(key) is False:
+            parameters.pop(key)
     if settings.allow_user_mix and mix:
         parameters.update(mix)
     return parameters
@@ -429,7 +430,7 @@ def same_version(first, second):
     if first.parameters is not None and second.parameters is not None:
         keys = first.parameters.keys() | second.parameters.keys()
         if first.full_song != second.full_song:
-            keys -= {"full_song", "clip_start", "clip_duration"}
+            keys.difference_update(("full_song", *_CLIP_PARAMETERS))
         if first.replicate_voice != second.replicate_voice or any(
             first.parameters.get(key) != second.parameters.get(key) for key in keys
         ):
@@ -494,8 +495,9 @@ class SongLibrary:
                             if key in VERSION_PARAMETERS + _MODEL_PARAMETERS
                         }
                     )
-                    if parameters.get("auto_pitch") is False:
-                        parameters.pop("auto_pitch")
+                    for key in ("auto_pitch", "auto_clip_start"):
+                        if parameters.get(key) is False:
+                            parameters.pop(key)
                 else:
                     parameters = None
                 origin = data.get("origin")

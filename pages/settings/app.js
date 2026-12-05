@@ -507,11 +507,17 @@ function renderWarnings() {
   $("warnings").textContent = lines.join("\n");
   $("warnings").hidden = !lines.length;
 }
+function renderClipStartLabel(prefix) {
+  const automatic = $(prefix + "start-mode").value === "auto";
+  $(prefix + "start-label").textContent = automatic ? "参考起点（秒）" : "片段起点（秒）";
+  return automatic;
+}
 function renderSingingRange() {
-  const full = $("singing-range").value === "full";
-  $("range-help").textContent = full
-    ? "在线点歌优先生成整首。整首额度用完时，按这里设置的起点和时长生成片段。"
-    : "在线翻唱使用这里设置的片段起点与时长。";
+  const automatic = renderClipStartLabel("clip-");
+  const scope = $("singing-range").value === "full" ? "整首额度用完时，" : "";
+  $("range-help").textContent = scope + (automatic
+    ? "按歌词时间轴选段。缺少可用时间轴时使用参考起点。"
+    : "按设置的起点和时长生成片段。");
 }
 function renderProviderFields() {
   const useFlowBee = $("generation-provider").value === "flowbee";
@@ -599,6 +605,7 @@ function render(next) {
   $("pitch-strategy").value = s.auto_pitch ? "auto" : "manual";
   for (const [id, key] of NUMBERS) $(id).value = s[key];
   $("singing-range").value = s.full_song ? "full" : "clip";
+  $("clip-start-mode").value = s.auto_clip_start ? "auto" : "fixed";
   renderSingingRange();
   renderProviderFields();
   updateStoredControls();
@@ -780,6 +787,7 @@ function changes() {
     flowbee_voice: $("flowbee-voice").value,
     flowbee_voice_ranges: flowbeeVoices.map((voice) => ({ ...voice })),
     full_song: $("singing-range").value === "full",
+    auto_clip_start: $("clip-start-mode").value === "auto",
     auto_pitch: $("pitch-strategy").value === "auto",
   };
   if ($("pitch").dataset.edited) result.pitch_semitones = $("pitch").valueAsNumber;
@@ -806,7 +814,7 @@ $("settings-form").addEventListener("input", (event) => {
   if (event.target.id === "groups") renderGroupWhitelist();
   if (event.target.id === "default-voice") renderVoices();
   if (["flowbee-voice", "online-flowbee-voice"].includes(event.target.id)) selectFlowbeeDefault(event.target.value);
-  if (event.target.id === "singing-range") renderSingingRange();
+  if (["singing-range", "clip-start-mode"].includes(event.target.id)) renderSingingRange();
   if (event.target.id === "generation-provider") renderProviderFields();
   if (["pitch-strategy", "generation-provider", "default-voice"].includes(event.target.id)) renderOnlinePitchHelp();
 });
@@ -977,7 +985,10 @@ function versionDetails(song) {
   ];
   const params = song.parameters;
   if (params) {
-    if (!song.full_song) details.push(`第 ${params.clip_start} 秒起 · ${params.clip_duration} 秒`);
+    if (!song.full_song) {
+      const start = params.auto_clip_start ? "按歌词自动选段" : `第 ${params.clip_start} 秒起`;
+      details.push(`${start} · ${params.clip_duration} 秒`);
+    }
     if (!song.pitch_label && Number.isInteger(params.pitch)) details.push(`保存的移调设置 ${displayedPitch(params)} 半音`);
   }
   if (song.pitch_label) details.push(song.pitch_label);
@@ -1335,8 +1346,10 @@ function renderVersionFields() {
   $("version-replicate-voice").disabled = useFlowBee;
   const full = $("version-scope").value === "full";
   $("version-clip-fields").hidden = full;
+  $("version-start-mode").disabled = full;
   $("version-start").disabled = full;
   $("version-duration").disabled = full;
+  renderClipStartLabel("version-");
   const missing = !state.runtime.ffmpeg ? "服务器需要安装 ffmpeg 才能生成并入库。"
     : !providerHasKey(provider) ? `请先保存 ${useFlowBee ? "FlowBee API Key" : "Replicate API Token"}。`
     : !useFlowBee && $("version-replicate-voice").options.length === 1 ? "请先在音色库添加并保存 Replicate 音色。" : "";
@@ -1377,6 +1390,8 @@ function openVersionDialog(fields, source = null, replacing = false) {
     : "flowbee";
   const full = source ? source.full_song : params.full_song;
   $("version-scope").value = full ? "full" : "clip";
+  const autoClip = source && !source.full_song ? source.parameters?.auto_clip_start : params.auto_clip_start;
+  $("version-start-mode").value = autoClip ? "auto" : "fixed";
   for (const [id, field] of VERSION_NUMBERS) $(id).value = params[field];
   renderPitch("version-pitch", pitchParameters);
   $("version-pitch-strategy").value = (source ? source.parameters?.auto_pitch : settings.auto_pitch) ? "auto" : "manual";
@@ -1420,6 +1435,7 @@ $("stored-generate").addEventListener("click", () => {
 });
 $("version-provider").addEventListener("change", renderVersionFields);
 $("version-scope").addEventListener("change", renderVersionFields);
+$("version-start-mode").addEventListener("change", () => renderClipStartLabel("version-"));
 $("version-pitch-strategy").addEventListener("change", renderVersionPitchHelp);
 $("version-flowbee-choice").addEventListener("change", () => {
   renderVersionFields();
@@ -1446,6 +1462,7 @@ $("version-form").addEventListener("submit", (event) => {
     auto_pitch: $("version-pitch-strategy").value === "auto",
     ...(pitch.dataset.edited ? { pitch: pitch.valueAsNumber } : pitchParameters),
   };
+  if (!parameters.full_song) parameters.auto_clip_start = $("version-start-mode").value === "auto";
   for (const [id, field] of VERSION_NUMBERS) {
     if (!$(id).disabled) parameters[field] = $(id).valueAsNumber;
   }

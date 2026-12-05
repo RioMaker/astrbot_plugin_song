@@ -49,6 +49,7 @@ def test_qq_ids_are_normalised_and_validated(key):
         {"clip_duration": 4},
         {"clip_duration": True},
         {"full_song": "true"},
+        {"auto_clip_start": "true"},
         {"enabled": 1},
         {"open_library_to_all_groups": "false"},
         {"library_image_enabled": "false"},

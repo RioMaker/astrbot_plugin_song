@@ -454,7 +454,7 @@ async def test_switching_providers_preserves_and_hides_both_keys(plugin, monkeyp
 
 
 async def test_saving_whole_song_mode_keeps_previous_clip_controls(plugin):
-    plugin.config.update(clip_start=42, clip_duration=50)
+    plugin.config.update(clip_start=42, clip_duration=50, auto_clip_start=False)
     state = await plugin.route("state")()
     assert state["settings"]["full_song"] is False
     plugin.request.payload = {
@@ -463,6 +463,7 @@ async def test_saving_whole_song_mode_keeps_previous_clip_controls(plugin):
     }
     saved = (await plugin.route("settings/save")())["settings"]
     assert saved["full_song"] is True
+    assert saved["auto_clip_start"] is False
     assert (saved["clip_start"], saved["clip_duration"]) == (42, 50)
 
 
@@ -661,7 +662,12 @@ async def test_flowbee_handles_chat_confirmation_and_dashboard_generation(
         return_value={"title": "晴天", "artist": "周杰伦", "duration_seconds": 25}
     )
     patch(music, "_wait_for_result", render)
-    choice = {"title": "晴天", "url": "https://music.163.com/song?id=123"}
+    choice = {
+        "id": "123",
+        "title": "晴天",
+        "url": "https://music.163.com/song?id=123",
+        "duration_seconds": 140,
+    }
     search = AsyncMock(return_value=[choice])
     patch(music, "search", search)
 
@@ -767,6 +773,7 @@ async def test_flowbee_voice_management_applies_to_new_tasks_and_preserves_saved
     monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
     monkeypatch.setattr(flowbee, "_wait_for_result", render)
     monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"ID3fake"))
+    monkeypatch.setattr(flowbee, "search", AsyncMock(return_value=[]))
 
     request = {"title": "晴天", "voice": LONG_FLOWBEE_VOICE.upper()}
     plugin.request.payload = request
@@ -1538,6 +1545,7 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     plugin.config.update(
         library_only=True,
         flowbee_voice=LONG_FLOWBEE_VOICE,
+        auto_clip_start=False,
         clip_start=0,
         clip_duration=180,
     )
@@ -1594,7 +1602,11 @@ async def test_flowbee_admin_preload_uses_saved_settings_and_enters_library(
     assert (await plugin.route("library/generate")())["status"] == 409
 
     plugin.config.update(
-        full_song=True, flowbee_voice="其他音色", pitch=12, instrumental_volume=-40
+        full_song=True,
+        auto_clip_start=True,
+        flowbee_voice="其他音色",
+        pitch=12,
+        instrumental_volume=-40,
     )
     plugin.request.payload = {"reference": second["reference"]}
     assert (await plugin.route("library/regenerate")())["job"]["replacing"]
@@ -1955,12 +1967,17 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
     assert original["online"] and original["voice_name"] == "xue"
     assert original["parameters"]["instrumental_volume"] == -9
     assert original["parameters"]["clip_start"] == 8
+    assert original["parameters"]["auto_clip_start"] is True
     assert original["parameters"]["pitch"] == -2
     plugin.request.payload = {"reference": reference}
     assert (await plugin.route("library/default")())["is_default"]
 
     plugin.config.update(
-        generation_provider="flowbee", voices=[], pitch=10, full_song=True
+        generation_provider="flowbee",
+        voices=[],
+        pitch=10,
+        full_song=True,
+        auto_clip_start=False,
     )
     job = (await plugin.route("library/regenerate")())["job"]
     await drain(instance)
@@ -1968,6 +1985,7 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
     settings, query, voice, mix = calls[1]
     assert query == "https://music.163.com/song?id=123"
     assert voice.name == "xue" and mix is None
+    assert settings.auto_clip_start
     assert (settings.full_song, settings.pitch, settings.instrumental_volume) == (
         False,
         -2,
@@ -2020,7 +2038,12 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
     plugin.request.payload = {
         "reference": reference,
         "version_name": "另存片段",
-        "parameters": {"full_song": False, "clip_start": 14, "clip_duration": 20},
+        "parameters": {
+            "full_song": False,
+            "auto_clip_start": True,
+            "clip_start": 14,
+            "clip_duration": 20,
+        },
     }
     copied = (await plugin.route("library/generate")())["job"]
     await drain(instance)
@@ -2030,6 +2053,7 @@ async def test_group_song_can_regenerate_edit_and_select_another_version(
     assert alternate["version_number"] == original["version_number"] + 1
     assert alternate["reference"] != reference and not alternate["full_song"]
     assert alternate["parameters"]["clip_start"] == 14
+    assert alternate["parameters"]["auto_clip_start"] is True
     plugin.request.payload = {"reference": alternate["reference"]}
     assert (await plugin.route("library/default")())["is_default"]
 

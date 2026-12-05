@@ -214,7 +214,32 @@ async def build_full_payload(session, token, song, settings, mix=None):
     return payload, seconds
 
 
-async def _source_for_pitch(session, token, payload):
+async def _set_automatic_clip_start(session, token, song, payload):
+    song_id = song.netease_id
+    total = None
+    if not song_id:
+        candidates = await search(session, token, payload["song"], limit=1)
+        if not candidates:
+            return False
+        song_id = candidates[0]["id"]
+        total = candidates[0].get("duration_seconds")
+    timestamps = await netease.lyric_timestamps(session, song_id)
+    if not timestamps:
+        return False
+    if type(total) not in (int, float) or not 0 < total < float("inf"):
+        recording = await netease.detail(session, song_id)
+        total = recording.duration if recording else 0
+    start = netease.select_clip_start(
+        timestamps, payload["start"], payload["duration"], total
+    )
+    if start is None:
+        return False
+    payload.pop("song", None)
+    payload.update(url=f"https://music.163.com/song?id={song_id}", start=start)
+    return True
+
+
+async def _source_for_pitch(session, token, payload, *, clip_selected=False):
     song_id = netease.song_id_from_url(payload.get("url"))
     if song_id:
         ids = [song_id]
@@ -228,7 +253,7 @@ async def _source_for_pitch(session, token, payload):
         if not direct or trial is not None or not math.isfinite(total) or total < 5:
             continue
         start = netease.clamp_start(payload["start"], payload["duration"], total)
-        if (
+        if (not clip_selected or start != payload["start"]) and (
             await netease.window_has_lyrics(
                 session, candidate, start, payload["duration"]
             )
@@ -239,7 +264,9 @@ async def _source_for_pitch(session, token, payload):
     raise PitchError("暂时无法读取同一网易云版本的完整音源")
 
 
-async def _set_automatic_pitch(session, token, song, settings, payload, analyzer):
+async def _set_automatic_pitch(
+    session, token, song, settings, payload, analyzer, *, clip_selected=False
+):
     voice_range = settings.flowbee_vocal_range(song.voice)
     if not all(voice_range):
         raise PitchError("该 FlowBee 音色没有配置擅长音域")
@@ -248,7 +275,8 @@ async def _set_automatic_pitch(session, token, song, settings, payload, analyzer
     duration = payload["duration"]
     try:
         song_id, start, total = await asyncio.wait_for(
-            _source_for_pitch(session, token, payload), 30
+            _source_for_pitch(session, token, payload, clip_selected=clip_selected),
+            30,
         )
         with tempfile.TemporaryDirectory(prefix="astrbot-song-pitch-") as work:
             original = Path(work) / "source.mp3"
@@ -320,17 +348,31 @@ async def _download(session, url):
 
 
 async def generate(session, token, song, settings, mix=None, *, analyzer=None):
+    clip_selected = False
     if settings.full_song:
         payload, expected_seconds = await build_full_payload(
             session, token, song, settings, mix
         )
     else:
         payload, expected_seconds = build_payload(song, settings, mix), None
+        if settings.auto_clip_start:
+            try:
+                clip_selected = await asyncio.wait_for(
+                    _set_automatic_clip_start(session, token, song, payload), 12
+                )
+            except (FlowBeeError, asyncio.TimeoutError):
+                pass
     pitch_result = PitchResult(manual_shift(settings))
     if settings.auto_pitch:
         try:
             pitch_result = await _set_automatic_pitch(
-                session, token, song, settings, payload, analyzer
+                session,
+                token,
+                song,
+                settings,
+                payload,
+                analyzer,
+                clip_selected=clip_selected,
             )
         except PitchError as exc:
             pitch_result = pitch_result.fallback(str(exc))

@@ -1239,6 +1239,8 @@ class SongPlugin(Star):
         inherited = {}
         if source:
             inherited = {"auto_pitch": False}
+            if not source.full_song:
+                inherited["auto_clip_start"] = False
             inherited.update(
                 source.parameters or {"full_song": source.full_song, **source.mix()}
             )

@@ -1,12 +1,14 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from astrbot_plugin_song import flowbee
-from astrbot_plugin_song.settings import Settings
+from astrbot_plugin_song import flowbee, netease
+from astrbot_plugin_song.pitch import PitchResult
+from astrbot_plugin_song.settings import MISAKI_VOICE, Settings
 from conftest import LONG_FLOWBEE_VOICE
 
 
@@ -52,6 +54,7 @@ async def test_flowbee_submits_once_and_polls_until_audio_is_ready(monkeypatch, 
         monkeypatch.setattr(flowbee, "JOBS_URL", str(server.make_url("/jobs")))
         monkeypatch.setattr(flowbee, "POLL_SECONDS", 0)
         monkeypatch.setattr(flowbee, "_download", download)
+        monkeypatch.setattr(flowbee, "search", AsyncMock(return_value=[]))
         cover = await flowbee.generate(
             session,
             "fake-key",
@@ -87,7 +90,10 @@ async def test_flowbee_invalid_job_id_reports_trace_without_resubmitting(
         monkeypatch.setattr(flowbee, "POLL_SECONDS", 0)
         with pytest.raises(flowbee.FlowBeeError, match="有效的任务编号") as raised:
             await flowbee.generate(
-                session, "fake-key", flowbee.SongQuery("晴天", ""), Settings()
+                session,
+                "fake-key",
+                flowbee.SongQuery("晴天", ""),
+                Settings(auto_clip_start=False),
             )
     assert methods == ["POST"]
     message = str(raised.value)
@@ -130,7 +136,7 @@ async def test_flowbee_reports_failure_without_resubmitting(
                 session,
                 "fake-key",
                 flowbee.SongQuery("晴天", LONG_FLOWBEE_VOICE),
-                Settings(),
+                Settings(auto_clip_start=False),
             )
     assert calls == 1
     if status == 400:
@@ -184,6 +190,64 @@ async def test_full_song_resolves_a_direct_recording_before_rendering(
     assert payload["url"] == "https://music.163.com/song?id=1"
     assert payload["start"] == 0 and payload["duration"] == 239
     assert "song" not in payload
+
+
+@pytest.mark.parametrize("by_link", [False, True])
+async def test_auto_clip_submits_the_resolved_recording_and_new_window(
+    monkeypatch, by_link
+):
+    song = flowbee.SongQuery(
+        "测试歌曲", MISAKI_VOICE, netease_id="456" if by_link else None
+    )
+    search = AsyncMock(return_value=[{"id": "456", "duration_seconds": 140}])
+    detail = AsyncMock(return_value=netease.Song("456", "测试歌曲", "", 140))
+    timestamps = AsyncMock(return_value=(100.2, 104, 108, 112, 116, 120))
+    render = AsyncMock(return_value={"title": "测试歌曲"})
+    analyzer = AsyncMock()
+    analyzer.analyze.return_value = PitchResult(-2, "auto")
+    monkeypatch.setattr(flowbee, "search", search)
+    monkeypatch.setattr(netease, "detail", detail)
+    monkeypatch.setattr(netease, "lyric_timestamps", timestamps)
+    monkeypatch.setattr(netease, "track", AsyncMock(return_value=("full", 140, None)))
+    monkeypatch.setattr(netease, "download", AsyncMock())
+    monkeypatch.setattr(flowbee, "_wait_for_result", render)
+    monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"MP3"))
+
+    result = await flowbee.generate(
+        None, "fake", song, Settings(auto_pitch=by_link), analyzer=analyzer
+    )
+    timestamps.assert_awaited_once_with(None, "456")
+    render.assert_awaited_once()
+    payload = render.await_args.args[-1]
+    assert (result.netease_id, payload["start"], payload["duration"]) == ("456", 99, 25)
+    assert (
+        payload["url"] == "https://music.163.com/song?id=456" and "song" not in payload
+    )
+    if by_link:
+        search.assert_not_awaited()
+        detail.assert_awaited_once_with(None, "456")
+        assert analyzer.analyze.await_args.kwargs["start"] == payload["start"]
+        assert payload["pitch"] == -2
+    else:
+        search.assert_awaited_once_with(None, "fake", "测试歌曲", limit=1)
+        detail.assert_not_awaited()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+async def test_flowbee_keeps_the_fixed_start_when_lyrics_are_unavailable(
+    monkeypatch, automatic
+):
+    timestamps = AsyncMock(return_value=None)
+    monkeypatch.setattr(netease, "lyric_timestamps", timestamps)
+    render = AsyncMock(return_value={"title": "测试歌曲"})
+    monkeypatch.setattr(flowbee, "_wait_for_result", render)
+    monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"MP3"))
+    song = flowbee.SongQuery("测试歌曲", "", netease_id="456")
+    settings = Settings(auto_clip_start=automatic, clip_start=44)
+    await flowbee.generate(None, "fake", song, settings)
+    assert timestamps.await_count == int(automatic)
+    render.assert_awaited_once()
+    assert render.await_args.args[-1]["start"] == 44
 
 
 async def test_full_song_prefers_the_supplied_netease_id(monkeypatch):

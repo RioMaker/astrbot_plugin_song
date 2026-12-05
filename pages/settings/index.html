@@ -133,7 +133,7 @@
 
             <section class="panel">
               <div class="section-head"><h2>演唱参数</h2></div>
-              <div class="grid three">
+              <div class="grid four">
                 <div>
                   <label class="label" for="singing-range">生成范围</label>
                   <select id="singing-range" aria-describedby="range-help">
@@ -141,7 +141,11 @@
                     <option value="full">整首优先</option>
                   </select>
                 </div>
-                <div><label class="label" for="clip-start">片段开始（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
+                <div>
+                  <label class="label" for="clip-start-mode">选段方式</label>
+                  <select id="clip-start-mode" aria-describedby="range-help"><option value="auto">按歌词自动选段</option><option value="fixed">固定起点</option></select>
+                </div>
+                <div><label id="clip-start-label" class="label" for="clip-start">参考起点（秒）</label><input id="clip-start" type="number" required min="0" max="3600" step="1"></div>
                 <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
               </div>
               <p id="range-help" class="help"></p>
@@ -447,8 +451,12 @@
               <label class="label" for="version-replicate-voice">Replicate 音色</label>
               <select id="version-replicate-voice" required></select>
             </div>
-            <div class="grid version-pair" id="version-clip-fields">
-              <div><label class="label" for="version-start">片段开始（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
+            <div class="grid three" id="version-clip-fields">
+              <div>
+                <label class="label" for="version-start-mode">选段方式</label>
+                <select id="version-start-mode"><option value="auto">按歌词自动选段</option><option value="fixed">固定起点</option></select>
+              </div>
+              <div><label id="version-start-label" class="label" for="version-start">参考起点（秒）</label><input id="version-start" type="number" required min="0" max="3600" step="1"></div>
               <div><label class="label" for="version-duration">片段时长（秒）</label><input id="version-duration" type="number" required min="5" max="300" step="1"></div>
             </div>
             <div class="grid four">
