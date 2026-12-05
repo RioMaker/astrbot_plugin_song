@@ -9,6 +9,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -40,6 +41,10 @@ _logger = logging.getLogger(f"astrbot.plugin.{PLUGIN_NAME}")
 
 class PitchError(Exception):
     """An unavailable or unreliable automatic analysis."""
+
+
+class PitchModelBusy(PitchError):
+    """The model cannot be changed while it is being prepared or used."""
 
 
 @dataclass(frozen=True)
@@ -131,9 +136,10 @@ def _verified_model(path):
     return digest.hexdigest() == _MODEL_SHA256
 
 
-async def _download_model(session, url, path):
+async def _download_model(session, url, path, report_progress):
     digest = hashlib.sha256()
     size = 0
+    report_progress(size)
     with path.open("wb") as stream:
         async with session.get(url) as response:
             response.raise_for_status()
@@ -143,18 +149,19 @@ async def _download_model(session, url, path):
                     raise PitchError("音高分析模型大小校验失败")
                 stream.write(chunk)
                 digest.update(chunk)
+                report_progress(size)
     if size != _MODEL_BYTES or digest.hexdigest() != _MODEL_SHA256:
         raise PitchError("音高分析模型校验失败")
 
 
-async def _fetch_weights(path):
+async def _fetch_weights(path, report_progress):
     # Public weights can use the host's proxy without changing provider sessions.
     async with aiohttp.ClientSession(
         trust_env=True, timeout=_MODEL_DOWNLOAD
     ) as session:
         for url in _MODEL_URLS:
             try:
-                await _download_model(session, url, path)
+                await _download_model(session, url, path, report_progress)
             except aiohttp.ClientResponseError as exc:
                 reason = f"音高分析模型下载失败（HTTP {exc.status}）"
             except asyncio.TimeoutError:
@@ -175,23 +182,109 @@ class PitchAnalyzer:
         self.model_path = data_dir / "rmvpe.onnx"
         self._lock = asyncio.Lock()
         self._rmvpe = None
+        self._download_task = None
+        self._preparing_model = False
+        self._downloaded_bytes = None
+        self._model_error = ""
+
+    def model_status(self):
+        cached_bytes = None
+        error = self._model_error
+        try:
+            cached = self.model_path.stat()
+            if S_ISREG(cached.st_mode):
+                cached_bytes = cached.st_size
+            else:
+                error = "音高分析模型缓存路径指向了非文件对象"
+        except FileNotFoundError:
+            pass
+        except OSError:
+            error = "无法读取音高分析模型缓存状态"
+        if self._downloaded_bytes is not None:
+            activity = "downloading"
+        elif self._preparing_model or self._download_running():
+            activity = "checking"
+        elif self._lock.locked():
+            activity = "analyzing"
+        else:
+            activity = ""
+        return {
+            "size_bytes": _MODEL_BYTES,
+            "cached_bytes": cached_bytes,
+            "activity": activity,
+            "downloaded_bytes": self._downloaded_bytes,
+            "error": error,
+        }
+
+    def _download_running(self):
+        return self._download_task is not None and not self._download_task.done()
+
+    def start_model_download(self):
+        if self._download_running() or self._preparing_model:
+            return
+        if self._lock.locked():
+            raise PitchModelBusy("正在分析原唱音高，请等分析结束后再下载模型。")
+        self._model_error = ""
+        self._download_task = asyncio.create_task(self._prepare_model())
+
+    async def _prepare_model(self):
+        try:
+            async with self._lock:
+                await self._ensure_weights()
+        except PitchError:
+            # _ensure_weights records the reason for the management page.
+            pass
+        except Exception as exc:
+            _logger.warning("RMVPE 后台准备失败（%s）", type(exc).__name__)
+            self._model_error = "音高分析模型准备失败，请查看 AstrBot 日志"
+
+    def delete_model(self):
+        if self._lock.locked() or self._download_running():
+            raise PitchModelBusy("模型正在准备或分析原唱，请等当前操作结束后再删除。")
+        self._rmvpe = None
+        try:
+            self.model_path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise self._cache_error(exc) from exc
+        self._model_error = ""
+
+    async def close(self):
+        if self._download_running():
+            self._download_task.cancel()
+            await asyncio.gather(self._download_task, return_exceptions=True)
+
+    def _report_download(self, size):
+        self._downloaded_bytes = size
 
     async def _ensure_weights(self):
+        self._model_error = ""
+        self._preparing_model = True
         try:
             if await asyncio.to_thread(_verified_model, self.model_path):
                 return
             self.model_path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=self.model_path.parent) as work:
                 path = Path(work) / self.model_path.name
-                await _fetch_weights(path)
+                await _fetch_weights(path, self._report_download)
                 path.replace(self.model_path)
+        except PitchError as exc:
+            self._model_error = str(exc)
+            raise
         except OSError as exc:
-            _logger.warning("无法读写 RMVPE 缓存 %s：%s", self.model_path, exc)
-            if exc.errno == errno.ENOSPC:
-                raise PitchError("音高分析模型缓存磁盘空间不足") from exc
-            if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-                raise PitchError("音高分析模型缓存无法读写，请检查目录权限") from exc
-            raise PitchError("音高分析模型缓存读写失败，请检查缓存路径") from exc
+            error = self._cache_error(exc)
+            self._model_error = str(error)
+            raise error from exc
+        finally:
+            self._preparing_model = False
+            self._downloaded_bytes = None
+
+    def _cache_error(self, exc):
+        _logger.warning("无法读写 RMVPE 缓存 %s：%s", self.model_path, exc)
+        if exc.errno == errno.ENOSPC:
+            return PitchError("音高分析模型缓存磁盘空间不足")
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return PitchError("音高分析模型缓存无法读写，请检查目录权限")
+        return PitchError("音高分析模型缓存读写失败，请检查缓存路径")
 
     async def analyze(self, path, vocal_range, *, start, duration, expected):
         async with self._lock:

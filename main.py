@@ -22,6 +22,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import flowbee, library, library_image, media, netease, spontaneous
 from .netease import MusicError
+from .pitch import PitchError, PitchModelBusy
 from .replicate_api import ReplicateError
 from .settings import (
     FLOWBEE_VOICE_PLAZA,
@@ -152,6 +153,9 @@ class SongPlugin(Star):
             ("state", self.page_state, "GET"),
             ("groups/names", self.page_group_names, "GET"),
             ("settings/save", self.page_save, "POST"),
+            ("pitch-model", self.page_pitch_model, "GET"),
+            ("pitch-model/download", self.page_pitch_model_download, "POST"),
+            ("pitch-model/delete", self.page_pitch_model_delete, "POST"),
             ("voices/upload", self.page_voice_upload, "POST"),
             ("voices/upload/<model_id>", self.page_voice_upload, "POST"),
             ("library/list", self.page_library_list, "GET"),
@@ -1086,7 +1090,15 @@ class SongPlugin(Star):
                 return json_response(await handler(**params))
             except SettingsError as exc:
                 return error_response(str(exc), status_code=exc.status_code)
-            except (SingError, ReplicateError, MusicError, media.MediaError) as exc:
+            except PitchModelBusy as exc:
+                return error_response(str(exc), status_code=409)
+            except (
+                SingError,
+                ReplicateError,
+                MusicError,
+                media.MediaError,
+                PitchError,
+            ) as exc:
                 return error_response(str(exc), status_code=400)
             except Exception as exc:
                 logger.warning("[点歌] 页面请求失败：%s", type(exc).__name__)
@@ -1143,6 +1155,19 @@ class SongPlugin(Star):
                 )
             return result
         return await self._state()
+
+    async def page_pitch_model(self):
+        return self.singer.pitch_analyzer.model_status()
+
+    async def page_pitch_model_download(self):
+        self.singer.pitch_analyzer.start_model_download()
+        return await self.page_pitch_model()
+
+    async def page_pitch_model_delete(self):
+        if (await self._body()).get("confirmed") is not True:
+            raise SettingsError("请先确认删除音高分析模型缓存。")
+        self.singer.pitch_analyzer.delete_model()
+        return await self.page_pitch_model()
 
     async def page_group_names(self):
         allowed_ids = set(self.settings().allowed_group_ids)

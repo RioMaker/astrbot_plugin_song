@@ -263,5 +263,6 @@ class Singer:
         )
 
     async def close(self):
+        await self.pitch_analyzer.close()
         if self._session is not None and not self._session.closed:
             await self._session.close()

@@ -24,6 +24,7 @@
         <a href="#settings-access" aria-current="location">访问控制</a>
         <a href="#settings-spontaneous">随心唱</a>
         <a href="#settings-generation">在线生成</a>
+        <a href="#settings-pitch-model">音高分析模型</a>
         <a href="#settings-usage">额度与用量</a>
         <a href="#settings-replies">点歌回复</a>
         <a href="#settings-voices">音色库</a>
@@ -158,8 +159,28 @@
                 <div><label class="label" for="backup">默认和声音量（dB）</label><input id="backup" type="number" required min="-60" max="12" step="1"></div>
               </div>
               <p id="auto-pitch-help" class="help" hidden></p>
+              <p id="pitch-model-link" class="help" hidden><a href="#settings-pitch-model">管理音高分析模型</a></p>
               <p class="help">-60 dB 为静音（纯人声），0 为原始音量。</p>
               <label class="check-row"><input id="allow-user-mix" type="checkbox">允许通过 AI 对话指定伴奏 / 和声</label>
+            </section>
+          </div>
+
+          <div id="settings-pitch-model" class="settings-group" data-settings-panel hidden>
+            <section class="panel" aria-labelledby="pitch-model-heading">
+              <div class="section-head">
+                <h2 id="pitch-model-heading">音高分析模型</h2>
+                <span id="pitch-model-status" class="badge" role="status">正在读取…</span>
+              </div>
+              <h3>RMVPE <code>rmvpe.onnx</code></h3>
+              <p class="help">用于自动移调前的原唱音高分析。可提前下载到 AstrBot 服务器。</p>
+              <p id="pitch-model-size" class="help"></p>
+              <progress id="pitch-model-progress" class="pitch-model-progress" aria-label="模型下载进度" hidden></progress>
+              <p id="pitch-model-error" class="help error" role="status" hidden></p>
+              <div class="inline-actions">
+                <button id="pitch-model-download" class="primary" type="button" disabled>下载到服务器</button>
+                <button id="pitch-model-delete" class="secondary" type="button" disabled>删除缓存</button>
+              </div>
+              <p id="pitch-model-notice" class="help" role="status" hidden></p>
             </section>
           </div>
 
@@ -475,6 +496,16 @@
         <div id="preview-player-area" hidden><audio id="preview-player" controls></audio><a id="preview-download" download>下载 MP3</a></div>
       </section>
     </div>
+    <dialog id="pitch-model-delete-dialog" class="stored-dialog" aria-labelledby="pitch-model-delete-title" aria-describedby="pitch-model-delete-message">
+      <form method="dialog">
+        <h3 id="pitch-model-delete-title">删除音高分析模型缓存</h3>
+        <p id="pitch-model-delete-message">删除 AstrBot 服务器上的 RMVPE 缓存。下次使用自动移调时会重新下载。</p>
+        <div class="inline-actions end">
+          <button class="secondary" type="submit" value="cancel" autofocus>取消</button>
+          <button class="secondary danger" type="submit" value="delete">确认删除</button>
+        </div>
+      </form>
+    </dialog>
   </main>
   <script type="module" src="./app.js"></script>
 </body>

@@ -28,6 +28,7 @@ const SHOW_REPLICATE = false;
 const CUSTOM_FLOWBEE_VOICE = "custom";
 const FLOWBEE_VOICE_PREFIX = "voice:";
 const STORED_REPLICATE_VOICE = ":stored-voice";
+const PITCH_MODEL_ACTIVITY = { checking: "正在校验缓存", downloading: "正在下载", analyzing: "正在分析音高", deleting: "正在删除" };
 const VERSION_NUMBERS = [
   ["version-start", "clip_start"], ["version-duration", "clip_duration"],
   ["version-instrumental", "instrumental_volume"],
@@ -48,6 +49,10 @@ let storedBusy = false;
 let dirty = false;
 let stale = false;
 let refreshPending = false;
+let pitchModel = null;
+let pitchModelRefreshPending = false;
+let pitchModelAction = "";
+let pitchModelRevision = 0;
 let editing = -1;
 let editingFlowbeeVoice = null;
 let versionDraft = null;
@@ -82,7 +87,10 @@ function revealSettingsPanel(panel) {
 
 showWorkspace(window.location.hash.slice(1));
 window.addEventListener("hashchange", () => {
-  if (showWorkspace(window.location.hash.slice(1))) window.scrollTo(0, 0);
+  if (showWorkspace(window.location.hash.slice(1))) {
+    window.scrollTo(0, 0);
+    refreshPitchModel();
+  }
 });
 
 function notice(message, error = false) {
@@ -157,6 +165,7 @@ function renderOnlinePitchHelp() {
     : voices.find((entry) => entry.enabled && entry.name === $("default-voice").value)
       || voices.find((entry) => entry.enabled);
   pitchModeHelp("", voice?.vocal_low, voice?.vocal_high);
+  $("pitch-model-link").hidden = $("pitch-strategy").value !== "auto";
 }
 function setBusy(value) {
   busy = value;
@@ -639,6 +648,89 @@ async function refreshSettings(discardDraft = false) {
     else refreshPending = false;
   }
 }
+function modelSize(bytes) {
+  return `${(bytes / 1_000_000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} MB`;
+}
+function renderPitchModel() {
+  const { cached_bytes: cached, size_bytes: total, downloaded_bytes: received, error: message } = pitchModel;
+  const activity = pitchModelAction || pitchModel.activity;
+  const complete = cached === total;
+  const label = PITCH_MODEL_ACTIVITY[activity] || (
+    cached == null ? "未下载" : complete ? "已缓存" : "缓存不完整"
+  );
+  const status = $("pitch-model-status");
+  if (status.textContent !== label) status.textContent = label;
+  status.classList.toggle("ready", complete && !activity && !message);
+  const progress = $("pitch-model-progress");
+  progress.hidden = activity !== "downloading";
+  if (!progress.hidden) {
+    progress.max = total;
+    progress.value = received;
+  }
+  $("pitch-model-size").textContent = !progress.hidden
+    ? `已下载 ${modelSize(received)} / ${modelSize(total)}`
+    : cached == null ? `下载约 ${modelSize(total)}` : `缓存占用 ${modelSize(cached)}`;
+  const error = $("pitch-model-error");
+  if (error.textContent !== message) error.textContent = message;
+  error.hidden = !message;
+  $("pitch-model-download").textContent = complete ? "校验并修复" : "下载到服务器";
+  $("pitch-model-download").disabled = Boolean(activity);
+  $("pitch-model-delete").disabled = cached == null || Boolean(activity);
+}
+function pitchModelNotice(message, error = false) {
+  const notice = $("pitch-model-notice");
+  notice.textContent = message;
+  notice.classList.toggle("error", error);
+  notice.hidden = !message;
+}
+async function refreshPitchModel() {
+  if (!state || document.hidden || $("settings-workspace").hidden || $("settings-pitch-model").hidden ||
+      pitchModelRefreshPending || pitchModelAction) return;
+  const revision = pitchModelRevision;
+  pitchModelRefreshPending = true;
+  try {
+    const next = await bridge.apiGet("pitch-model");
+    if (revision !== pitchModelRevision) return;
+    pitchModel = next;
+    renderPitchModel();
+  } catch {
+    if (!pitchModel) $("pitch-model-status").textContent = "状态读取失败";
+  } finally {
+    pitchModelRefreshPending = false;
+  }
+}
+async function changePitchModel(action, endpoint, payload) {
+  if (!pitchModel || pitchModelAction) return;
+  if (pitchModel.activity) {
+    pitchModelNotice("模型正在准备或分析原唱，请等当前操作结束。", true);
+    return;
+  }
+  pitchModelRevision++;
+  pitchModelAction = action;
+  pitchModelNotice("");
+  renderPitchModel();
+  try {
+    pitchModel = await bridge.apiPost(endpoint, payload);
+    if (action === "deleting") pitchModelNotice("模型缓存已删除。");
+  } catch (error) {
+    pitchModelNotice(error.message || "模型操作失败，请重试。", true);
+  } finally {
+    pitchModelAction = "";
+    renderPitchModel();
+    refreshPitchModel();
+  }
+}
+const pitchModelDeleteDialog = $("pitch-model-delete-dialog");
+$("pitch-model-download").addEventListener("click", () => changePitchModel("checking", "pitch-model/download", {}));
+$("pitch-model-delete").addEventListener("click", () => {
+  pitchModelDeleteDialog.returnValue = "cancel";
+  pitchModelDeleteDialog.showModal();
+});
+pitchModelDeleteDialog.addEventListener("close", () => {
+  if (pitchModelDeleteDialog.returnValue === "delete") {
+    changePitchModel("deleting", "pitch-model/delete", { confirmed: true });
+  }
+});
 function renderConnection() {
   const s = state.settings;
   const groups = s.allowed_group_ids.length;
@@ -1487,9 +1579,14 @@ async function initialize() {
   if (!bridge) throw new Error("请从 AstrBot 管理面板的插件详情中打开本页面。");
   await bridge.ready();
   render(await bridge.apiGet("state"));
-  window.addEventListener("focus", () => refreshSettings());
-  document.addEventListener("visibilitychange", () => refreshSettings());
-  setInterval(refreshSettings, 5000);
+  refreshPitchModel();
+  const refresh = () => {
+    refreshSettings();
+    refreshPitchModel();
+  };
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  setInterval(refresh, 5000);
   try {
     await loadStoredSongs();
   } catch (error) {

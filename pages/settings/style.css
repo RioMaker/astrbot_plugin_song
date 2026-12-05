@@ -90,6 +90,8 @@ audio{width:100%;height:36px}
 .stored-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .stored-dialog{width:min(420px,calc(100% - 32px));border:1px solid var(--line);border-radius:14px;background:var(--panel);color:var(--ink);padding:20px;overflow-wrap:anywhere}
 .stored-dialog::backdrop{background:#10172380}
+.pitch-model-progress{display:block;width:min(100%,26rem);height:10px;margin-top:8px;accent-color:var(--accent)}
+#pitch-model-delete-dialog .danger{color:var(--danger)}
 .version-dialog{width:min(660px,calc(100% - 32px));max-height:calc(100% - 32px)}
 .version-pair{grid-template-columns:repeat(2,minmax(0,1fr))}
 .stored-panel .danger{color:var(--danger)}
