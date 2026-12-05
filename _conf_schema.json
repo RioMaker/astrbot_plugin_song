@@ -81,6 +81,7 @@
     "default": []
   },
   "full_song": {"type": "bool", "description": "在线生成优先整首", "default": false, "hint": "开启后整首额度用完会改为生成片段。生成歌库版本时可单独选择整首或片段。"},
+  "manual_full_upgrade": {"type": "bool", "description": "片段由管理员手动补全", "default": true, "hint": "整首优先模式下，已有片段的候选曲目继续播放片段。管理员可在歌库管理的待生成全曲列表中选择生成。"},
   "auto_clip_start": {"type": "bool", "description": "按歌词自动选段", "default": true, "hint": "按网易云歌词时间轴尽量避开前奏和间奏。歌词时间轴不可用时使用设定起点。"},
   "clip_start": {"type": "int", "description": "片段起点（秒）", "default": 60, "hint": "0～3600。自动选段开启时用作参考起点，也用于整首额度用完后的片段生成。"},
   "clip_duration": {"type": "int", "description": "片段时长（秒）", "default": 25, "hint": "5～300。也用于整首额度用完后的片段生成。"},

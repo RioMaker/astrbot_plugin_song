@@ -469,6 +469,7 @@ class SongPlugin(Star):
                         matches,
                         request_id,
                         command_request=command_request,
+                        source_song=source,
                     )
             # Keep playback and library edits available during the online lookup.
             source = await self._lookup_recording(song)
@@ -497,6 +498,7 @@ class SongPlugin(Star):
         request_id,
         *,
         command_request,
+        source_song,
     ):
         reference = library.is_reference(song)
         include_voice = not (event.get_group_id() or command_request)
@@ -541,6 +543,8 @@ class SongPlugin(Star):
             or track.managed
             or settings.library_only
             or not settings.full_song
+            or settings.manual_full_upgrade
+            or self._library_full_job_running(track.recording_key)
             or track.scope == "unknown"
             or (track.mix_key and not mix)
         ):
@@ -556,6 +560,26 @@ class SongPlugin(Star):
             return self._play_stored(event, settings, track, include_voice, request_id)
         if (reference and not track) or settings.library_only:
             return await self._skip_song_request(request_id, LIBRARY_MISS)
+        if not track and settings.full_song and songs:
+            recordings = {
+                item.recording_key
+                for item in library.matches(
+                    songs, song, recordings_only=True, source_song=source_song
+                )
+            }
+            recordings.difference_update(
+                item.recording_key for item in songs if item.full_song
+            )
+            if any(
+                item.scope == "clip"
+                and item.recording_key in recordings
+                and (
+                    settings.manual_full_upgrade
+                    or self._library_full_job_running(item.recording_key)
+                )
+                for item in songs
+            ):
+                settings = replace(settings, full_song=False)
         return await self._submit(
             event,
             settings,
@@ -700,7 +724,7 @@ class SongPlugin(Star):
             await self.usage.release(ticket)
             raise
         self._queued += 1
-        self._generating[key] = ticket
+        self._generating[key] = (ticket, clip.recording_key if clip else "")
         self._spawn(
             self._generate(
                 event,
@@ -1695,19 +1719,40 @@ class SongPlugin(Star):
 
     async def page_library_generate(self):
         payload = await self._body()
+        full_candidate = payload.get("full_candidate", False)
+        if type(full_candidate) is not bool:
+            raise SettingsError("候选生成选项无效。")
         async with self._library_lock:
+            songs = await self.library.songs()
             source = None
             if "reference" in payload:
-                source = await self.library.get(payload["reference"])
+                source = next(
+                    (song for song in songs if song.reference == payload["reference"]),
+                    None,
+                )
+                if source is None:
+                    raise SettingsError("歌库曲目不存在。", 404)
                 payload = {
                     **payload,
                     "title": source.title,
                     "artist": source.artist,
                     "netease_id": source.netease_id,
                 }
+            if full_candidate:
+                if source is None or source.scope != "clip":
+                    raise SettingsError("请选择一首已入库片段。")
+                if any(
+                    item.full_song and item.recording_key == source.recording_key
+                    for item in songs
+                ):
+                    raise SettingsError("这首歌已有全曲，请刷新候选列表。", 409)
+                if self._full_job_running(source):
+                    raise SettingsError("这首歌的全曲正在生成。", 409)
             settings, voice_name, replicate_voice = self._library_generation(
                 payload, source
             )
+            if full_candidate:
+                settings = replace(settings, full_song=True)
             song = self.library.new_song(
                 {**payload, "voice": voice_name},
                 full_song=settings.full_song,
@@ -1719,8 +1764,7 @@ class SongPlugin(Star):
             )
             signature = song.version_signature
             if any(
-                item.managed and item.version_signature == signature
-                for item in await self.library.songs()
+                item.managed and item.version_signature == signature for item in songs
             ):
                 raise SettingsError("同一组参数已经入库，可直接重新生成该版本。", 409)
             return self._start_library_job(song, settings)
@@ -1803,6 +1847,28 @@ class SongPlugin(Star):
             self._catalog_revision = uuid.uuid4().hex
         return {"reference": song.reference}
 
+    def _library_full_job_running(self, recording):
+        return any(
+            job["status"] == "running"
+            and job["full_song"]
+            and job["recording"] == recording
+            for job in self._library_jobs.values()
+        )
+
+    def _full_job_running(self, source):
+        if self._library_full_job_running(source.recording_key):
+            return True
+        source_query = (
+            f"https://music.163.com/song?id={source.netease_id}"
+            if source.netease_id
+            else f"{source.title} {source.artist}"
+        )
+        queries = {source.query, library.text_key(source_query)} - {""}
+        return any(
+            full and (recording == source.recording_key or query in queries)
+            for (query, _, _, full), (_, recording) in self._generating.items()
+        )
+
     def _start_library_job(self, song, settings, *, previous=None):
         key = settings.generation_key()
         if not key:
@@ -1835,6 +1901,7 @@ class SongPlugin(Star):
             "version_name": song.version_name,
             "full_song": song.full_song,
             "reference": reference,
+            "recording": song.recording_key,
             "number": song.number,
             "version_number": song.version_number,
             "replacing": replacing,
@@ -2014,7 +2081,7 @@ class SongPlugin(Star):
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        for ticket in self._generating.values():
+        for ticket, _ in self._generating.values():
             await self.usage.release(ticket)
         self._generating.clear()
         self._queued = 0

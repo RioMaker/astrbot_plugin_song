@@ -128,6 +128,7 @@ class Settings:
     default_voice: str = ""
     voices: list[dict] = field(default_factory=list)
     full_song: bool = False
+    manual_full_upgrade: bool = True
     auto_clip_start: bool = True
     clip_start: int = 60
     clip_duration: int = 25
@@ -532,6 +533,7 @@ def validate_patch(values, strict_voices=True):
         "spontaneous_clip_enabled",
         "allow_user_mix",
         "full_song",
+        "manual_full_upgrade",
         "auto_clip_start",
         "auto_pitch",
     ):

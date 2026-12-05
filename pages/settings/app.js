@@ -850,7 +850,9 @@ function renderClipStartLabel(prefix) {
 }
 function renderSingingRange() {
   const automatic = renderClipStartLabel("clip-");
-  const scope = $("singing-range").value === "full" ? "整首额度用完时，" : "";
+  const full = $("singing-range").value === "full";
+  $("manual-full-upgrade-field").hidden = !full;
+  const scope = full ? "整首额度用完时，" : "";
   $("range-help").textContent = scope + (automatic
     ? "按歌词时间轴选段。缺少可用时间轴时使用参考起点。"
     : "按设置的起点和时长生成片段。");
@@ -952,6 +954,7 @@ function render(next) {
   $("pitch-strategy").value = s.auto_pitch ? "auto" : "manual";
   for (const [id, key] of NUMBERS) $(id).value = s[key];
   $("singing-range").value = s.full_song ? "full" : "clip";
+  $("manual-full-upgrade").checked = s.manual_full_upgrade !== false;
   $("clip-start-mode").value = s.auto_clip_start ? "auto" : "fixed";
   renderSingingRange();
   renderProviderFields();
@@ -1140,6 +1143,7 @@ function changes() {
     flowbee_voice: $("flowbee-voice").value,
     flowbee_voice_ranges: flowbeeVoices.map((voice) => ({ ...voice })),
     full_song: $("singing-range").value === "full",
+    manual_full_upgrade: $("manual-full-upgrade").checked,
     auto_clip_start: $("clip-start-mode").value === "auto",
     auto_pitch: $("pitch-strategy").value === "auto",
   };
@@ -1288,6 +1292,10 @@ function isStoredJobRunning(reference) {
   return storedJobs.some((job) => job.status === "running" && job.reference === reference);
 }
 
+function isFullJobRunning(recording) {
+  return storedJobs.some((job) => job.status === "running" && job.full_song && job.recording === recording);
+}
+
 function storedJobsAtLimit() {
   return storedJobs.filter((job) => job.status === "running").length >= storedJobLimit;
 }
@@ -1308,6 +1316,10 @@ function updateStoredControls() {
   $("stored-preload-track").disabled = disabled || Boolean(preloadBatch);
   $("stored-edit-remark").disabled = disabled;
   $("stored-new-version").disabled = disabled;
+  const candidate = visibleRecordings.get(selectedRecording)?.candidate;
+  const fullRunning = Boolean(candidate && isFullJobRunning(candidate.recording));
+  $("stored-generate-full").disabled = disabled || fullRunning;
+  $("stored-generate-full").textContent = fullRunning ? "全曲生成中" : "生成全曲";
   const atLimit = storedJobsAtLimit();
   for (const action of $("stored-versions").querySelectorAll(".version-menu button")) {
     const provider = action.dataset.provider;
@@ -1484,7 +1496,7 @@ function storedVersionRow(song, preferred) {
   preload.setAttribute("aria-label", `预载《${song.title}》 ${reference}`);
   const chooseDefault = button(defaultAction, chooseAction(() => setDefaultVersion(song)));
   chooseDefault.setAttribute("aria-label", `${defaultAction}《${song.title}》 ${reference}`);
-  const edit = button("调整参数", chooseAction(() => openVersionDialog(song, true)));
+  const edit = button("调整参数", chooseAction(() => openVersionDialog(song, { replacing: true })));
   edit.setAttribute("aria-label", `调整参数《${song.title}》 ${reference}`);
   const regenerate = button("重新生成", chooseAction(() => startStoredGeneration("library/regenerate", { reference: song.reference })));
   regenerate.dataset.provider = song.provider || "flowbee";
@@ -1510,7 +1522,9 @@ function renderStoredDetail(selection) {
     updateStoredControls();
     return;
   }
-  const { song, versions, count } = selection;
+  const { song, versions, count, candidate } = selection;
+  $("stored-new-version").hidden = Boolean(candidate);
+  $("stored-generate-full").hidden = !candidate;
   $("stored-title-display").textContent = song.title;
   $("stored-artist-display").textContent = song.artist;
   $("stored-artist-display").hidden = !song.artist;
@@ -1557,14 +1571,25 @@ function storedRecordingRow(song, count, recording) {
 function renderStoredSongs() {
   const query = $("stored-search").value.trim().toLowerCase();
   const scope = $("stored-filter").querySelector("input:checked").value;
+  const candidatesOnly = scope === "candidate";
   const list = $("stored-list");
   const focusedRecording = document.activeElement?.dataset.recording;
   const recordings = storedRecordings();
   const content = document.createDocumentFragment();
   const results = new Map();
   let shownVersions = 0;
+  let fullCount = 0;
+  let clipCount = 0;
+  let candidateCount = 0;
   for (const [recording, versions] of recordings) {
-    const visibleVersions = scope === "all" ? versions : versions.filter((song) => song.scope === scope);
+    const full = versions.filter((song) => song.scope === "full");
+    const clips = versions.filter((song) => song.scope === "clip");
+    fullCount += full.length;
+    clipCount += clips.length;
+    const candidate = !full.length && clips.length ? preferredVersion(clips) : null;
+    if (candidate) candidateCount++;
+    if (candidatesOnly && !candidate) continue;
+    const visibleVersions = { full, clip: clips, candidate: clips }[scope] || versions;
     if (!visibleVersions.length) continue;
     if (query && !visibleVersions.some((song) => [
       song.title, song.original_title, song.artist, song.netease_id, song.voice, song.version_name,
@@ -1575,11 +1600,15 @@ function renderStoredSongs() {
     const row = storedRecordingRow(seed, versions.length, recording);
     item.append(row);
     content.append(item);
-    results.set(recording, { song: seed, versions: visibleVersions, count: versions.length, row });
+    results.set(recording, {
+      song: seed, versions: visibleVersions, count: versions.length, row, candidate: candidatesOnly ? candidate : null,
+    });
     shownVersions += visibleVersions.length;
   }
   if (!results.size) {
-    const empty = storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。可添加歌曲或导入 MP3。";
+    let empty = "没有匹配的歌曲。";
+    if (candidatesOnly && !candidateCount) empty = "暂无待生成全曲的曲目。";
+    else if (!storedSongs.length) empty = "歌库暂无歌曲。可添加歌曲或导入 MP3。";
     const pending = catalogLoadFailed ? "无法读取歌库，请刷新页面。" : "正在读取歌库…";
     content.append(el("li", "library-empty", catalogRevision ? empty : pending));
   }
@@ -1592,9 +1621,13 @@ function renderStoredSongs() {
   $("stored-results").textContent = !catalogRevision ? "" : scope !== "all" || query
     ? `筛选结果 ${results.size} 首 · ${shownVersions} 个版本`
     : `共 ${recordings.size} 首曲目`;
+  $("stored-candidate-help").hidden = !candidatesOnly;
+  $("stored-candidate-count").textContent = catalogRevision ? ` ${candidateCount}` : "";
   const totalBytes = storedSongs.reduce((total, song) => total + song.size_bytes, 0);
   $("stored-count").textContent = catalogRevision ? recordings.size : "—";
   $("stored-version-count").textContent = catalogRevision ? storedSongs.length : "—";
+  $("stored-full-count").textContent = catalogRevision ? fullCount : "—";
+  $("stored-clip-count").textContent = catalogRevision ? clipCount : "—";
   $("stored-size").textContent = catalogRevision ? formatAudioMegabytes(totalBytes) : "—";
 }
 
@@ -1659,6 +1692,10 @@ $("stored-back").addEventListener("click", () => {
 });
 $("stored-edit-remark").addEventListener("click", () => openStoredRemark(visibleRecordings.get(selectedRecording).song));
 $("stored-new-version").addEventListener("click", () => openVersionDialog(visibleRecordings.get(selectedRecording).song));
+$("stored-generate-full").addEventListener("click", () => {
+  const candidate = visibleRecordings.get(selectedRecording)?.candidate;
+  if (candidate) openVersionDialog(candidate, { fullCandidate: true });
+});
 $("stored-copy-command").addEventListener("click", async () => {
   const source = $("stored-copy-command");
   try {
@@ -1960,6 +1997,7 @@ function renderGenerationFields(prefix, draft) {
   field("replicate-field").hidden = useFlowBee;
   field("replicate-voice").disabled = useFlowBee;
   const full = field("scope").value === "full";
+  field("scope").disabled = Boolean(draft.fullCandidate);
   field("clip-fields").hidden = full;
   field("start-mode").disabled = full;
   field("start").disabled = full;
@@ -1970,9 +2008,18 @@ function renderGenerationFields(prefix, draft) {
     : !useFlowBee && field("replicate-voice").options.length === 1 ? "请先在音色库添加并保存 Replicate 音色。" : "";
   const atLimit = storedJobsAtLimit();
   const replacingRunning = draft.replacing && isStoredJobRunning(draft.source.reference);
+  let candidateStatus = "";
+  if (draft.fullCandidate) {
+    const { recording, reference } = draft.source;
+    if (isFullJobRunning(recording)) candidateStatus = "这首歌的全曲正在生成。";
+    else if (!storedSongs.some((song) => song.reference === reference && song.scope === "clip")
+      || storedSongs.some((song) => song.recording === recording && song.scope === "full")) {
+      candidateStatus = "这首歌已移出候选列表。";
+    }
+  }
   const disabled = storedBusy || atLimit || Boolean(missing);
   field("fields").disabled = storedBusy;
-  field("generate").disabled = disabled || replacingRunning;
+  field("generate").disabled = disabled || replacingRunning || Boolean(candidateStatus);
   if (draft.replacing) field("save-copy").disabled = disabled;
   const details = [];
   if (draft.replacing) details.push(replacingRunning
@@ -1982,7 +2029,7 @@ function renderGenerationFields(prefix, draft) {
   }
   details.push(`生成费用计入 ${PROVIDER_NAMES[provider]} 账户。`);
   const wait = atLimit ? `已同时生成 ${storedJobLimit} 首，请等其中一首完成。` : "";
-  generationHelp(prefix, missing || wait || details.join(""), Boolean(missing));
+  generationHelp(prefix, missing || candidateStatus || wait || details.join(""), Boolean(missing));
   renderGenerationPitchHelp(prefix, draft);
 }
 
@@ -2032,10 +2079,11 @@ function fillGenerationFields(prefix, source = null, replacing = false) {
   return { source, replacing, pitchParameters, platformVoice };
 }
 
-function openVersionDialog(source, replacing = false) {
+function openVersionDialog(source, { replacing = false, fullCandidate = false } = {}) {
   if (storedBusy || !state) return;
-  versionDraft = fillGenerationFields("version-", source, replacing);
-  $("version-heading").textContent = replacing ? "调整版本参数" : "生成新版本";
+  versionDraft = { ...fillGenerationFields("version-", source, replacing), fullCandidate };
+  if (fullCandidate) $("version-scope").value = "full";
+  $("version-heading").textContent = fullCandidate ? "生成全曲" : replacing ? "调整版本参数" : "生成新版本";
   $("version-song").textContent = replacing
     ? `${recordingTitle(source)} · ${storedVersionNumber(source)}` : recordingTitle(source);
   $("version-generate").textContent = replacing ? "重新生成此版本" : "生成并入库";
@@ -2111,6 +2159,7 @@ $("version-form").addEventListener("submit", (event) => {
   const overwrite = versionDraft.replacing && event.submitter?.id !== "version-save-copy";
   startStoredGeneration(overwrite ? "library/regenerate" : "library/generate", {
     reference: versionDraft.source.reference,
+    ...(versionDraft.fullCandidate ? { full_candidate: true } : {}),
     ...payload,
   }, "version-");
 });

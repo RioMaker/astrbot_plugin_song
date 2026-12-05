@@ -2426,8 +2426,12 @@ async def test_old_online_version_keeps_audio_and_parameters_if_publication_fail
     assert saved.path.read_bytes() == b"ID3new" and not legacy.path.exists()
 
 
-async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkeypatch):
+async def test_candidate_full_song_is_a_separate_version_and_sends_as_voice(
+    plugin, monkeypatch
+):
     checked = []
+    finish = asyncio.Event()
+    fail_generation = True
 
     async def validate(path, *, expected_seconds=None):
         assert path.read_bytes() == b"ID3fake"
@@ -2442,6 +2446,9 @@ async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkey
 
     async def wait_for_result(session, headers, payload):
         assert payload["start"] == 0 and payload["duration"] == 241
+        await finish.wait()
+        if fail_generation:
+            raise plugin.main.flowbee.FlowBeeError("生成失败")
         return {}
 
     monkeypatch.setenv("FLOWBEE_API_KEY", "test-flowbee-key")
@@ -2453,15 +2460,35 @@ async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkey
     )
     monkeypatch.setattr(plugin.main.media, "ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(plugin.main.media, "validate_mp3", validate)
-    clip = (await add_stored(plugin, netease_id="123"))["song"]
-    plugin.config["full_song"] = True
-    plugin.request.payload = {
-        "title": "晴天",
-        "artist": "周杰伦",
-        "voice": "冰精",
-        "netease_id": "123",
+    legacy = (await add_stored(plugin, title="旧曲目"))["song"]
+    clip = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
+    other = (
+        await add_stored(plugin, netease_id="123", full_song=False, voice="另一个音色")
+    )["song"]
+    generate = plugin.route("library/generate")
+    plugin.request.payload = {"reference": legacy["reference"], "full_candidate": True}
+    assert (await generate())["status"] == 400
+    payload = {"reference": clip["reference"], "full_candidate": True}
+    plugin.request.payload = payload
+    job = (await generate())["job"]
+    try:
+        assert job["full_song"] and job["recording"] == clip["recording"]
+        plugin.request.payload = {**payload, "reference": other["reference"]}
+        assert (await generate())["status"] == 409
+    finally:
+        finish.set()
+        await drain(plugin.instance)
+
+    failed = await plugin.route("library/list")()
+    assert failed["job"]["status"] == "failed"
+    assert {song["reference"] for song in failed["songs"]} == {
+        clip["reference"],
+        other["reference"],
+        legacy["reference"],
     }
-    assert (await plugin.route("library/generate")())["job"]["full_song"]
+    fail_generation = False
+    plugin.request.payload = payload
+    assert (await generate())["job"]["full_song"]
     await drain(plugin.instance)
 
     catalog = await plugin.route("library/list")()
@@ -2469,7 +2496,10 @@ async def test_full_song_is_a_separate_version_and_sends_as_voice(plugin, monkey
     assert catalog["job"]["status"] == "succeeded"
     assert clip in catalog["songs"] and whole in catalog["songs"]
     assert whole["full_song"] and whole["reference"] != clip["reference"]
-    assert checked == [None, 240]
+    assert whole["number"] == clip["number"]
+    assert checked == [None, None, None, 240]
+    assert (await generate())["status"] == 409
+    assert not (await plugin.instance.usage.summary())["full_total"]
 
     event = Event()
     assert "整首" in await plugin.instance.sing_song_tool(event, whole["reference"])
@@ -2562,6 +2592,13 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
     assert "片段" in (await collect(instance.command_sing(numbered)))[0]
     await drain(instance)
     assert Path(numbered.sent[-1].file) == clip.path
+    replay = Event("/点歌 晴天")
+    assert "片段" in (await collect(instance.command_sing(replay)))[0]
+    await drain(instance)
+    assert Path(replay.sent[-1].file) == clip.path
+    assert len(calls) == 3
+
+    plugin.config["manual_full_upgrade"] = False
     upgrade = Event("/点歌 晴天")
     assert "收到" in (await collect(instance.command_sing(upgrade)))[0]
     await drain(instance)
@@ -2579,12 +2616,29 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
     assert updated["full_total"] == 2 and updated["clip_total"] == 1
 
 
+async def test_manual_full_upgrade_keeps_a_new_mix_in_clip_scope(plugin):
+    instance = plugin.instance
+    await collect(instance.command_sing(Event("/点歌 晴天")))
+    await drain(instance)
+    plugin.config["full_song"] = True
+
+    result = await instance.sing_song_tool(Event(), "晴天", instrumental_volume=-10)
+    assert "已开始" in result
+    await drain(instance)
+
+    songs = await instance.library.songs()
+    assert {song.scope for song in songs} == {"clip"}
+    assert {song.mix_key for song in songs} == {"", "-10,-60"}
+    counts = await instance.usage.summary()
+    assert counts["full_total"] == 0 and counts["clip_total"] == 2
+
+
 async def test_failed_full_upgrade_refunds_and_keeps_the_playable_clip(plugin):
     instance = plugin.instance
     await collect(instance.command_sing(Event("/点歌 晴天")))
     await drain(instance)
     (clip,) = await instance.library.songs()
-    plugin.config["full_song"] = True
+    plugin.config.update(full_song=True, manual_full_upgrade=False)
     plugin.fake.failure = plugin.singer.SingError("没有完整音源")
     upgrade = Event("/点歌 晴天")
     assert "收到" in (await collect(instance.command_sing(upgrade)))[0]
@@ -2613,7 +2667,7 @@ async def test_song_remark_follows_an_upgrade_that_adds_a_source_id(
     other = (await add_stored(plugin, title="稻香"))["song"]
     plugin.request.payload = {"reference": clip.reference, "remark": "晚安曲"}
     assert (await plugin.route("library/remark")())["remark"] == "晚安曲"
-    plugin.config["full_song"] = True
+    plugin.config.update(full_song=True, manual_full_upgrade=False)
 
     audio = tmp_path / "whole.mp3"
     audio.write_bytes(b"ID3whole")
@@ -2629,9 +2683,11 @@ async def test_song_remark_follows_an_upgrade_that_adds_a_source_id(
     monkeypatch.setattr(instance.singer, "sing", sing)
     event = Event("/点歌 晚安曲")
     assert "收到" in (await collect(instance.command_sing(event)))[0]
-    plugin.request.payload = {"confirmed": True}
     renumber = plugin.route("library/renumber")
     try:
+        plugin.request.payload = {"reference": clip.reference, "full_candidate": True}
+        assert (await plugin.route("library/generate")())["status"] == 409
+        plugin.request.payload = {"confirmed": True}
         assert (await renumber())["count"] == 2
     finally:
         release.set()
@@ -2674,7 +2730,7 @@ async def test_clip_cleanup_waits_for_an_active_playback(plugin):
     replay_event.send = replay
     await collect(instance.command_sing(replay_event))
     await asyncio.wait_for(playing.wait(), timeout=3)
-    plugin.config["full_song"] = True
+    plugin.config.update(full_song=True, manual_full_upgrade=False)
     upgrade_event = Event("/点歌 晴天")
     upgrade_event.send = send_full
     try:

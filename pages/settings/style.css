@@ -439,7 +439,7 @@ audio{width:100%;height:36px}
 
 .library-stats {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr 1.25fr;
+  grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.3fr);
   margin: 0 0 18px;
   padding: 21px 20px;
   border-radius: 13px;
@@ -594,6 +594,8 @@ audio{width:100%;height:36px}
 .stored-scope.clip { background: var(--amber-soft); color: var(--amber); }
 .stored-results { margin: 0; padding: 10px 17px; border-top: 1px solid var(--line); }
 .stored-results:empty { display: none; }
+#stored-candidate-help { margin: 0; padding: 0 16px 12px; }
+#stored-candidate-count { font-weight: inherit; font-variant-numeric: tabular-nums; }
 .library-empty { margin: 0; padding: 24px 17px; color: var(--muted); font-size: 13px; }
 
 .library-detail { display: flex; flex-direction: column; padding: 0; }
@@ -903,6 +905,11 @@ audio{width:100%;height:36px}
   #song-library:not([data-detail-open]) .library-preview { border-top: 0; border-radius: inherit; }
 }
 
+@media (min-width: 581px) and (max-width: 1000px) {
+  .library-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; }
+  .library-stats > div:nth-child(4) { border-inline-start: 0; }
+}
+
 @media (max-width: 760px) {
   .shell { display: block; }
   .sidebar {
@@ -964,11 +971,14 @@ audio{width:100%;height:36px}
   }
 
   .library-stats { grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: 10px; margin-bottom: 12px; }
-  .library-stats > div:nth-child(3) { border-inline-start: 0; }
+  .library-stats > div:nth-child(odd) { border-inline-start: 0; }
   .library-stats dt, .library-stats dd span { font-size: 11px; }
   .library-stats dd { margin-top: 2px; }
   .library-stats .job-active { margin-inline-start: auto; }
-  .stored-toolbar { padding: 9px; gap: 6px; }
+  .stored-toolbar { flex-wrap: wrap; padding: 9px; gap: 6px; }
+  .stored-search { flex-basis: 100%; }
+  .scope-filter { flex-wrap: wrap; }
+  #stored-candidate-help { padding: 0 9px 9px; }
   .stored-search input { min-height: 34px; padding: 6px 6px 6px 26px; font-size: 12px; }
   .stored-search::before { left: 8px; }
   .stored-search::after { left: 16px; }

@@ -963,6 +963,7 @@ class SongLibrary:
             parameters=parameters,
             replicate_voice=replicate_voice,
             managed=parameters is not None,
+            recording_group=source.recording_key if source else "",
             **fields,
         )
 

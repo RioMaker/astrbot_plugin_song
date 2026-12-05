@@ -216,6 +216,7 @@
                 <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
               </div>
               <p id="range-help" class="help"></p>
+              <label id="manual-full-upgrade-field" class="check-row" hidden><input id="manual-full-upgrade" type="checkbox">已有片段由管理员手动补全</label>
               <h3 class="form-subhead setting-block">移调与混音</h3>
               <div class="grid four">
                 <div>
@@ -500,6 +501,8 @@
       <dl class="library-stats" aria-label="歌库概况">
         <div><dt>入库曲目</dt><dd><strong id="stored-count">—</strong><span>首</span></dd></div>
         <div><dt>音频版本</dt><dd><strong id="stored-version-count">—</strong><span>个</span></dd></div>
+        <div><dt>全曲版本</dt><dd><strong id="stored-full-count">—</strong><span>个</span></dd></div>
+        <div><dt>片段版本</dt><dd><strong id="stored-clip-count">—</strong><span>个</span></dd></div>
         <div><dt>音频占用</dt><dd><strong id="stored-size">—</strong><span>MB</span></dd></div>
         <div><dt>生成任务</dt><dd><strong id="stored-job-count">—</strong><span id="stored-job-active" class="job-active" hidden>进行中</span></dd></div>
       </dl>
@@ -521,8 +524,10 @@
               <label><input type="radio" name="stored-filter" value="all" checked><span>全部</span></label>
               <label><input type="radio" name="stored-filter" value="full"><span>整曲</span></label>
               <label><input type="radio" name="stored-filter" value="clip"><span>片段</span></label>
+              <label><input type="radio" name="stored-filter" value="candidate"><span>待生成全曲<b id="stored-candidate-count"></b></span></label>
             </div>
           </div>
+          <p id="stored-candidate-help" class="help" hidden>这里列出已有片段、尚无全曲的曲目。选择曲目即可试听片段或生成全曲。</p>
           <div class="stored-columns stored-column-head" aria-hidden="true"><span>编号</span><span>歌曲 / 原唱</span><span>版本</span><span>默认点播</span></div>
           <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"><li class="library-empty">正在读取歌库…</li></ul>
           <p id="stored-results" class="small-status stored-results" role="status"></p>
@@ -543,6 +548,7 @@
             <div class="section-head stored-versions-head">
               <h3>歌曲版本 <span id="stored-detail-count" class="small-status"></span></h3>
               <button id="stored-new-version" class="secondary soft" type="button"><span aria-hidden="true">＋</span> 生成新版本</button>
+              <button id="stored-generate-full" class="secondary soft" type="button" hidden>生成全曲</button>
             </div>
             <ul id="stored-versions" class="stored-versions" aria-label="歌曲版本"></ul>
           </div>
