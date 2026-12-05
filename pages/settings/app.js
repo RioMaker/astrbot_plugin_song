@@ -7,6 +7,9 @@ const settingsIntros = {
   "settings-generation": "歌库没有匹配曲目时，按这里保存的设置生成翻唱。",
 };
 const compactLibrary = window.matchMedia("(max-width: 1000px)");
+const compactPreview = window.matchMedia("(max-width: 760px), (max-height: 420px)");
+const previewDock = $("library-preview");
+const previewPlayer = $("preview-player");
 const GENDER = { female: "女声", male: "男声", other: "其他" };
 const NAME_RE = /^[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}$/;
 const EDITOR = [
@@ -141,6 +144,7 @@ function showWorkspace(route) {
   for (const link of settingsLinks) {
     link.setAttribute("aria-current", link.hash === settingsHash ? "location" : "false");
   }
+  if (changed) collapseCompactPreview();
   return changed;
 }
 
@@ -1549,6 +1553,7 @@ function selectStoredRecording(recording, open = false) {
   selection?.row.setAttribute("aria-current", "true");
   renderStoredDetail(selection);
   if (open && compactLibrary.matches) {
+    collapseCompactPreview();
     $("song-library").setAttribute("data-detail-open", "");
     $("stored-title-display").focus({ preventScroll: true });
     window.scrollTo(0, 0);
@@ -1688,6 +1693,7 @@ $("stored-add-trigger").addEventListener("click", () => {
 });
 $("stored-back").addEventListener("click", () => {
   $("song-library").removeAttribute("data-detail-open");
+  collapseCompactPreview();
   (visibleRecordings.get(selectedRecording)?.row || $("stored-search")).focus();
 });
 $("stored-edit-remark").addEventListener("click", () => openStoredRemark(visibleRecordings.get(selectedRecording).song));
@@ -2287,8 +2293,22 @@ $("preload-stop").addEventListener("click", () => {
 function previewStatus(message, error = false) {
   const status = $("preview-status");
   status.textContent = message;
-  status.hidden = !message;
+  status.title = message;
   status.classList.toggle("error", error);
+}
+
+function setPreviewCollapsed(collapsed) {
+  const toggle = $("preview-toggle");
+  const label = collapsed ? "展开播放器" : "折叠播放器";
+  if (collapsed && $("preview-details").contains(document.activeElement)) toggle.focus({ preventScroll: true });
+  previewDock.toggleAttribute("data-collapsed", collapsed);
+  toggle.setAttribute("aria-expanded", String(!collapsed));
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+}
+
+function collapseCompactPreview() {
+  if (compactPreview.matches && !previewDock.hidden) setPreviewCollapsed(true);
 }
 
 function resetPreview() {
@@ -2296,37 +2316,42 @@ function resetPreview() {
   previewReference = "";
   previewRevision = "";
   if (previewURL) {
-    const player = $("preview-player");
-    player.pause();
-    player.removeAttribute("src");
-    player.load();
+    previewPlayer.pause();
+    previewPlayer.removeAttribute("src");
+    previewPlayer.load();
     URL.revokeObjectURL(previewURL);
     previewURL = null;
   }
   $("preview-download").removeAttribute("href");
   $("preview-download").hidden = true;
-  $("preview-volume-control").hidden = true;
-  $("preview-volume-control").open = false;
-  $("library-preview").hidden = true;
+  previewDock.hidden = true;
   previewStatus("");
   renderPreviewPlayback();
   renderPreviewTimeline();
 }
 
 function renderPreviewSong(song) {
-  $("preview-name").textContent = [song.title, storedVersionNumber(song), song.version_name].filter(Boolean).join(" · ");
-  $("preview-download").download = `${song.title}-${storedVersionNumber(song)}.mp3`;
+  const reference = storedVersionNumber(song);
+  const metadata = [song.artist, song.version_name, STORED_SCOPE[song.scope], reference].filter(Boolean).join(" · ");
+  $("preview-name").textContent = song.title;
+  $("preview-name").title = song.title;
+  $("preview-meta").textContent = metadata;
+  $("preview-meta").title = metadata;
+  $("preview-download").download = `${[song.title, reference].filter(Boolean).join("-")}.mp3`;
 }
 
 function renderPreviewPlayback() {
-  const player = $("preview-player");
-  const ready = Boolean(previewURL && !player.error);
-  const playing = ready && !player.paused && !player.ended;
-  const control = $("preview-play");
-  control.disabled = !ready;
-  control.classList.toggle("is-playing", playing);
-  control.setAttribute("aria-label", playing ? "暂停试听" : "播放试听");
-  $("preview-heading").textContent = playing ? "正在试听" : "试听";
+  const ready = Boolean(previewURL && !previewPlayer.error);
+  const playing = ready && !previewPlayer.paused && !previewPlayer.ended;
+  const label = playing ? "暂停试听" : "播放试听";
+  for (const control of previewDock.querySelectorAll("[data-preview-play]")) {
+    control.disabled = !ready;
+    control.classList.toggle("is-playing", playing);
+    control.setAttribute("aria-label", label);
+    control.title = label;
+  }
+  $("preview-mute").disabled = !ready;
+  $("preview-volume").disabled = !ready;
   for (const row of $("stored-versions").children) {
     const active = row.dataset.reference === previewReference;
     const button = row.querySelector(".play-control");
@@ -2341,17 +2366,34 @@ function previewTime(seconds) {
 }
 
 function renderPreviewTimeline() {
-  const player = $("preview-player");
-  const duration = previewURL && !player.error && Number.isFinite(player.duration) ? player.duration : 0;
-  const elapsed = duration ? Math.min(player.currentTime, duration) : 0;
+  const duration = previewURL && !previewPlayer.error && Number.isFinite(previewPlayer.duration) ? previewPlayer.duration : 0;
+  const elapsed = duration ? Math.min(previewPlayer.currentTime, duration) : 0;
   const seek = $("preview-seek");
   seek.disabled = !duration;
   seek.max = duration;
   seek.value = elapsed;
-  seek.style.setProperty("--progress", `${duration ? elapsed / duration * 100 : 0}%`);
-  $("preview-current").textContent = previewTime(elapsed);
-  $("preview-duration").textContent = previewTime(duration);
-  seek.setAttribute("aria-valuetext", `${previewTime(elapsed)} / ${previewTime(duration)}`);
+  $("preview-backward").disabled = !duration;
+  $("preview-forward").disabled = !duration;
+  previewDock.style.setProperty("--preview-progress", `${duration ? elapsed / duration * 100 : 0}%`);
+  const current = previewTime(elapsed);
+  const total = previewTime(duration);
+  $("preview-current").textContent = current;
+  $("preview-duration").textContent = total;
+  seek.setAttribute("aria-valuetext", `${current} / ${total}`);
+}
+
+function seekPreview(seconds) {
+  if ($("preview-seek").disabled) return;
+  previewPlayer.currentTime = Math.max(0, Math.min(seconds, previewPlayer.duration));
+  renderPreviewTimeline();
+}
+
+function renderPreviewVolume() {
+  const level = previewPlayer.muted ? 0 : previewPlayer.volume;
+  $("preview-volume").value = level;
+  $("preview-volume").setAttribute("aria-valuetext", `${Math.round(level * 100)}%`);
+  $("preview-mute").setAttribute("aria-pressed", String(level === 0));
+  $("preview-mute").title = level ? "静音" : "取消静音";
 }
 
 function decodePreview(value) {
@@ -2407,23 +2449,23 @@ async function loadStoredAudio(song) {
 }
 
 async function previewAudio(song) {
+  const collapsed = previewDock.hidden ? compactPreview.matches : previewDock.hasAttribute("data-collapsed");
   resetPreview();
   previewReference = song.reference;
   previewRevision = song.audio_revision || "";
   renderPreviewSong(song);
-  $("library-preview").hidden = false;
+  setPreviewCollapsed(collapsed);
+  previewDock.hidden = false;
   renderPreviewPlayback();
   const request = previewRequest;
   previewStatus("正在读取歌库音频…");
   try {
     const audio = await loadStoredAudio(song);
     if (request !== previewRequest) return;
-    const player = $("preview-player");
     previewURL = URL.createObjectURL(audio);
-    player.src = previewURL;
+    previewPlayer.src = previewURL;
     $("preview-download").href = previewURL;
     $("preview-download").hidden = false;
-    $("preview-volume-control").hidden = false;
     previewStatus("");
     renderPreviewPlayback();
     togglePreviewPlayback();
@@ -2433,13 +2475,13 @@ async function previewAudio(song) {
 }
 
 function togglePreviewPlayback() {
-  const player = $("preview-player");
-  if (!player.paused && !player.ended) {
-    player.pause();
+  if (!previewURL || previewPlayer.error) return;
+  if (!previewPlayer.paused && !previewPlayer.ended) {
+    previewPlayer.pause();
     return;
   }
   const request = previewRequest;
-  player.play().then(() => {
+  previewPlayer.play().then(() => {
     if (request === previewRequest) previewStatus("");
   }).catch((error) => {
     if (request !== previewRequest || error.name === "AbortError") return;
@@ -2449,28 +2491,47 @@ function togglePreviewPlayback() {
 }
 
 function playStoredVersion(song) {
-  const player = $("preview-player");
-  if (song.reference === previewReference && previewURL && !player.error) {
+  if (song.reference === previewReference && previewURL && !previewPlayer.error) {
     togglePreviewPlayback();
   } else {
     previewAudio(song);
   }
-  $("library-preview").scrollIntoView({ block: "nearest" });
 }
 
-const previewPlayer = $("preview-player");
-$("preview-play").addEventListener("click", togglePreviewPlayback);
-$("preview-seek").addEventListener("input", () => {
-  if (!$("preview-seek").disabled) {
-    previewPlayer.currentTime = $("preview-seek").valueAsNumber;
-    renderPreviewTimeline();
-  }
+$("preview-toggle").addEventListener("click", () => setPreviewCollapsed(!previewDock.hasAttribute("data-collapsed")));
+$("preview-close").addEventListener("click", () => {
+  const previous = $("stored-versions").querySelector(".is-current .play-control");
+  const fallback = document.querySelector('.workspace-nav a[aria-current="page"]');
+  resetPreview();
+  (previous?.getClientRects().length ? previous : fallback)?.focus({ preventScroll: true });
 });
-$("preview-volume").addEventListener("input", () => {
-  const volume = $("preview-volume").valueAsNumber;
-  previewPlayer.volume = volume;
+compactPreview.addEventListener("change", collapseCompactPreview);
+new ResizeObserver(() => {
+  const height = Math.ceil(previewDock.getBoundingClientRect().height);
+  document.documentElement.style.setProperty("--preview-clearance", height ? `calc(${height}px + var(--preview-bottom))` : "0px");
+}).observe(previewDock);
+for (const button of previewDock.querySelectorAll("[data-preview-play]")) {
+  button.addEventListener("click", togglePreviewPlayback);
+}
+$("preview-seek").addEventListener("input", ({ target }) => seekPreview(target.valueAsNumber));
+$("preview-backward").addEventListener("click", () => seekPreview(previewPlayer.currentTime - 10));
+$("preview-forward").addEventListener("click", () => seekPreview(previewPlayer.currentTime + 10));
+// Some mobile browsers leave volume adjustment to the device controls.
+try {
+  previewPlayer.volume = 0.5;
+  $("preview-volume").hidden = previewPlayer.volume !== 0.5;
+  previewPlayer.volume = 1;
+} catch {
+  $("preview-volume").hidden = true;
+}
+renderPreviewVolume();
+$("preview-volume").addEventListener("input", ({ target }) => {
+  const volume = target.valueAsNumber;
+  if (volume) previewPlayer.volume = volume;
   previewPlayer.muted = volume === 0;
 });
+$("preview-mute").addEventListener("click", () => { previewPlayer.muted = !previewPlayer.muted; });
+previewPlayer.addEventListener("volumechange", renderPreviewVolume);
 for (const event of ["play", "pause", "ended"]) previewPlayer.addEventListener(event, renderPreviewPlayback);
 for (const event of ["loadedmetadata", "durationchange", "timeupdate"]) previewPlayer.addEventListener(event, renderPreviewTimeline);
 previewPlayer.addEventListener("play", () => {

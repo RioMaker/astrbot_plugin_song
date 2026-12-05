@@ -532,7 +532,7 @@
           <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"><li class="library-empty">正在读取歌库…</li></ul>
           <p id="stored-results" class="small-status stored-results" role="status"></p>
         </section>
-        <section class="panel library-detail" aria-label="曲目详情与试听">
+        <section class="panel library-detail" aria-label="曲目详情">
           <p id="stored-detail-empty" class="library-empty">选择歌曲后可查看版本。</p>
           <div id="stored-detail" class="stored-detail" hidden>
             <div class="section-head">
@@ -551,24 +551,6 @@
               <button id="stored-generate-full" class="secondary soft" type="button" hidden>生成全曲</button>
             </div>
             <ul id="stored-versions" class="stored-versions" aria-label="歌曲版本"></ul>
-          </div>
-          <div class="library-preview" id="library-preview" hidden>
-            <audio id="preview-player" preload="metadata" hidden></audio>
-            <div class="preview-info">
-              <button id="preview-play" class="play-control preview-play" type="button" aria-label="播放试听" disabled></button>
-              <div class="preview-title"><strong id="preview-heading">试听</strong><span id="preview-name"></span></div>
-              <details id="preview-volume-control" class="preview-volume" hidden>
-                <summary>音量</summary>
-                <label>试听音量<input id="preview-volume" type="range" min="0" max="1" step="0.05" value="1"></label>
-              </details>
-              <a id="preview-download" download hidden>下载 MP3</a>
-            </div>
-            <div class="preview-seek">
-              <span id="preview-current" aria-hidden="true">0:00</span>
-              <input id="preview-seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="试听进度" disabled>
-              <span id="preview-duration" aria-hidden="true">0:00</span>
-            </div>
-            <p id="preview-status" class="help" role="status" hidden></p>
           </div>
         </section>
       </div>
@@ -740,6 +722,39 @@
     </dialog>
     </main>
   </div>
+  <section class="library-preview" id="library-preview" aria-label="歌库试听播放器" hidden>
+    <audio id="preview-player" preload="metadata" hidden></audio>
+    <div class="preview-header">
+      <div class="preview-art" aria-hidden="true"></div>
+      <div class="preview-track">
+        <h2 id="preview-name"></h2>
+        <p id="preview-meta"></p>
+        <p id="preview-status" role="status"></p>
+      </div>
+      <button id="preview-mini-play" class="play-control preview-play" data-preview-play type="button" aria-label="播放试听" disabled></button>
+      <button id="preview-toggle" class="preview-action" type="button" aria-controls="preview-details" aria-expanded="true" aria-label="折叠播放器" title="折叠播放器"></button>
+      <button id="preview-close" class="preview-action" type="button" aria-label="关闭播放器" title="关闭播放器"></button>
+    </div>
+    <div class="preview-details" id="preview-details">
+      <div class="preview-seek">
+        <span id="preview-current" aria-hidden="true">0:00</span>
+        <input id="preview-seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="试听进度" disabled>
+        <span id="preview-duration" aria-hidden="true">0:00</span>
+      </div>
+      <div class="preview-controls">
+        <div class="preview-transport">
+          <button id="preview-backward" class="preview-action" type="button" aria-label="后退 10 秒" title="后退 10 秒" disabled>−10</button>
+          <button id="preview-play" class="play-control preview-play" data-preview-play type="button" aria-label="播放试听" disabled></button>
+          <button id="preview-forward" class="preview-action" type="button" aria-label="前进 10 秒" title="前进 10 秒" disabled>+10</button>
+        </div>
+        <div class="preview-tools">
+          <button id="preview-mute" class="preview-action" type="button" aria-pressed="false" disabled>静音</button>
+          <input id="preview-volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="试听音量" disabled>
+          <a id="preview-download" class="preview-action" download title="下载 MP3" aria-label="下载 MP3" hidden>下载</a>
+        </div>
+      </div>
+    </div>
+  </section>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
