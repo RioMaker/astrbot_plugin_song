@@ -8,18 +8,16 @@
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-  <main class="shell">
-    <header class="header">
-      <div class="brand"><span class="mark" aria-hidden="true">♪</span><h1>AI 点歌</h1></div>
-      <div class="header-side"><span id="connection" class="badge">正在连接…</span><span id="version" class="version"></span></div>
-    </header>
-    <nav class="workspace-nav" aria-label="插件页面">
-      <a id="nav-settings" href="#settings-access" aria-current="page">插件设置</a>
-      <a id="nav-library" href="#song-library">歌库管理</a>
-    </nav>
-    <div id="warnings" class="notice error" role="status" hidden></div>
-
-    <div id="settings-workspace" class="settings-workspace">
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="./brand.webp" width="41" height="41" alt="">
+        <div><strong>AI 点歌</strong><small>AstrBot 插件</small></div>
+      </div>
+      <nav class="workspace-nav" aria-label="插件页面">
+        <a id="nav-library" href="#song-library"><span class="nav-icon library-icon" aria-hidden="true"></span>歌库管理</a>
+        <a id="nav-settings" href="#settings-access" aria-current="page"><span class="nav-icon" aria-hidden="true">⚙︎</span>插件设置<span class="nav-caret" aria-hidden="true"></span></a>
+      </nav>
       <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
         <a href="#settings-access" aria-current="location">访问控制</a>
         <a href="#settings-spontaneous">随心唱</a>
@@ -29,12 +27,31 @@
         <a href="#settings-replies">点歌回复</a>
         <a href="#settings-voices">音色库</a>
       </nav>
+      <div class="header-side"><span id="connection" class="connection" role="status">正在连接…</span><span id="version" class="version"></span></div>
+    </aside>
+    <main class="workspace">
+    <div id="warnings" class="notice error" role="status" hidden></div>
+
+    <div id="settings-workspace">
+      <header class="page-head">
+        <div>
+          <h1 id="settings-heading">访问控制</h1>
+          <p id="settings-intro">管理群聊和私聊的点歌权限。</p>
+        </div>
+        <span id="access-status" class="badge" hidden></span>
+      </header>
       <form id="settings-form" novalidate>
         <div id="notice" class="notice" role="status" hidden></div>
         <fieldset id="fields" disabled>
           <div id="settings-access" class="settings-group" data-settings-panel>
+            <section class="panel access-master">
+              <label class="setting-switch">
+                <span><strong>开放群聊和普通私聊</strong><small id="access-master-help">关闭后，管理员仍可通过私聊点歌。</small></span>
+                <input id="enabled" type="checkbox" role="switch" aria-label="开放群聊和普通私聊" aria-describedby="access-master-help">
+              </label>
+            </section>
             <section class="panel">
-              <div class="section-head"><h2>访问控制</h2><label class="switch-label"><input id="enabled" type="checkbox">开放群聊和普通私聊</label></div>
+              <div class="section-head"><h2>访问名单</h2></div>
               <div class="grid two">
                 <div>
                   <label class="label" for="admin-qq-ids">管理员 QQ 号</label>
@@ -44,26 +61,33 @@
                 <div>
                   <label class="label" for="groups">群白名单 <span id="group-count" class="small-status"></span></label>
                   <textarea id="groups" rows="3" spellcheck="false" placeholder="每行一个群号" aria-describedby="groups-help"></textarea>
-                  <ul id="whitelist-groups" class="group-list" aria-label="白名单群名" tabindex="0" hidden></ul>
                   <p id="groups-help" class="help">白名单群可使用歌库，并按当前设置在线生成。名单留空时，所有群的在线生成权限均关闭。</p>
+                  <ul id="whitelist-groups" class="group-list" aria-label="白名单群名" tabindex="0" hidden></ul>
                 </div>
               </div>
-              <div class="grid two access-options">
-                <div>
-                  <label class="check-row"><input id="open-library-to-all-groups" type="checkbox" aria-describedby="all-groups-library-help">向所有群开放歌库</label>
-                  <p id="all-groups-library-help" class="help">名单外的群也能用 /歌库 查看曲目，用 /点歌 播放成品。群聊仍受总开关控制。</p>
-                </div>
-                <div>
-                  <label class="check-row"><input id="allow-private" type="checkbox">允许普通用户私聊点歌</label>
-                  <label class="check-row"><input id="library-only" type="checkbox">普通用户仅播放已入库歌曲</label>
-                </div>
+            </section>
+            <section class="panel">
+              <div class="section-head"><h2>点歌权限</h2></div>
+              <div class="access-options">
+                <label class="setting-switch">
+                  <span><strong>向所有群开放歌库</strong><small id="all-groups-library-help">白名单外的群也可查询歌库和播放已入库的歌曲。群聊仍受总开关控制。</small></span>
+                  <input id="open-library-to-all-groups" type="checkbox" role="switch" aria-label="向所有群开放歌库" aria-describedby="all-groups-library-help">
+                </label>
+                <label class="setting-switch">
+                  <span><strong>允许普通用户私聊点歌</strong><small id="allow-private-help">普通用户可以通过 QQ 私聊向机器人点歌。</small></span>
+                  <input id="allow-private" type="checkbox" role="switch" aria-label="允许普通用户私聊点歌" aria-describedby="allow-private-help">
+                </label>
+                <label class="setting-switch">
+                  <span><strong>普通用户仅播放已入库歌曲</strong><small id="library-only-help">普通用户的点歌请求仅从歌库中选曲。</small></span>
+                  <input id="library-only" type="checkbox" role="switch" aria-label="普通用户仅播放已入库歌曲" aria-describedby="library-only-help">
+                </label>
               </div>
             </section>
           </div>
 
           <div id="settings-spontaneous" class="settings-group" data-settings-panel hidden>
             <section class="panel" aria-labelledby="spontaneous-heading">
-              <div class="section-head"><h2 id="spontaneous-heading">随心唱</h2></div>
+              <div class="section-head"><h2 id="spontaneous-heading">发送规则</h2></div>
               <p class="help">总开关开启时，在设定时段随机抽取歌库歌曲，主动发送一条语音。</p>
               <div class="grid two">
                 <div>
@@ -132,8 +156,8 @@
 
           <div id="settings-generation" class="settings-group" data-settings-panel hidden>
             <section class="panel">
-              <div class="section-head"><h2>在线生成</h2></div>
-              <div class="grid two">
+              <div class="section-head"><h2>FlowBee</h2><a class="section-link" href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网 ↗</a></div>
+              <div class="grid online-generation-fields">
                 <div id="online-provider-field" hidden>
                   <label class="label" for="generation-provider">生成平台</label>
                   <select id="generation-provider" aria-describedby="provider-help">
@@ -141,22 +165,23 @@
                     <option value="replicate">Replicate</option>
                   </select>
                 </div>
-                <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
-              </div>
-              <p id="provider-help" class="help" hidden>歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
-              <div class="setting-block">
-                <h3>FlowBee</h3>
-                <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
-                <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
-                <p class="help">在线翻唱和歌库预生成共用。可在 <a href="https://flowbee.top/" target="_blank" rel="noopener noreferrer">FlowBee 官网</a>获取。留空保留已保存的 Key，也可以设置 AstrBot 进程的 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
-                <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（不影响环境变量）</span></label>
-                <p id="flowbee-provider-help" class="help" hidden>保存设置后，在线点歌将使用 FlowBee。</p>
+                <div>
+                  <label class="label" for="flowbee-key">FlowBee API Key <span id="flowbee-key-state" class="small-status"></span></label>
+                  <input id="flowbee-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="256" aria-describedby="flowbee-key-help">
+                </div>
                 <div id="online-flowbee-voice-field">
                   <label class="label" for="online-flowbee-voice">在线点歌默认音色</label>
                   <select id="online-flowbee-voice" aria-describedby="online-flowbee-voice-help"></select>
-                  <p id="online-flowbee-voice-help" class="help"><a href="#settings-voices">管理默认音色和擅长音域</a></p>
                 </div>
+                <div><label class="label" for="timeout">生成超时（秒）</label><input id="timeout" type="number" required min="120" max="1800" step="1"></div>
               </div>
+              <div class="setting-hints">
+                <p id="flowbee-key-help" class="help">在线翻唱和歌库预生成共用 Key。留空保留已保存的值，也可设置 <code>FLOWBEE_API_KEY</code> 环境变量。</p>
+                <p id="online-flowbee-voice-help" class="help"><a href="#settings-voices">管理音色和擅长音域 ›</a></p>
+              </div>
+              <label class="check-row"><input id="clear-flowbee-key" type="checkbox">清除已保存的 Key<span class="muted">（环境变量照常生效）</span></label>
+              <p id="provider-help" class="help" hidden>歌库未命中时的在线翻唱使用已保存的平台。生成歌库版本时可单独选平台。</p>
+              <p id="flowbee-provider-help" class="help" hidden>保存设置后，在线点歌将使用 FlowBee。</p>
               <div id="replicate-fields" class="setting-block" hidden>
                 <h3>Replicate</h3>
                 <label class="label" for="token">Replicate API Token <span id="key-state" class="small-status"></span></label>
@@ -173,6 +198,7 @@
 
             <section class="panel">
               <div class="section-head"><h2>演唱参数</h2></div>
+              <h3 class="form-subhead">生成范围与选段</h3>
               <div class="grid four">
                 <div>
                   <label class="label" for="singing-range">生成范围</label>
@@ -189,6 +215,7 @@
                 <div><label class="label" for="clip-duration">片段时长（秒）</label><input id="clip-duration" type="number" required min="5" max="300" step="1"></div>
               </div>
               <p id="range-help" class="help"></p>
+              <h3 class="form-subhead setting-block">移调与混音</h3>
               <div class="grid four">
                 <div>
                   <label class="label" for="pitch-strategy">移调方式</label>
@@ -212,7 +239,7 @@
           <div id="settings-pitch-model" class="settings-group" data-settings-panel hidden>
             <section class="panel" aria-labelledby="pitch-model-heading">
               <div class="section-head">
-                <h2 id="pitch-model-heading">音高分析模型</h2>
+                <h2 id="pitch-model-heading">模型缓存</h2>
                 <span id="pitch-model-status" class="badge" role="status">正在读取…</span>
               </div>
               <h3>RMVPE <code>rmvpe.onnx</code></h3>
@@ -406,13 +433,91 @@
       </form>
     </div>
 
-    <div id="song-library" class="library-workspace" hidden>
-      <section class="panel stored-panel" aria-labelledby="stored-heading">
-        <div class="section-head"><h2 id="stored-heading">歌库</h2><span id="stored-count" class="small-status">正在读取…</span></div>
-        <details class="stored-add">
-          <summary>添加歌曲</summary>
+    <section id="song-library" class="library-workspace" aria-labelledby="stored-heading" hidden>
+      <header class="page-head library-head">
+        <h1 id="stored-heading">歌库管理</h1>
+        <div class="page-actions">
+          <button id="stored-renumber" class="secondary" type="button" disabled>整理序号</button>
+          <button id="stored-add-trigger" class="primary" type="button" disabled><span aria-hidden="true">＋</span> 添加歌曲</button>
+        </div>
+      </header>
+      <header class="page-head library-detail-bar">
+        <h1>歌曲版本</h1>
+        <button id="stored-back" class="secondary" type="button">‹ 返回歌库</button>
+      </header>
+      <dl class="library-stats" aria-label="歌库概况">
+        <div><dt>入库曲目</dt><dd><strong id="stored-count">—</strong><span>首</span></dd></div>
+        <div><dt>音频版本</dt><dd><strong id="stored-version-count">—</strong><span>个</span></dd></div>
+        <div><dt>音频占用</dt><dd><strong id="stored-size">—</strong><span>MB</span></dd></div>
+        <div><dt>生成任务</dt><dd><strong id="stored-job-count">—</strong><span id="stored-job-active" class="job-active" hidden>进行中</span></dd></div>
+      </dl>
+      <p id="stored-status" class="small-status stored-status" role="status"></p>
+      <div class="library-columns">
+        <section class="panel library-list" aria-label="曲目列表">
+          <div class="stored-toolbar">
+            <div class="stored-search">
+              <input id="stored-search" type="search" aria-label="按歌名、原唱、备注、编号、版本或音色搜索" placeholder="搜索歌名、原唱、备注或编号">
+            </div>
+            <div id="stored-filter" class="scope-filter" role="group" aria-label="按版本类型筛选">
+              <label><input type="radio" name="stored-filter" value="all" checked><span>全部</span></label>
+              <label><input type="radio" name="stored-filter" value="full"><span>整曲</span></label>
+              <label><input type="radio" name="stored-filter" value="clip"><span>片段</span></label>
+            </div>
+          </div>
+          <div class="stored-columns stored-column-head" aria-hidden="true"><span>编号</span><span>歌曲 / 原唱</span><span>版本</span><span>默认点播</span></div>
+          <ul id="stored-list" class="stored-list" aria-label="已入库歌曲"><li class="library-empty">正在读取歌库…</li></ul>
+          <p id="stored-results" class="small-status stored-results" role="status"></p>
+        </section>
+        <section class="panel library-detail" aria-label="曲目详情与试听">
+          <p id="stored-detail-empty" class="library-empty">选择歌曲后可查看版本。</p>
+          <div id="stored-detail" class="stored-detail" hidden>
+            <div class="section-head">
+              <h2 id="stored-title-display" tabindex="-1"></h2>
+              <button id="stored-edit-remark" class="secondary" type="button">编辑备注</button>
+            </div>
+            <p id="stored-artist-display" class="muted" hidden></p>
+            <div class="stored-detail-meta">
+              <button id="stored-copy-command" class="secondary stored-command" type="button" title="复制点歌命令"></button>
+              <span id="stored-source-display" class="small-status" hidden></span>
+            </div>
+            <div class="section-head stored-versions-head">
+              <h3>歌曲版本 <span id="stored-detail-count" class="small-status"></span></h3>
+              <button id="stored-new-version" class="secondary soft" type="button"><span aria-hidden="true">＋</span> 生成新版本</button>
+            </div>
+            <ul id="stored-versions" class="stored-versions" aria-label="歌曲版本"></ul>
+          </div>
+          <div class="library-preview" id="library-preview" hidden>
+            <audio id="preview-player" preload="metadata" hidden></audio>
+            <div class="preview-info">
+              <button id="preview-play" class="play-control preview-play" type="button" aria-label="播放试听" disabled></button>
+              <div class="preview-title"><strong id="preview-heading">试听</strong><span id="preview-name"></span></div>
+              <details id="preview-volume-control" class="preview-volume" hidden>
+                <summary>音量</summary>
+                <label>试听音量<input id="preview-volume" type="range" min="0" max="1" step="0.05" value="1"></label>
+              </details>
+              <a id="preview-download" download hidden>下载 MP3</a>
+            </div>
+            <div class="preview-seek">
+              <span id="preview-current" aria-hidden="true">0:00</span>
+              <input id="preview-seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="试听进度" disabled>
+              <span id="preview-duration" aria-hidden="true">0:00</span>
+            </div>
+            <p id="preview-status" class="help" role="status" hidden></p>
+          </div>
+        </section>
+      </div>
+      <details id="stored-generation" class="panel stored-generation" hidden>
+        <summary><strong>生成任务</strong><span id="stored-job-latest"></span><span id="stored-job-status"></span></summary>
+        <ul id="stored-jobs" class="stored-jobs" aria-live="polite"></ul>
+      </details>
+
+        <dialog id="stored-add-dialog" class="stored-dialog version-dialog" aria-labelledby="stored-add-heading">
+          <div class="section-head">
+            <h2 id="stored-add-heading">添加歌曲</h2>
+            <form method="dialog"><button class="secondary" type="submit" value="cancel">关闭</button></form>
+          </div>
           <div class="grid three">
-            <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80"></div>
+            <div><label class="label" for="stored-title">歌名</label><input id="stored-title" type="text" required maxlength="80" autofocus></div>
             <div><label class="label" for="stored-artist">原唱（可选）</label><input id="stored-artist" type="text" maxlength="80"></div>
             <div><label class="label" for="stored-source">网易云歌曲链接或 ID（可选）</label><input id="stored-source" type="text" maxlength="300" spellcheck="false"></div>
           </div>
@@ -433,26 +538,11 @@
                 <div><label class="label" for="stored-scope">上传音频类型</label><select id="stored-scope"><option value="full">整首</option><option value="clip">片段</option></select></div>
                 <div><label class="label" for="stored-file">成品 MP3（最大 10 MiB）</label><input id="stored-file" type="file" accept=".mp3,audio/mpeg" required></div>
               </div>
+              <p id="stored-import-status" class="help" role="status" hidden></p>
               <div class="inline-actions"><button id="stored-import" class="primary" type="submit" disabled>导入歌库</button></div>
             </form>
           </details>
-        </details>
-        <p id="stored-status" class="small-status stored-status" role="status" aria-live="polite"></p>
-        <section id="stored-generation" class="stored-generation" aria-labelledby="stored-job-heading" hidden>
-          <div class="section-head"><h3 id="stored-job-heading">生成任务</h3><span id="stored-job-count" class="small-status"></span></div>
-          <ul id="stored-jobs" class="stored-jobs" aria-live="polite"></ul>
-        </section>
-        <div class="toolbar stored-toolbar">
-          <div id="stored-filter" class="scope-filter" role="group" aria-label="按版本类型筛选">
-            <label><input type="radio" name="stored-filter" value="all" checked><span>全部</span></label>
-            <label><input type="radio" name="stored-filter" value="full"><span>整曲</span></label>
-            <label><input type="radio" name="stored-filter" value="clip"><span>片段</span></label>
-          </div>
-          <input id="stored-search" type="search" aria-label="按歌名、原唱、备注、版本或音色搜索" placeholder="搜索歌名、备注或版本">
-          <button id="stored-renumber" class="secondary" type="button" disabled>整理序号</button>
-        </div>
-        <p id="stored-results" class="small-status stored-results" role="status"></p>
-        <ul id="stored-list" class="stored-list" aria-label="已入库歌曲" tabindex="0"></ul>
+        </dialog>
         <dialog id="stored-renumber-dialog" class="stored-dialog" aria-labelledby="stored-renumber-title" aria-describedby="stored-renumber-message">
           <form method="dialog">
             <h3 id="stored-renumber-title">整理歌库序号</h3>
@@ -501,19 +591,7 @@
             </div>
           </form>
         </dialog>
-      </section>
-
-      <section class="panel preview-panel" id="library-preview">
-        <div class="section-head"><h2>歌库预览</h2></div>
-        <div class="grid preview-grid">
-          <div><label class="label" for="preview-song">歌曲</label><select id="preview-song" disabled><option>正在读取…</option></select></div>
-          <div><label class="label" for="preview-version">版本</label><select id="preview-version" disabled></select></div>
-          <div><button id="preview-play" class="primary" type="button" disabled>试听</button></div>
-        </div>
-        <p id="preview-status" class="help" role="status" aria-live="polite"></p>
-        <div id="preview-player-area" hidden><audio id="preview-player" controls></audio><a id="preview-download" download>下载 MP3</a></div>
-      </section>
-    </div>
+    </section>
     <template id="generation-fields-template">
       <div class="grid three generation-identity">
         <div><label class="label" for="name">版本名称（可选）</label><input id="name" type="text" maxlength="40" placeholder="如 原调带伴奏"></div>
@@ -565,7 +643,8 @@
         </div>
       </form>
     </dialog>
-  </main>
+    </main>
+  </div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

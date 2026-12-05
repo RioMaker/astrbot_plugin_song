@@ -2,6 +2,11 @@ const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
 const $ = (id) => document.getElementById(id);
 const settingsPanels = [...document.querySelectorAll("[data-settings-panel]")];
 const settingsLinks = [...$("settings-nav").querySelectorAll("a")];
+const settingsIntros = {
+  "settings-access": "管理群聊和私聊的点歌权限。",
+  "settings-generation": "歌库没有匹配曲目时，按这里保存的设置生成翻唱。",
+};
+const compactLibrary = window.matchMedia("(max-width: 1000px)");
 const GENDER = { female: "女声", male: "男声", other: "其他" };
 const NAME_RE = /^[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}$/;
 const EDITOR = [
@@ -44,6 +49,8 @@ let groupNames = null;
 let voices = [];
 let flowbeeVoices = [];
 let storedSongs = [];
+let visibleRecordings = new Map();
+let selectedRecording = "";
 let spontaneousLists = { whitelist: new Set(), blacklist: new Set() };
 let storedJobs = [];
 let storedJobLimit = 1;
@@ -65,6 +72,7 @@ let editingFlowbeeVoice = null;
 let addGenerationDraft = null;
 let versionDraft = null;
 let previewURL = null;
+let previewReference = "";
 let previewRequest = 0;
 let settingsPanel = settingsPanels[0];
 
@@ -84,12 +92,22 @@ function showWorkspace(route) {
   const changed = $("settings-workspace").hidden !== libraryOpen || nextPanel !== settingsPanel;
   settingsPanel = nextPanel;
   $("settings-workspace").hidden = libraryOpen;
+  $("settings-nav").hidden = libraryOpen;
+  if (!libraryOpen && !$("song-library").hidden) {
+    for (const dialog of $("song-library").querySelectorAll("dialog[open]")) dialog.close("cancel");
+    $("song-library").removeAttribute("data-detail-open");
+  }
   $("song-library").hidden = !libraryOpen;
 
   const settingsHash = `#${settingsPanel.id}`;
   $("nav-settings").href = settingsHash;
   $("nav-settings").setAttribute("aria-current", libraryOpen ? "false" : "page");
   $("nav-library").setAttribute("aria-current", libraryOpen ? "page" : "false");
+  $("settings-heading").textContent = settingsLinks.find((link) => link.hash === settingsHash).textContent;
+  const intro = settingsIntros[settingsPanel.id];
+  $("settings-intro").textContent = intro || "";
+  $("settings-intro").hidden = !intro;
+  $("access-status").hidden = settingsPanel.id !== "settings-access" || !state;
   for (const panel of settingsPanels) panel.hidden = panel !== settingsPanel;
   for (const link of settingsLinks) {
     link.setAttribute("aria-current", link.hash === settingsHash ? "location" : "false");
@@ -136,6 +154,8 @@ function updateSaveState() {
   $("save-state").textContent = stale
     ? "插件设置已在别处更新，请重新读取"
     : hasDraft ? "有未保存的修改" : "设置已同步";
+  $("save-state").classList.toggle("draft", !stale && hasDraft);
+  $("save-state").classList.toggle("stale", stale);
   $("reload-settings").textContent = hasDraft ? "放弃修改并重新读取" : "重新读取";
 }
 function markDirty() {
@@ -542,6 +562,7 @@ function renderProviderFields() {
   $("online-provider-field").hidden = !SHOW_REPLICATE;
   $("provider-help").hidden = !SHOW_REPLICATE;
   $("online-flowbee-voice-field").hidden = !useFlowBee;
+  $("online-flowbee-voice-help").hidden = !useFlowBee;
   $("replicate-fields").hidden = useFlowBee;
   $("model").disabled = useFlowBee;
   $("flowbee-library").hidden = !useFlowBee;
@@ -585,6 +606,8 @@ function renderUsage(usage = usageSnapshot) {
 function render(next) {
   state = next;
   const s = state.settings;
+  $("connection").textContent = "AstrBot 已连接";
+  $("connection").className = "connection ready";
   $("version").textContent = `v${state.version}`;
   $("token-env").textContent = state.token_env;
   $("enabled").checked = s.enabled;
@@ -773,7 +796,8 @@ function renderConnection() {
     ? s.flowbee_key_configured
     : s.key_configured && s.voices.some((v) => v.enabled);
   const canPlay = storedSongs.length || ((!s.library_only || hasAdmins) && onlineReady);
-  const badge = $("connection");
+  const badge = $("access-status");
+  badge.hidden = settingsPanel.id !== "settings-access";
   badge.className = "badge";
   if (s.enabled && s.open_library_to_all_groups) {
     badge.textContent = storedSongs.length ? "已向所有群开放歌库" : "已向所有群开放歌库 · 暂无歌曲";
@@ -979,10 +1003,12 @@ function setStoredBusy(value) {
 function updateStoredControls() {
   const disabled = storedBusy || !state;
   $("stored-import").disabled = disabled;
+  $("stored-add-trigger").disabled = disabled;
   $("stored-renumber").disabled = disabled || !catalogRevision;
+  $("stored-edit-remark").disabled = disabled;
+  $("stored-new-version").disabled = disabled;
   const atLimit = storedJobsAtLimit();
-  for (const action of $("stored-list").querySelectorAll("button")) {
-    if (action.hasAttribute("data-preview")) continue;
+  for (const action of $("stored-versions").querySelectorAll(".version-menu button")) {
     const provider = action.dataset.provider;
     action.disabled = disabled || isStoredJobRunning(action.dataset.jobReference)
       || Boolean(provider && (atLimit || !state.runtime.ffmpeg || !providerHasKey(provider)));
@@ -999,9 +1025,8 @@ function recordingTitle(song, title = song.title) {
   return song.artist ? `${title} — ${song.artist}` : title;
 }
 
-function formatAudioSize(bytes) {
-  const megabytes = bytes / 1_000_000;
-  return bytes > 0 && megabytes < 0.01 ? "< 0.01 MB" : `${megabytes.toFixed(2)} MB`;
+function formatAudioMegabytes(bytes) {
+  return bytes > 0 && bytes < 10_000 ? "< 0.01" : (bytes / 1_000_000).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
 }
 
 function storedRecordings() {
@@ -1112,7 +1137,7 @@ function renderSpontaneousSongs() {
 function versionDetails(song) {
   const voice = song.voice || (song.provider === "flowbee" ? "平台默认音色" : "");
   const details = [
-    `占用 ${formatAudioSize(song.size_bytes)}`,
+    `占用 ${formatAudioMegabytes(song.size_bytes)} MB`,
     song.online ? "在线点歌" : "", PROVIDER_NAMES[song.provider], voice,
   ];
   const params = song.parameters;
@@ -1129,49 +1154,111 @@ function versionDetails(song) {
   return details.filter(Boolean).join(" · ");
 }
 
-function storedVersionRow(song) {
+function storedVersionRow(song, preferred) {
   const entry = el("li", "stored-version");
-  const label = el("div");
+  entry.dataset.reference = song.reference;
   const reference = storedVersionNumber(song);
   const version = [song.version_name, STORED_SCOPE[song.scope]].filter(Boolean).join(" · ");
-  label.append(el("strong", "", version), el("code", "", reference));
-  if (song.is_default) label.append(el("span", "stored-default", "默认"));
-  label.append(el("small", "muted", versionDetails(song)));
-  const play = button("试听", () => {
-    $("library-preview").scrollIntoView({ block: "nearest" });
-    previewAudio(song);
-    $("preview-play").focus({ preventScroll: true });
-  });
-  play.dataset.preview = "";
-  play.setAttribute("aria-label", `试听《${song.title}》 ${reference}`);
+  const label = el("div", "stored-version-label");
+  const title = el("span", "stored-version-title");
+  title.append(el("strong", "", version));
+  if (preferred) title.append(el("span", "stored-default", song.is_default ? "默认" : "默认点播"));
+  label.append(title, el("small", "muted", [reference, versionDetails(song)].filter(Boolean).join(" · ")));
+  const play = button("", () => playStoredVersion(song), "play-control");
+  play.dataset.label = `《${song.title}》 ${reference}`;
+
+  const menu = el("details", "version-menu");
+  const summary = el("summary", "", "⋯");
+  summary.setAttribute("aria-label", `${reference} 版本操作`);
+  const actions = el("div", "version-actions");
+  const chooseAction = (action) => () => {
+    menu.open = false;
+    summary.focus({ preventScroll: true });
+    action();
+  };
   const defaultAction = song.is_default ? "取消默认" : "设为默认";
-  const chooseDefault = button(defaultAction, () => setDefaultVersion(song));
+  const chooseDefault = button(defaultAction, chooseAction(() => setDefaultVersion(song)));
   chooseDefault.setAttribute("aria-label", `${defaultAction}《${song.title}》 ${reference}`);
-  const actions = el("div", "stored-actions");
-  const edit = button("调整参数", () => openVersionDialog(song, true));
+  const edit = button("调整参数", chooseAction(() => openVersionDialog(song, true)));
   edit.setAttribute("aria-label", `调整参数《${song.title}》 ${reference}`);
-  const regenerate = button("重新生成", () => startStoredGeneration("library/regenerate", { reference: song.reference }));
+  const regenerate = button("重新生成", chooseAction(() => startStoredGeneration("library/regenerate", { reference: song.reference })));
   regenerate.dataset.provider = song.provider || "flowbee";
   regenerate.dataset.jobReference = song.reference;
   regenerate.setAttribute("aria-label", `重新生成《${song.title}》 ${reference}`);
-  actions.append(play, chooseDefault, edit, regenerate);
-  const remove = button("删除", () => confirmStoredDelete(song), "secondary danger");
+  const remove = button("删除", chooseAction(() => confirmStoredDelete(song)), "secondary danger");
   remove.dataset.jobReference = song.reference;
   remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
-  actions.append(remove);
-  entry.append(label, actions);
+  actions.append(chooseDefault, edit, regenerate, remove);
+  menu.append(summary, actions);
+  entry.append(play, label, menu);
   return entry;
+}
+
+function renderStoredDetail(selection) {
+  const list = $("stored-versions");
+  const focused = document.activeElement?.closest(".stored-version");
+  const focusedControl = document.activeElement?.matches("summary") ? "summary" : ".play-control";
+  $("stored-detail").hidden = !selection;
+  $("stored-detail-empty").hidden = Boolean(selection);
+  if (!selection) {
+    list.replaceChildren();
+    updateStoredControls();
+    return;
+  }
+  const { song, versions, count } = selection;
+  $("stored-title-display").textContent = song.title;
+  $("stored-artist-display").textContent = song.artist;
+  $("stored-artist-display").hidden = !song.artist;
+  $("stored-copy-command").textContent = `/点歌 #${song.number}`;
+  $("stored-source-display").textContent = `网易云 ${song.netease_id}`;
+  $("stored-source-display").hidden = !song.netease_id;
+  $("stored-detail-count").textContent = versions.length === count ? count : `${versions.length} / ${count}`;
+  const rows = versions.map((entry) => storedVersionRow(entry, entry.reference === song.reference));
+  list.replaceChildren(...rows);
+  updateStoredControls();
+  renderPreviewPlayback();
+  if (focused) {
+    const row = rows.find((entry) => entry.dataset.reference === focused.dataset.reference);
+    (row?.querySelector(focusedControl) || $("stored-title-display")).focus({ preventScroll: true });
+  }
+}
+
+function selectStoredRecording(recording, open = false) {
+  visibleRecordings.get(selectedRecording)?.row.removeAttribute("aria-current");
+  selectedRecording = recording;
+  const selection = visibleRecordings.get(recording);
+  selection?.row.setAttribute("aria-current", "true");
+  renderStoredDetail(selection);
+  if (open && compactLibrary.matches) {
+    $("song-library").setAttribute("data-detail-open", "");
+    $("stored-title-display").focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
+}
+
+function storedRecordingRow(song, count, recording) {
+  const row = button("", () => selectStoredRecording(recording, true), "stored-columns stored-track");
+  row.dataset.recording = recording;
+  const identity = el("span", "stored-track-title");
+  identity.append(el("strong", "", song.title));
+  if (song.artist) identity.append(el("small", "muted", song.artist));
+  const scope = el("span");
+  scope.append(el("span", `stored-scope ${song.scope || "unknown"}`, STORED_SCOPE[song.scope] || STORED_SCOPE.unknown));
+  row.append(el("code", "stored-number", `#${song.number}`), identity, el("span", "stored-versions-count", count), scope);
+  row.setAttribute("aria-label", `${recordingTitle(song)}，#${song.number}，${count} 个版本，默认点播 ${scope.textContent}`);
+  return row;
 }
 
 function renderStoredSongs() {
   const query = $("stored-search").value.trim().toLowerCase();
   const scope = $("stored-filter").querySelector("input:checked").value;
   const list = $("stored-list");
+  const focusedRecording = document.activeElement?.dataset.recording;
   const recordings = storedRecordings();
   const content = document.createDocumentFragment();
-  let shownRecordings = 0;
+  const results = new Map();
   let shownVersions = 0;
-  for (const versions of recordings.values()) {
+  for (const [recording, versions] of recordings) {
     const visibleVersions = scope === "all" ? versions : versions.filter((song) => song.scope === scope);
     if (!visibleVersions.length) continue;
     if (query && !visibleVersions.some((song) => [
@@ -1179,41 +1266,39 @@ function renderStoredSongs() {
       `#${song.number}`, storedVersionNumber(song), song.reference,
     ].join(" ").toLowerCase().includes(query))) continue;
     const seed = preferredVersion(versions);
-    const recording = el("li", "stored-recording");
-    const header = el("div", "stored-heading");
-    const identity = el("div");
-    identity.append(el("h4", "", recordingTitle(seed)), el("code", "", `/点歌 #${seed.number}`));
-    if (seed.netease_id) identity.append(el("span", "muted", ` · 网易云 ${seed.netease_id}`));
-    const actions = el("div", "stored-actions");
-    const remark = button("编辑备注", () => openStoredRemark(seed));
-    remark.setAttribute("aria-label", `编辑《${seed.title}》的备注`);
-    const add = button("生成新版本", () => openVersionDialog(seed));
-    add.setAttribute("aria-label", `为《${seed.title}》生成新版本`);
-    actions.append(remark, add);
-    header.append(identity, actions);
-    const listVersions = el("ul", "stored-versions");
-    listVersions.append(...visibleVersions.map(storedVersionRow));
-    recording.append(header, listVersions);
-    content.append(recording);
-    shownRecordings++;
+    const item = el("li", "stored-recording");
+    const row = storedRecordingRow(seed, versions.length, recording);
+    item.append(row);
+    content.append(item);
+    results.set(recording, { song: seed, versions: visibleVersions, count: versions.length, row });
     shownVersions += visibleVersions.length;
   }
-  if (!shownRecordings) {
-    content.append(el("li", "voice-empty", storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。"));
+  if (!results.size) {
+    const empty = storedSongs.length ? "没有匹配的歌曲。" : "歌库暂无歌曲。可添加歌曲或导入 MP3。";
+    const pending = catalogLoadFailed ? "无法读取歌库，请刷新页面。" : "正在读取歌库…";
+    content.append(el("li", "library-empty", catalogRevision ? empty : pending));
   }
+
+  if (!results.has(selectedRecording)) $("song-library").removeAttribute("data-detail-open");
   list.replaceChildren(content);
-  $("stored-results").textContent = scope !== "all" || query
-    ? `筛选结果 ${shownRecordings} 首 · ${shownVersions} 个版本`
-    : "";
+  visibleRecordings = results;
+  selectStoredRecording(results.has(selectedRecording) ? selectedRecording : results.keys().next().value || "");
+  if (focusedRecording) (results.get(focusedRecording)?.row || $("stored-search")).focus({ preventScroll: true });
+  $("stored-results").textContent = !catalogRevision ? "" : scope !== "all" || query
+    ? `筛选结果 ${results.size} 首 · ${shownVersions} 个版本`
+    : `共 ${recordings.size} 首曲目`;
   const totalBytes = storedSongs.reduce((total, song) => total + song.size_bytes, 0);
-  $("stored-count").textContent = `${recordings.size} 首 · ${storedSongs.length} 个版本 · 音频总占用 ${formatAudioSize(totalBytes)}`;
-  updateStoredControls();
+  $("stored-count").textContent = catalogRevision ? recordings.size : "—";
+  $("stored-version-count").textContent = catalogRevision ? storedSongs.length : "—";
+  $("stored-size").textContent = catalogRevision ? formatAudioMegabytes(totalBytes) : "—";
 }
 
 function renderCatalog() {
+  const playingSong = storedSongs.find((song) => song.reference === previewReference);
+  if (playingSong) renderPreviewSong(playingSong);
+  else if (previewReference) resetPreview();
   renderStoredSongs();
   renderSpontaneousSongs();
-  renderPreview();
   renderConnection();
 }
 
@@ -1246,6 +1331,43 @@ function storedAdded(song) {
   const detail = song.version_name ? ` · ${song.version_name}` : "";
   storedStatus(`《${song.title}》${detail} ${storedVersionNumber(song)} 已入库。`);
 }
+
+const addSongDialog = $("stored-add-dialog");
+$("stored-add-trigger").addEventListener("click", () => {
+  showImportStatus("");
+  addSongDialog.showModal();
+});
+$("stored-back").addEventListener("click", () => {
+  $("song-library").removeAttribute("data-detail-open");
+  (visibleRecordings.get(selectedRecording)?.row || $("stored-search")).focus();
+});
+$("stored-edit-remark").addEventListener("click", () => openStoredRemark(visibleRecordings.get(selectedRecording).song));
+$("stored-new-version").addEventListener("click", () => openVersionDialog(visibleRecordings.get(selectedRecording).song));
+$("stored-copy-command").addEventListener("click", async () => {
+  const source = $("stored-copy-command");
+  try {
+    await navigator.clipboard.writeText(source.textContent);
+    storedStatus("点歌命令已复制。");
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    storedStatus("点歌命令已选中，可手动复制。");
+  }
+});
+document.addEventListener("click", (event) => {
+  for (const menu of $("stored-versions").querySelectorAll(".version-menu[open]")) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+});
+$("stored-versions").addEventListener("keydown", (event) => {
+  const menu = event.target.closest(".version-menu[open]");
+  if (event.key !== "Escape" || !menu) return;
+  menu.open = false;
+  menu.querySelector("summary").focus();
+});
 
 function openStoredRemark(song) {
   if (storedBusy) return;
@@ -1365,27 +1487,37 @@ function updateStoredFilter() {
 $("stored-search").addEventListener("input", updateStoredFilter);
 $("stored-filter").addEventListener("change", updateStoredFilter);
 $("stored-file").addEventListener("change", () => {
+  showImportStatus("");
   const file = $("stored-file").files[0];
   if (file && !$("stored-title").value.trim()) {
     $("stored-title").value = file.name.replace(/\.mp3$/i, "").slice(0, 80);
   }
 });
+
+function showImportStatus(message, error = false) {
+  const status = $("stored-import-status");
+  status.textContent = message;
+  status.hidden = !message;
+  status.classList.toggle("error", error);
+  storedStatus(message, error);
+}
+
 $("stored-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const submit = $("stored-import");
   if (submit.disabled) return;
   const file = $("stored-file").files[0];
   if (!file || !/\.mp3$/i.test(file.name) || !file.size || file.size > 10 * 1024 * 1024) {
-    storedStatus("请选择不超过 10 MiB 的 MP3。", true);
+    showImportStatus("请选择不超过 10 MiB 的 MP3。", true);
     return;
   }
   const fields = storedFields();
   if (!fields) {
-    storedStatus("请填写歌名。", true);
+    showImportStatus("请填写歌名。", true);
     return;
   }
   setStoredBusy(true);
-  storedStatus("正在上传和校验 MP3…");
+  showImportStatus("正在上传和校验 MP3…");
   try {
     const result = await bridge.apiPost("library/import", {
       ...fields,
@@ -1396,9 +1528,10 @@ $("stored-form").addEventListener("submit", async (event) => {
     $("stored-form").reset();
     for (const id of ["stored-title", "stored-artist", "stored-source"]) $(id).value = "";
     addGenerationDraft = fillGenerationFields("add-");
+    addSongDialog.close();
     storedAdded(result.song);
   } catch (error) {
-    storedStatus(error.message || "导入失败。", true);
+    showImportStatus(error.message || "导入失败。", true);
   } finally {
     setStoredBusy(false);
   }
@@ -1407,9 +1540,19 @@ $("stored-form").addEventListener("submit", async (event) => {
 function renderStoredJobs() {
   const running = storedJobs.filter((job) => job.status === "running");
   const finished = storedJobs.filter((job) => job.status !== "running");
+  const jobs = [...running, ...finished];
+  const first = jobs[0];
+  const failures = finished.filter((job) => job.status === "failed").length;
   $("stored-generation").hidden = !storedJobs.length;
-  $("stored-job-count").textContent = `正在生成 ${running.length} / ${storedJobLimit} 首`;
-  $("stored-jobs").replaceChildren(...[...running, ...finished].map((job) => {
+  $("stored-job-count").textContent = `${running.length} / ${storedJobLimit}`;
+  $("stored-job-active").hidden = !running.length;
+  $("stored-job-latest").textContent = first ? [`《${first.title}》`, first.version_name].filter(Boolean).join(" · ") : "";
+  const summary = $("stored-job-status");
+  summary.classList.toggle("error", !running.length && failures > 0);
+  summary.textContent = running.length
+    ? `${running.length} 项正在生成`
+    : failures ? `${failures} 项失败` : `${finished.length} 项已完成`;
+  $("stored-jobs").replaceChildren(...jobs.map((job) => {
     const action = job.replacing ? "重新生成" : "生成";
     const details = [`《${job.title}》`, job.version_name, storedVersionNumber(job.song || job), job.provider];
     let status = `正在${action}…`;
@@ -1430,7 +1573,10 @@ async function startStoredGeneration(endpoint, fields, prefix = "") {
   try {
     const { job } = await bridge.apiPost(endpoint, fields);
     if (prefix === "version-" && dialog.open) dialog.close();
-    if (prefix === "add-") addGenerationDraft = fillGenerationFields(prefix);
+    if (prefix === "add-") {
+      addGenerationDraft = fillGenerationFields(prefix);
+      addSongDialog.close();
+    }
     storedJobs = [job, ...storedJobs.filter((entry) => entry.reference !== job.reference)];
     renderStoredJobs();
     storedStatus(prefix === "add-" ? "已提交生成任务。" : "");
@@ -1639,12 +1785,15 @@ $("version-form").addEventListener("submit", (event) => {
 });
 
 function previewStatus(message, error = false) {
-  $("preview-status").textContent = message;
-  $("preview-status").classList.toggle("error", error);
+  const status = $("preview-status");
+  status.textContent = message;
+  status.hidden = !message;
+  status.classList.toggle("error", error);
 }
 
 function resetPreview() {
   previewRequest++;
+  previewReference = "";
   if (previewURL) {
     const player = $("preview-player");
     player.pause();
@@ -1654,42 +1803,54 @@ function resetPreview() {
     previewURL = null;
   }
   $("preview-download").removeAttribute("href");
-  $("preview-player-area").hidden = true;
+  $("preview-download").hidden = true;
+  $("preview-volume-control").hidden = true;
+  $("preview-volume-control").open = false;
+  $("library-preview").hidden = true;
   previewStatus("");
+  renderPreviewPlayback();
+  renderPreviewTimeline();
 }
 
-function previewVersionLabel(song) {
-  return [storedVersionNumber(song), song.version_name || song.voice, STORED_SCOPE[song.scope], song.is_default ? "默认" : ""].filter(Boolean).join(" · ");
+function renderPreviewSong(song) {
+  $("preview-name").textContent = [song.title, storedVersionNumber(song), song.version_name].filter(Boolean).join(" · ");
+  $("preview-download").download = `${song.title}-${storedVersionNumber(song)}.mp3`;
 }
 
-function renderPreviewVersions(reference = $("preview-version").value) {
-  const select = $("preview-version");
-  const previous = select.value;
-  const versions = storedSongs.filter((song) => song.recording === $("preview-song").value)
-    .sort((a, b) => a.version_number - b.version_number);
-  const chosen = versions.find((song) => song.reference === reference)
-    || preferredVersion(versions);
-  select.replaceChildren(...versions.map((song) => new Option(previewVersionLabel(song), song.reference)));
-  select.value = chosen?.reference || "";
-  if (previous !== select.value) resetPreview();
-  $("preview-download").download = chosen ? `${chosen.title}-${storedVersionNumber(chosen)}.mp3` : "";
-  select.disabled = !chosen;
-  $("preview-play").disabled = !chosen;
+function renderPreviewPlayback() {
+  const player = $("preview-player");
+  const ready = Boolean(previewURL && !player.error);
+  const playing = ready && !player.paused && !player.ended;
+  const control = $("preview-play");
+  control.disabled = !ready;
+  control.classList.toggle("is-playing", playing);
+  control.setAttribute("aria-label", playing ? "暂停试听" : "播放试听");
+  $("preview-heading").textContent = playing ? "正在试听" : "试听";
+  for (const row of $("stored-versions").children) {
+    const active = row.dataset.reference === previewReference;
+    const button = row.querySelector(".play-control");
+    row.classList.toggle("is-current", active);
+    button.classList.toggle("is-playing", active && playing);
+    button.setAttribute("aria-label", `${active && playing ? "暂停" : "试听"}${button.dataset.label}`);
+  }
 }
 
-function renderPreview() {
-  const select = $("preview-song");
-  const previous = select.value;
-  const recordings = storedRecordings();
-  const options = [...recordings].map(([key, versions]) => {
-    const song = preferredVersion(versions);
-    const id = song.netease_id ? ` · 网易云 ${song.netease_id}` : "";
-    return new Option(`${recordingTitle(song)}${id}`, key);
-  });
-  select.replaceChildren(...(options.length ? options : [new Option("歌库暂无歌曲", "")]));
-  if (recordings.has(previous)) select.value = previous;
-  select.disabled = !options.length;
-  renderPreviewVersions();
+function previewTime(seconds) {
+  return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+}
+
+function renderPreviewTimeline() {
+  const player = $("preview-player");
+  const duration = previewURL && !player.error && Number.isFinite(player.duration) ? player.duration : 0;
+  const elapsed = duration ? Math.min(player.currentTime, duration) : 0;
+  const seek = $("preview-seek");
+  seek.disabled = !duration;
+  seek.max = duration;
+  seek.value = elapsed;
+  seek.style.setProperty("--progress", `${duration ? elapsed / duration * 100 : 0}%`);
+  $("preview-current").textContent = previewTime(elapsed);
+  $("preview-duration").textContent = previewTime(duration);
+  seek.setAttribute("aria-valuetext", `${previewTime(elapsed)} / ${previewTime(duration)}`);
 }
 
 function decodePreview(value) {
@@ -1701,10 +1862,11 @@ function decodePreview(value) {
 }
 
 async function previewAudio(song) {
-  if (!song) return;
-  $("preview-song").value = song.recording;
-  renderPreviewVersions(song.reference);
   resetPreview();
+  previewReference = song.reference;
+  renderPreviewSong(song);
+  $("library-preview").hidden = false;
+  renderPreviewPlayback();
   const request = previewRequest;
   previewStatus("正在读取歌库音频…");
   try {
@@ -1717,24 +1879,65 @@ async function previewAudio(song) {
     previewURL = URL.createObjectURL(new Blob([decodePreview(result.audio_base64)], { type: "audio/mpeg" }));
     player.src = previewURL;
     $("preview-download").href = previewURL;
-    $("preview-player-area").hidden = false;
-    previewStatus(versionDetails(song));
-    player.play().catch(() => {});
+    $("preview-download").hidden = false;
+    $("preview-volume-control").hidden = false;
+    previewStatus("");
+    renderPreviewPlayback();
+    togglePreviewPlayback();
   } catch (error) {
     if (request === previewRequest) previewStatus(error.message || "无法试听该版本。", true);
   }
 }
 
-$("preview-song").addEventListener("change", () => renderPreviewVersions(""));
-$("preview-version").addEventListener("change", resetPreview);
-$("preview-play").addEventListener("click", () => {
-  previewAudio(storedSongs.find((song) => song.reference === $("preview-version").value));
+function togglePreviewPlayback() {
+  const player = $("preview-player");
+  if (!player.paused && !player.ended) {
+    player.pause();
+    return;
+  }
+  const request = previewRequest;
+  player.play().then(() => {
+    if (request === previewRequest) previewStatus("");
+  }).catch((error) => {
+    if (request !== previewRequest || error.name === "AbortError") return;
+    if (error.name === "NotAllowedError") previewStatus("点击播放按钮试听。");
+    else previewStatus("该版本的音频无法播放。", true);
+  });
+}
+
+function playStoredVersion(song) {
+  const player = $("preview-player");
+  if (song.reference === previewReference && previewURL && !player.error) {
+    togglePreviewPlayback();
+  } else {
+    previewAudio(song);
+  }
+  $("library-preview").scrollIntoView({ block: "nearest" });
+}
+
+const previewPlayer = $("preview-player");
+$("preview-play").addEventListener("click", togglePreviewPlayback);
+$("preview-seek").addEventListener("input", () => {
+  if (!$("preview-seek").disabled) {
+    previewPlayer.currentTime = $("preview-seek").valueAsNumber;
+    renderPreviewTimeline();
+  }
 });
-$("preview-player").addEventListener("play", () => {
-  document.querySelectorAll("audio").forEach((audio) => { if (audio.id !== "preview-player") audio.pause(); });
+$("preview-volume").addEventListener("input", () => {
+  const volume = $("preview-volume").valueAsNumber;
+  previewPlayer.volume = volume;
+  previewPlayer.muted = volume === 0;
 });
-$("preview-player").addEventListener("error", () => {
-  if (previewURL) previewStatus("该版本的音频无法播放。", true);
+for (const event of ["play", "pause", "ended"]) previewPlayer.addEventListener(event, renderPreviewPlayback);
+for (const event of ["loadedmetadata", "durationchange", "timeupdate"]) previewPlayer.addEventListener(event, renderPreviewTimeline);
+previewPlayer.addEventListener("play", () => {
+  for (const audio of document.querySelectorAll("audio")) if (audio !== previewPlayer) audio.pause();
+});
+previewPlayer.addEventListener("error", () => {
+  if (!previewURL || !previewPlayer.error) return;
+  renderPreviewPlayback();
+  renderPreviewTimeline();
+  previewStatus("该版本的音频无法播放。", true);
 });
 window.addEventListener("beforeunload", () => { if (previewURL) URL.revokeObjectURL(previewURL); });
 
@@ -1746,10 +1949,11 @@ async function loadStoredSongs() {
 }
 
 function applyStoredCatalog(catalog) {
-  const selection = $("preview-version").value;
-  const replaced = catalog.jobs.find((job) => job.reference === selection && job.replacing && job.status === "succeeded");
+  const replaced = catalog.jobs.find((job) => job.reference === previewReference && job.replacing && job.status === "succeeded");
   if (replaced && !storedJobs.some((job) => job.id === replaced.id && job.status === "succeeded")) resetPreview();
   catalogRevision = catalog.revision;
+  if (catalogLoadFailed) storedStatus("");
+  catalogLoadFailed = false;
   storedSongs = catalog.songs;
   storedJobs = catalog.jobs;
   storedJobLimit = catalog.job_limit;
@@ -1773,15 +1977,14 @@ async function initialize() {
     await loadStoredSongs();
   } catch (error) {
     catalogLoadFailed = true;
+    renderStoredSongs();
     renderSpontaneousSongs();
-    $("stored-count").textContent = "读取失败";
-    $("preview-song").replaceChildren(new Option("读取失败", ""));
     storedStatus(error.message || "无法读取歌库，请刷新页面。", true);
   }
 }
 initialize().catch((error) => {
   $("connection").textContent = "连接未完成";
-  $("connection").className = "badge error";
+  $("connection").className = "connection error";
   $("warnings").textContent = error.message || "无法读取配置，请刷新页面。";
   $("warnings").hidden = false;
 });
