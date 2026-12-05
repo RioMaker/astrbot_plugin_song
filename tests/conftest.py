@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from unittest.mock import AsyncMock
 
 import pytest
+from starlette.responses import StreamingResponse
 
 TOKEN = "r8_test-not-a-real-token"
 LONG_FLOWBEE_VOICE = "misaki-suzuhara-angelic-layer-500epochs-japanese"
@@ -192,6 +193,9 @@ def plugin(tmp_path, monkeypatch):
         request=req,
         PluginUploadFile=PluginUploadFile,
         json_response=lambda data: data,
+        stream_response=lambda content, *, content_type, headers: StreamingResponse(
+            content, media_type=content_type, headers=headers
+        ),
         error_response=lambda message, status_code=400: {
             "error": message,
             "status": status_code,

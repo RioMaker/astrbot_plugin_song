@@ -61,6 +61,7 @@ let catalogLoadFailed = false;
 let usageSnapshot = null;
 let busy = false;
 let storedBusy = false;
+let exportPending = false;
 let dirty = false;
 let stale = false;
 let refreshPending = false;
@@ -1011,6 +1012,7 @@ function updateStoredControls() {
   const disabled = storedBusy || !state;
   $("stored-import").disabled = disabled;
   $("stored-add-trigger").disabled = disabled;
+  $("stored-export").disabled = disabled || exportPending || !storedSongs.length;
   $("stored-renumber").disabled = disabled || !catalogRevision;
   $("stored-preload-trigger").disabled = disabled || Boolean(preloadBatch) || !storedSongs.length;
   $("stored-preload-track").disabled = disabled || Boolean(preloadBatch);
@@ -1482,6 +1484,21 @@ async function setDefaultVersion(song) {
     setStoredBusy(false);
   }
 }
+
+$("stored-export").addEventListener("click", async () => {
+  exportPending = true;
+  updateStoredControls();
+  storedStatus("正在打包并下载全库音频…");
+  try {
+    await bridge.download("library/export");
+    storedStatus("已发起歌库 ZIP 下载。");
+  } catch (error) {
+    storedStatus(error.message || "歌库 ZIP 下载失败。", true);
+  } finally {
+    exportPending = false;
+    updateStoredControls();
+  }
+});
 
 const renumberDialog = $("stored-renumber-dialog");
 $("stored-renumber").addEventListener("click", () => {

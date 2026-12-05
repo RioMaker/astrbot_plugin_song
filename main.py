@@ -17,11 +17,25 @@ import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
-from astrbot.api.web import PluginUploadFile, error_response, json_response, request
+from astrbot.api.web import (
+    PluginUploadFile,
+    error_response,
+    json_response,
+    request,
+    stream_response,
+)
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from starlette.responses import Response
 
-from . import flowbee, library, library_image, media, netease, spontaneous
+from . import (
+    flowbee,
+    library,
+    library_export,
+    library_image,
+    media,
+    netease,
+    spontaneous,
+)
 from .netease import MusicError
 from .pitch import PitchError, PitchModelBusy
 from .replicate_api import ReplicateError
@@ -147,6 +161,7 @@ class SongPlugin(Star):
         self._library_pending = {}
         self._catalog_revision = uuid.uuid4().hex
         self._library_lock = asyncio.Lock()
+        self._library_export_lock = asyncio.Lock()
         self._title_lookup_lock = asyncio.Lock()
         self._title_lookup_retry_at = 0
         self._config_lock = asyncio.Lock()
@@ -160,6 +175,7 @@ class SongPlugin(Star):
             ("voices/upload", self.page_voice_upload, "POST"),
             ("voices/upload/<model_id>", self.page_voice_upload, "POST"),
             ("library/list", self.page_library_list, "GET"),
+            ("library/export", self.page_library_export, "GET"),
             ("library/import", self.page_library_import, "POST"),
             ("library/generate", self.page_library_generate, "POST"),
             ("library/regenerate", self.page_library_regenerate, "POST"),
@@ -1205,6 +1221,40 @@ class SongPlugin(Star):
         async with self._library_lock:
             revision = self._catalog_revision
             return self._library_catalog(await self.library.songs(), revision)
+
+    async def page_library_export(self):
+        if self._library_export_lock.locked():
+            raise SettingsError("歌库正在打包，请稍后再试。", 409)
+        async with self._library_export_lock, self._library_lock:
+            songs = await self.library.songs()
+            if not songs:
+                raise SettingsError("歌库暂无已入库的歌曲可下载。", 404)
+            build = asyncio.create_task(
+                asyncio.to_thread(library_export.build_archive, self.library, songs)
+            )
+            try:
+                archive, filename, size_bytes = await asyncio.shield(build)
+            except asyncio.CancelledError:
+                # Keep the library lock until the worker has finished reading the audio.
+                with suppress(Exception):
+                    abandoned, _, _ = await build
+                    abandoned.close()
+                raise
+            except OSError as exc:
+                logger.warning("[点歌] 打包歌库失败：%s", type(exc).__name__)
+                raise SettingsError(
+                    "无法打包歌库，请检查磁盘空间和音频文件。", 500
+                ) from exc
+
+        return stream_response(
+            library_export.archive_chunks(archive),
+            content_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(size_bytes),
+                "Cache-Control": "no-store",
+            },
+        )
 
     def _library_catalog(self, songs, revision):
         return {

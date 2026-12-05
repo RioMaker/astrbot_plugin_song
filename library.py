@@ -862,6 +862,10 @@ class SongLibrary:
             raise SettingsError("歌库曲目不存在。", 404)
         return target
 
+    def open_audio(self, song):
+        self._existing_directory(song)
+        return song.path.open("rb")
+
     def audio_source(self, reference):
         if not isinstance(reference, str) or not reference.startswith("#"):
             raise SettingsError("歌库曲目不存在。", 404)
