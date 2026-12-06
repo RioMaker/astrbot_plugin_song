@@ -22,6 +22,7 @@ JOBS_URL = "https://flowbee.top/sing/v1/jobs"
 CHAT_URL = "https://flowbee.top/v1/chat/completions"
 POLL_SECONDS = 3
 MAX_SONG_SECONDS = 600
+_FULL_SONG_TITLE_ALIASES = {"尼禄的圣诞歌": "Padoru Padoru"}
 # The direct gateway uses job_ IDs and FlowBee's relay exposes task_ IDs.
 _JOB_ID = re.compile(r"(?:job|task)_[a-zA-Z0-9_-]{1,124}")
 _REQUEST_ID = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
@@ -180,7 +181,9 @@ async def search(session, token, query, limit=5):
 
 async def _full_source(session, token, song):
     exact_id = song.netease_id
+    title = song.title
     if exact_id:
+        url = f"https://music.163.com/song?id={exact_id}"
         try:
             direct, total, trial = await asyncio.wait_for(
                 netease.track(session, exact_id), 10
@@ -189,20 +192,39 @@ async def _full_source(session, token, song):
             pass
         else:
             if direct and trial is None and math.isfinite(total) and total > 0:
-                return f"https://music.163.com/song?id={exact_id}", total
+                return url, total
+        recording = await netease.detail(session, exact_id)
+        if recording and recording.duration > 0:
+            return url, recording.duration
+    else:
+        title = _FULL_SONG_TITLE_ALIASES.get(title, title)
 
-    query = " ".join(filter(None, (song.title, song.artist)))
-    for candidate in await search(session, token, query):
+    query = " ".join(filter(None, (title, song.artist)))
+    candidates = await search(session, token, query)
+    recordings = None
+    for candidate in candidates:
         if exact_id and candidate["id"] != exact_id:
             continue
         seconds = candidate.get("duration_seconds")
-        if type(seconds) in (int, float) and 0 < seconds < float("inf"):
+        if type(seconds) in (int, float) and 0 < seconds < math.inf:
             return candidate["url"], seconds
+        if exact_id:
+            continue  # Its detail was already checked above.
+        if recordings is None:
+            recordings = await netease.details(
+                session, [item["id"] for item in candidates]
+            )
+        recording = recordings.get(candidate["id"])
+        if recording and recording.duration > 0:
+            return candidate["url"], recording.duration
     raise FlowBeeError("无法确认这首歌的原曲时长，请核对歌名、原唱或网易云链接。")
 
 
 async def build_full_payload(session, token, song, settings, mix=None):
     url, seconds = await _full_source(session, token, song)
+    await generation_step(
+        f"网易云 {netease.song_id_from_url(url)} 的原曲时长为 {seconds:g} 秒。"
+    )
     if seconds > MAX_SONG_SECONDS:
         raise FlowBeeError(
             "该原曲超过 FlowBee 的 10 分钟上限，请改为生成片段或上传完整 MP3。"

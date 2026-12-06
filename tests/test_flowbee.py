@@ -264,3 +264,98 @@ async def test_full_song_prefers_the_supplied_netease_id(monkeypatch):
     assert seconds == 242.5
     assert payload["url"] == "https://music.163.com/song?id=123"
     assert payload["duration"] == 243 and payload["start"] == 0
+
+
+@pytest.mark.parametrize(
+    "playback", [("", 0, None), ("preview", 30, 30), ("full", 0, None)]
+)
+async def test_full_song_uses_exact_recording_details_if_playback_has_no_full_length(
+    monkeypatch, playback
+):
+    recording = netease.Song("123", "原曲名", "", 138)
+    detail = AsyncMock(return_value=recording)
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(netease, "track", AsyncMock(return_value=playback))
+    monkeypatch.setattr(netease, "detail", detail)
+    monkeypatch.setattr(flowbee, "search", search)
+    song = flowbee.SongQuery("歌库里的自定义歌名", "", netease_id="123")
+
+    payload, seconds = await flowbee.build_full_payload(
+        None, "fake-key", song, Settings()
+    )
+
+    detail.assert_awaited_once_with(None, "123")
+    search.assert_not_awaited()
+    assert payload["url"] == recording.url
+    assert (payload["start"], payload["duration"], seconds) == (0, 139, 138)
+
+
+async def test_full_song_resolves_nero_alias_and_fills_in_missing_duration(monkeypatch):
+    recording = netease.Song("1911478715", "Padoru Padoru (Remix)", "Mr. Stefan I", 138)
+
+    async def search(session, token, query):
+        if query != "Padoru Padoru":
+            return []
+        return [
+            {"id": recording.id, "url": recording.url, "duration_seconds": None},
+            {
+                "id": "456",
+                "url": "https://music.163.com/song?id=456",
+                "duration_seconds": 110,
+            },
+        ]
+
+    details = AsyncMock(return_value={recording.id: recording})
+    submit = AsyncMock(return_value={"title": recording.title})
+    monkeypatch.setattr(flowbee, "search", search)
+    monkeypatch.setattr(netease, "details", details)
+    monkeypatch.setattr(flowbee, "_wait_for_result", submit)
+    monkeypatch.setattr(flowbee, "_download", AsyncMock(return_value=b"MP3"))
+
+    result = await flowbee.generate(
+        None,
+        "fake-key",
+        flowbee.SongQuery("尼禄的圣诞歌", ""),
+        Settings(full_song=True),
+    )
+
+    details.assert_awaited_once()
+    assert recording.id in details.await_args.args[1]
+    submit.assert_awaited_once()
+    payload = submit.await_args.args[-1]
+    assert payload["url"] == recording.url and "song" not in payload
+    assert (payload["start"], payload["duration"], result.expected_seconds) == (
+        0,
+        139,
+        138,
+    )
+
+
+async def test_full_song_keeps_exact_id_when_no_duration_is_available(monkeypatch):
+    monkeypatch.setattr(netease, "track", AsyncMock(return_value=("", 0, None)))
+    monkeypatch.setattr(netease, "detail", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        flowbee,
+        "search",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": "456",
+                    "url": "https://music.163.com/song?id=456",
+                    "duration_seconds": 110,
+                }
+            ]
+        ),
+    )
+    submit = AsyncMock()
+    monkeypatch.setattr(flowbee, "_wait_for_result", submit)
+
+    with pytest.raises(flowbee.FlowBeeError, match="无法确认这首歌的原曲时长"):
+        await flowbee.generate(
+            None,
+            "fake-key",
+            flowbee.SongQuery("同名歌曲", "", netease_id="123"),
+            Settings(full_song=True),
+        )
+
+    submit.assert_not_awaited()
