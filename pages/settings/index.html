@@ -274,7 +274,7 @@
                   <div><label class="label" for="clip-total">全局</label><input id="clip-total" type="number" required min="-1" max="100000" step="1"></div>
                 </div>
               </div>
-              <p class="help">按最近 24 小时分别计数。0 表示不限，片段填 -1 沿用对应的整首上限数值。管理员免计额度，生成失败会释放已预留的次数。</p>
+              <p class="help">整首额度每天北京时间 00:00 刷新。片段额度按最近 24 小时计数。0 表示不限，片段填 -1 沿用对应的整首上限数值。管理员免计额度，生成失败会释放已预留的次数。</p>
               <div class="grid three">
                 <div><label class="label" for="cooldown">每人间隔（秒）</label><input id="cooldown" type="number" required min="0" max="86400" step="1"></div>
                 <div><label class="label" for="concurrent">同时生成</label><input id="concurrent" type="number" required min="1" max="5" step="1"></div>

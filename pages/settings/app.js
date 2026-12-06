@@ -879,7 +879,7 @@ function credentialStatus(source) {
 function renderUsage(usage = usageSnapshot) {
   if (!usage) return;
   usageSnapshot = usage;
-  $("usage").textContent = `近 24 小时 · 整首 ${usage.full_24h} 首 · 片段 ${usage.clip_24h} 次`;
+  $("usage").textContent = `整首今日 ${usage.full_today} 首 · 片段近 24 小时 ${usage.clip_24h} 次`;
   if (!$("usage-details").open) return;
   const period = $("usage-period").value;
   for (const scope of ["groups", "users"]) {

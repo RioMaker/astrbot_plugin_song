@@ -1,15 +1,24 @@
-"""Independent 24-hour limits and persistent successful-generation counts."""
+"""Generation quotas and persistent successful-generation counts."""
 
 import asyncio
 import json
 import logging
 import time
-from bisect import bisect_right, insort
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from math import floor
 from pathlib import Path
+
+from .spontaneous import BEIJING_TIME
 
 WINDOW_SECONDS = 86400
 _logger = logging.getLogger(__name__)
+
+
+def _beijing_day_start(stamp):
+    local = datetime.fromtimestamp(floor(stamp), BEIJING_TIME)
+    return local.replace(hour=0, minute=0, second=0).timestamp()
 
 
 @dataclass
@@ -34,6 +43,10 @@ class UsageCount:
 
     def prune(self, cutoff):
         del self.recent[: bisect_right(self.recent, cutoff)]
+
+    def count_since(self, cutoff, *, inclusive=True):
+        first = bisect_left if inclusive else bisect_right
+        return len(self.recent) - first(self.recent, cutoff)
 
     def add(self, stamp):
         insort(self.recent, stamp)
@@ -122,11 +135,12 @@ class UsageLog:
         tier = self.full if full_song else self.clip
         user_count = tier.users.get(user)
         group_count = tier.groups.get(group) if group else None
-        cutoff = now - WINDOW_SECONDS
+        cutoff = _beijing_day_start(now) if full_song else now - WINDOW_SECONDS
         pending = [
             ticket
             for ticket in self.pending
-            if ticket.full_song == full_song and ticket.stamp > cutoff
+            if ticket.full_song == full_song
+            and (ticket.stamp >= cutoff if full_song else ticket.stamp > cutoff)
         ]
         scopes = (
             ("你", user_count, sum(ticket.user == user for ticket in pending)),
@@ -138,9 +152,8 @@ class UsageLog:
         ):
             if not limit or (scope == "本群" and not group):
                 continue
-            if bucket:
-                bucket.prune(cutoff)
-            if reserved + (len(bucket.recent) if bucket else 0) >= limit:
+            used = bucket.count_since(cutoff, inclusive=full_song) if bucket else 0
+            if reserved + used >= limit:
                 template = (
                     settings.sing_full_limit_reply
                     if full_song
@@ -216,13 +229,15 @@ class UsageLog:
 
     async def summary(self):
         async with self.lock:
-            cutoff = self.clock() - WINDOW_SECONDS
+            now = self.clock()
+            cutoff = now - WINDOW_SECONDS
             self.full.prune(cutoff)
             self.clip.prune(cutoff)
             total = self._row(self.full.total, self.clip.total)
             users = self._ranking(self.full.users, self.clip.users)
             return {
                 **total,
+                "full_today": self.full.total.count_since(_beijing_day_start(now)),
                 "total_24h": total["full_24h"] + total["clip_24h"],
                 "active_users": sum(
                     bool(row["full_24h"] or row["clip_24h"]) for row in users

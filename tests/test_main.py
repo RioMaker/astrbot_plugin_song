@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -2531,7 +2531,8 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
         sing_clip_limit_reply="{scope}的片段额度是 {limit} 次，已用完。",
     )
     instance = plugin.instance
-    now = 1_000_000
+    midnight = datetime(2026, 12, 6, 16, tzinfo=timezone.utc).timestamp()
+    now = midnight - 1
     instance.usage.clock = lambda: now
     calls = []
     source_ids = {"稻香": "11", "晴天": "22", "七里香": "33"}
@@ -2587,7 +2588,9 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
     ]
     assert [row["id"] for row in counts["users"]] == ["42"]
 
-    now += 86400
+    now = midnight
+    refreshed = (await plugin.route("state")())["usage"]
+    assert refreshed["full_today"] == 0 and refreshed["full_24h"] == 1
     numbered = Event(f"/点歌 {clip.command_reference}")
     assert "片段" in (await collect(instance.command_sing(numbered)))[0]
     await drain(instance)
@@ -2613,6 +2616,7 @@ async def test_online_quota_fallback_replays_and_upgrades_the_saved_clip(
     await drain(instance)
     assert len(calls) == 4
     updated = (await plugin.route("state")())["usage"]
+    assert updated["full_today"] == 1 and updated["full_24h"] == 2
     assert updated["full_total"] == 2 and updated["clip_total"] == 1
 
 

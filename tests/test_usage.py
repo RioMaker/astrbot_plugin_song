@@ -1,9 +1,12 @@
 import asyncio
 import json
+from datetime import datetime, timezone
 
 import pytest
 from astrbot_plugin_song.settings import Settings
 from astrbot_plugin_song.usage import UsageLog
+
+BEIJING_MIDNIGHT = datetime(2026, 12, 6, 16, tzinfo=timezone.utc).timestamp()
 
 
 class Clock:
@@ -71,7 +74,10 @@ async def test_zero_means_unlimited(tmp_path):
     ],
 )
 async def test_two_tiers_reserve_each_scope_separately(tmp_path, caps, requests, scope):
-    log = UsageLog(tmp_path / "usage.json", Clock())
+    path = tmp_path / "usage.json"
+    clock = Clock()
+    clock.now = BEIJING_MIDNIGHT - 1
+    log = UsageLog(path, clock)
     user, group, total = caps
     settings = Settings(
         full_song=True,
@@ -97,7 +103,44 @@ async def test_two_tiers_reserve_each_scope_separately(tmp_path, caps, requests,
     await log.commit(clip_ticket)
     usage = await log.summary()
     assert usage["full_24h"] == 0 and usage["clip_24h"] == 1
-    assert (await log.reserve(settings, *other))[1].full_song
+    _, ticket = await log.reserve(settings, *other)
+    assert ticket.full_song
+    await log.commit(ticket)
+
+    log = UsageLog(path, clock)
+    assert (await log.reserve(settings, *other))[1] is None
+    clock.now = BEIJING_MIDNIGHT
+    notice, ticket = await log.reserve(settings, *other)
+    assert not notice and ticket.full_song
+    assert (await log.reserve(settings, *other))[1] is None
+    await log.commit(ticket)
+    assert (await log.reserve(settings, *other))[1] is None
+    usage = await log.summary()
+    assert usage["full_today"] == 1
+    assert usage["full_24h"] == usage["full_total"] == 2
+    assert usage["clip_24h"] == usage["clip_total"] == 1
+
+
+async def test_full_generation_across_midnight_counts_on_its_request_day(tmp_path):
+    clock = Clock()
+    clock.now = BEIJING_MIDNIGHT - 1
+    log = UsageLog(tmp_path / "usage.json", clock)
+    settings = Settings(full_song=True, cooldown_seconds=2, per_user_daily=1)
+    _, yesterday = await log.reserve(settings, "u", "g", allow_clip=False)
+
+    clock.now = BEIJING_MIDNIGHT
+    notice, ticket = await log.reserve(settings, "u", "g", allow_clip=False)
+    assert "秒后" in notice and ticket is None
+    clock.now += 1
+    notice, today = await log.reserve(settings, "u", "g", allow_clip=False)
+    assert not notice and today.full_song
+
+    await log.commit(yesterday)
+    usage = await log.summary()
+    assert usage["full_today"] == 0 and usage["full_total"] == 1
+    await log.commit(today)
+    usage = await log.summary()
+    assert usage["full_today"] == 1 and usage["full_total"] == 2
 
 
 async def test_old_usage_is_migrated_and_rankings_keep_totals_after_24h(tmp_path):
