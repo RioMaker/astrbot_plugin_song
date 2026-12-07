@@ -22,6 +22,7 @@
       <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
         <a href="#settings-access" aria-current="location">访问控制</a>
         <a href="#settings-spontaneous">随心唱</a>
+        <a href="#settings-holiday">节日歌曲</a>
         <a href="#settings-generation">在线生成</a>
         <a href="#settings-pitch-model">音高分析模型</a>
         <a href="#settings-usage">额度与用量</a>
@@ -152,6 +153,70 @@
               <ul id="spontaneous-song-list" class="group-list spontaneous-song-list" aria-label="随心唱曲目" tabindex="0" data-nodirty>
                 <li class="muted">正在读取歌库…</li>
               </ul>
+            </section>
+          </div>
+
+          <div id="settings-holiday" class="settings-group" data-settings-panel hidden>
+            <section class="panel">
+              <label class="setting-switch">
+                <span><strong>启用节日歌曲</strong><small id="holiday-enabled-help">访问控制中的总开关开启时，按计划把歌库歌曲作为语音发到 QQ 群。</small></span>
+                <input id="holiday-enabled" type="checkbox" role="switch" aria-describedby="holiday-enabled-help">
+              </label>
+            </section>
+            <section class="panel" aria-labelledby="holiday-groups-heading">
+              <div class="section-head"><h2 id="holiday-groups-heading">接收群聊</h2></div>
+              <div class="grid two">
+                <div>
+                  <label class="label" for="holiday-group-mode">名单模式</label>
+                  <select id="holiday-group-mode" aria-describedby="holiday-group-help">
+                    <option value="blacklist">黑名单</option>
+                    <option value="whitelist">白名单</option>
+                  </select>
+                  <p id="holiday-group-help" class="help"></p>
+                </div>
+                <div id="holiday-blacklist-field">
+                  <label class="label" for="holiday-blacklist">群黑名单</label>
+                  <textarea id="holiday-blacklist" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
+                </div>
+                <div id="holiday-whitelist-field" hidden>
+                  <label class="label" for="holiday-whitelist">群白名单</label>
+                  <textarea id="holiday-whitelist" rows="3" spellcheck="false" placeholder="每行一个群号"></textarea>
+                </div>
+              </div>
+            </section>
+            <section class="panel" aria-labelledby="holiday-plans-heading">
+              <div class="section-head">
+                <h2 id="holiday-plans-heading">发送计划</h2>
+                <button id="holiday-add" class="secondary" type="button" aria-controls="holiday-editor" aria-expanded="false">添加计划</button>
+              </div>
+              <p class="help">按北京时间触发。机器人离线错过发送时间时跳过该次计划。</p>
+              <ul id="holiday-plans" class="group-list holiday-plan-list" aria-label="节日歌曲发送计划" tabindex="0"></ul>
+              <fieldset id="holiday-editor" class="editor" aria-label="编辑发送计划" data-nodirty hidden disabled>
+                <div class="grid two">
+                  <div>
+                    <label class="label" for="holiday-date">日期</label>
+                    <input id="holiday-date" type="text" required maxlength="10" pattern="(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}" placeholder="12-24 或 2026-12-24" aria-describedby="holiday-date-help" autocomplete="off">
+                    <p id="holiday-date-help" class="help">填写月-日可每年重复，填写年-月-日只发送一次。</p>
+                  </div>
+                  <div>
+                    <label class="label" for="holiday-time">发送时间</label>
+                    <input id="holiday-time" type="time" required>
+                  </div>
+                  <div>
+                    <label class="label" for="holiday-song-search">搜索歌库</label>
+                    <input id="holiday-song-search" type="search" placeholder="歌名、原唱或编号" autocomplete="off">
+                  </div>
+                  <div>
+                    <label class="label" for="holiday-song">歌曲版本</label>
+                    <select id="holiday-song" required></select>
+                  </div>
+                </div>
+                <p id="holiday-editor-status" class="help error" role="status" hidden>请先确定或取消当前发送计划的编辑。</p>
+                <div class="inline-actions end">
+                  <button id="holiday-cancel" class="quiet" type="button">取消</button>
+                  <button id="holiday-apply" class="secondary" type="button">确定</button>
+                </div>
+              </fieldset>
             </section>
           </div>
 

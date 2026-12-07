@@ -112,34 +112,42 @@ def _gain(value):
         return None
 
 
-def _record_chain(path):
+def _audio_record(path):
     path = str(path)
-    return MessageChain([Comp.Record(file=path, url=path)])
+    return Comp.Record(file=path, url=path)
 
 
-async def _onebot_group_names(client, bot_id, allowed_ids):
+def _record_chain(path):
+    return MessageChain([_audio_record(path)])
+
+
+async def _onebot_groups(client, bot_id):
     params = {"self_id": bot_id} if bot_id is not None else {}
     try:
         rows = await asyncio.wait_for(
             client.call_action("get_group_list", **params), timeout=GROUP_LIST_TIMEOUT
         )
     except Exception as exc:
-        logger.debug("[点歌] 无法读取 QQ 群名：%s", type(exc).__name__)
+        logger.debug("[点歌] 无法读取 QQ 群列表：%s", type(exc).__name__)
         return {}
     if isinstance(rows, dict) and rows.get("status", "ok") == "ok":
         rows = rows.get("data")
     if not isinstance(rows, list):
         return {}
 
-    names = {}
+    groups = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
-        group_id = str(row.get("group_id")).strip()
+        group_id = str(row.get("group_id")).strip().lstrip("0")
+        if not re.fullmatch(r"[0-9]{1,30}", group_id):
+            continue
         name = row.get("group_name")
-        if group_id in allowed_ids and isinstance(name, str) and name.strip():
-            names[group_id] = name.strip()
-    return names
+        if isinstance(name, str) and name.strip():
+            groups[group_id] = name.strip()
+        else:
+            groups.setdefault(group_id, "")
+    return groups
 
 
 def _event_field(value, key):
@@ -195,6 +203,7 @@ class SongPlugin(Star):
         self._spontaneous_log = data_dir / "spontaneous.sqlite3"
         self._spontaneous_task = None
         self._spontaneous_slots = asyncio.Semaphore(4)
+        self._holiday_playback_lock = asyncio.Lock()
         self._tasks = set()
         self._queued = 0
         self._generating = {}
@@ -1053,10 +1062,14 @@ class SongPlugin(Star):
 
     async def _run_spontaneous(self):
         while True:
-            try:
-                await self._schedule_spontaneous()
-            except Exception as exc:
-                logger.warning("[随心唱] 调度失败：%s", type(exc).__name__)
+            results = await asyncio.gather(
+                self._schedule_spontaneous(),
+                self._schedule_holiday(),
+                return_exceptions=True,
+            )
+            for label, result in zip(("随心唱", "节日歌曲"), results):
+                if isinstance(result, Exception):
+                    logger.warning("[%s] 调度失败：%s", label, type(result).__name__)
             await asyncio.sleep(60 - spontaneous.beijing_now().timestamp() % 60)
 
     async def _schedule_spontaneous(self):
@@ -1117,6 +1130,128 @@ class SongPlugin(Star):
                     logger.warning("[随心唱] QQ 适配器不可用，语音未发送。")
             except Exception as exc:
                 logger.warning("[随心唱] 语音发送失败：%s", type(exc).__name__)
+
+    async def _onebot_group_lists(self):
+        clients = []
+        for platform in self.context.platform_manager.get_insts():
+            if platform.meta().name != "aiocqhttp":
+                continue
+            client = platform.get_client()
+            # Reverse WebSocket clients may serve several bot accounts.
+            connections = getattr(client, "_wsr_api_clients", None)
+            bot_ids = tuple(connections) if isinstance(connections, dict) else (None,)
+            clients.extend((client, bot_id) for bot_id in bot_ids)
+        group_lists = await asyncio.gather(
+            *(_onebot_groups(client, bot_id) for client, bot_id in clients)
+        )
+        return zip(clients, group_lists)
+
+    async def _schedule_holiday(self):
+        slot = spontaneous.beijing_now().replace(second=0, microsecond=0)
+        settings = self.settings()
+        references = spontaneous.holiday_references(settings, slot)
+        if not references or (
+            settings.holiday_group_mode == "whitelist"
+            and not settings.holiday_group_whitelist
+        ):
+            return
+        eligible = spontaneous.holiday_group_filter(settings)
+        routes = {}
+        for route, groups in await self._onebot_group_lists():
+            for group_id in groups:
+                if eligible(group_id):
+                    routes.setdefault(group_id, route)
+        if not routes:
+            return
+
+        async with self._library_lock:
+            tracks = {track.reference: track for track in await self.library.songs()}
+            for reference in references:
+                track = tracks.get(reference)
+                if track is None:
+                    logger.warning("[节日歌曲] 歌库版本 %s 已不可用。", reference)
+                    continue
+                self._spawn_playback(
+                    track, self._send_holiday_song(track, slot, routes)
+                )
+
+    async def _send_holiday_song(self, track, slot, routes):
+        # Encode one version at a time and share the recording across its groups.
+        async with self._holiday_playback_lock:
+            try:
+                settings = self.settings()
+                if track.reference not in spontaneous.holiday_references(
+                    settings, slot
+                ):
+                    return
+                eligible = spontaneous.holiday_group_filter(settings)
+                targets = [group_id for group_id in routes if eligible(group_id)]
+                if not targets:
+                    return
+                audio = await asyncio.wait_for(
+                    _audio_record(track.path).convert_to_base64(),
+                    timeout=SPONTANEOUS_SEND_TIMEOUT,
+                )
+                message = [{"type": "record", "data": {"file": f"base64://{audio}"}}]
+                slots = asyncio.Semaphore(4)
+                await asyncio.gather(
+                    *(
+                        self._send_holiday_group(
+                            slot,
+                            track.reference,
+                            group_id,
+                            routes[group_id],
+                            message,
+                            slots,
+                        )
+                        for group_id in targets
+                    )
+                )
+            except Exception as exc:
+                logger.warning("[节日歌曲] 音频发送失败：%s", type(exc).__name__)
+
+    def _holiday_allows(self, slot, reference, group_id):
+        settings = self.settings()
+        return reference in spontaneous.holiday_references(
+            settings, slot
+        ) and spontaneous.holiday_group_filter(settings)(group_id)
+
+    async def _send_holiday_group(
+        self, slot, reference, group_id, route, message, slots
+    ):
+        async with slots:
+            try:
+                if not self._holiday_allows(slot, reference, group_id):
+                    return
+                if not await asyncio.to_thread(
+                    spontaneous.claim_slot,
+                    self._spontaneous_log,
+                    slot,
+                    f"holiday:{group_id}:{reference}",
+                ):
+                    return
+                if not self._holiday_allows(slot, reference, group_id):
+                    return
+                # Use the same bot account that reported membership in this group.
+                client, bot_id = route
+                params = {"self_id": bot_id} if bot_id is not None else {}
+                result = await asyncio.wait_for(
+                    client.call_action(
+                        "send_group_msg",
+                        group_id=int(group_id),
+                        message=message,
+                        **params,
+                    ),
+                    timeout=SPONTANEOUS_SEND_TIMEOUT,
+                )
+                if isinstance(result, dict) and result.get("status") == "failed":
+                    logger.warning("[节日歌曲] QQ 群 %s 的语音发送失败。", group_id)
+            except Exception as exc:
+                logger.warning(
+                    "[节日歌曲] QQ 群 %s 的语音发送失败：%s",
+                    group_id,
+                    type(exc).__name__,
+                )
 
     async def _library_songs_with_titles(self):
         async with self._title_lookup_lock:
@@ -1541,24 +1676,15 @@ class SongPlugin(Star):
         allowed_ids = set(self.settings().allowed_group_ids)
         if not allowed_ids:
             return {"names": {}}
-        clients = []
-        for platform in self.context.platform_manager.get_insts():
-            if platform.meta().name != "aiocqhttp":
-                continue
-            client = platform.get_client()
-            # Reverse WebSocket clients may serve several bot accounts.
-            connections = getattr(client, "_wsr_api_clients", None)
-            bot_ids = tuple(connections) if isinstance(connections, dict) else (None,)
-            clients.extend((client, bot_id) for bot_id in bot_ids)
-        results = await asyncio.gather(
-            *(
-                _onebot_group_names(client, bot_id, allowed_ids)
-                for client, bot_id in clients
-            )
-        )
         names = {}
-        for result in results:
-            names.update(result)
+        for _, groups in await self._onebot_group_lists():
+            names.update(
+                {
+                    key: name
+                    for key, name in groups.items()
+                    if key in allowed_ids and name
+                }
+            )
         return {"names": names}
 
     async def page_request_list(self):

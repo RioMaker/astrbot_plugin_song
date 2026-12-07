@@ -585,6 +585,101 @@ async def check_test_audio(path, *, expected_seconds=None):
     assert path.read_bytes() == b"ID3fake"
 
 
+async def test_holiday_settings_schedule_exact_versions_to_selected_groups(
+    plugin, monkeypatch
+):
+    instance = plugin.instance
+    now = datetime(2026, 12, 24, 19, 29, tzinfo=plugin.main.spontaneous.BEIJING_TIME)
+    monkeypatch.setattr(plugin.main.spontaneous, "beijing_now", lambda: now)
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", check_test_audio)
+
+    async def encode(record):
+        return base64.b64encode(Path(record.file).parent.name.encode()).decode()
+
+    monkeypatch.setattr(Record, "convert_to_base64", encode, raising=False)
+    full = (await add_stored(plugin, netease_id="123", full_song=True))["song"]
+    clip = (await add_stored(plugin, netease_id="123", full_song=False))["song"]
+    finished = asyncio.Event()
+    sent = []
+
+    async def action(name, *, self_id, **payload):
+        if name == "get_group_list":
+            if self_id == "1001":
+                return [{"group_id": 41}, {"group_id": 42}]
+            return {"status": "ok", "data": [{"group_id": 41}, {"group_id": 43}]}
+        assert name == "send_group_msg"
+        (voice,) = payload["message"]
+        assert voice["type"] == "record"
+        assert voice["data"]["file"].startswith("base64://")
+        track_id = base64.b64decode(voice["data"]["file"][9:]).decode()
+        sent.append((payload["group_id"], self_id, f"#{track_id}"))
+        if len(sent) == 2:
+            finished.set()
+        return {"message_id": len(sent)}
+
+    client = SimpleNamespace(
+        _wsr_api_clients={"1001": object(), "1002": object()},
+        call_action=AsyncMock(side_effect=action),
+    )
+    platform = SimpleNamespace(
+        get_client=lambda: client, meta=lambda: SimpleNamespace(name="aiocqhttp")
+    )
+    instance.context.platform_manager = SimpleNamespace(get_insts=lambda: [platform])
+
+    async def save(**changes):
+        state = await plugin.route("state")()
+        plugin.request.payload = {"revision": state["revision"], "changes": changes}
+        return (await plugin.route("settings/save")())["settings"]
+
+    defaults = (await plugin.route("state")())["settings"]
+    assert not defaults["holiday_enabled"]
+    assert defaults["holiday_group_mode"] == "blacklist"
+    plans = [
+        {"date": "12-24", "time": "19:30", "reference": clip["reference"]},
+        {"date": "2026-12-25", "time": "09:00", "reference": full["reference"]},
+    ]
+    saved = await save(
+        holiday_enabled=True,
+        holiday_group_blacklist=["0042", 42],
+        holiday_schedules=plans,
+    )
+    assert saved["holiday_group_blacklist"] == ["42"]
+    assert plugin.config.saved["holiday_schedules"] == plans
+
+    await instance._schedule_holiday()
+    client.call_action.assert_not_awaited()
+    now += timedelta(minutes=1)
+    await instance.initialize()
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=5)
+        await asyncio.gather(*list(instance._playing))
+    finally:
+        await instance.terminate()
+    assert set(sent) == {
+        (41, "1001", clip["reference"]),
+        (43, "1002", clip["reference"]),
+    }
+
+    reloaded = plugin.main.SongPlugin(instance.context, plugin.config)
+    try:
+        await reloaded._schedule_holiday()
+        await asyncio.gather(*list(reloaded._playing))
+        assert len(sent) == 2
+        now = now.replace(day=25, hour=9, minute=0)
+        saved = await save(holiday_group_mode="whitelist", holiday_group_whitelist=[])
+        assert saved["holiday_group_blacklist"] == ["42"]
+        client.call_action.reset_mock()
+        await reloaded._schedule_holiday()
+        client.call_action.assert_not_awaited()
+        await save(holiday_group_whitelist=[42, 999])
+        await reloaded._schedule_holiday()
+        await asyncio.gather(*list(reloaded._playing))
+        assert sent[2:] == [(42, "1001", full["reference"])]
+    finally:
+        await reloaded.terminate()
+    assert not plugin.fake.calls
+
+
 async def test_spontaneous_page_and_scheduler_send_only_the_default_voice(
     plugin, monkeypatch
 ):

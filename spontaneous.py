@@ -1,4 +1,4 @@
-"""Song eligibility, daily randomized slots and attempt limits for spontaneous singing."""
+"""Schedule matching and durable claims for proactive song delivery."""
 
 import sqlite3
 from contextlib import closing
@@ -69,7 +69,29 @@ def due_targets(settings, now):
     return schedule.get(now.hour * 60 + now.minute, ())
 
 
-def claim_slot(path, slot, target, limit):
+def holiday_references(settings, now):
+    if not settings.enabled or not settings.holiday_enabled:
+        return ()
+    day = now.date().isoformat()
+    time = now.strftime("%H:%M")
+    return tuple(
+        dict.fromkeys(
+            plan["reference"]
+            for plan in settings.holiday_schedules
+            if plan["time"] == time and plan["date"] in (day, day[5:])
+        )
+    )
+
+
+def holiday_group_filter(settings):
+    if settings.holiday_group_mode == "whitelist":
+        allowed = set(settings.holiday_group_whitelist)
+        return lambda group_id: group_id in allowed
+    blocked = set(settings.holiday_group_blacklist)
+    return lambda group_id: group_id not in blocked
+
+
+def claim_slot(path, slot, target, limit=None):
     """Charge an attempt before dispatch so a reload cannot repeat an uncertain send."""
     day = slot.date().isoformat()
     minute = slot.hour * 60 + slot.minute
@@ -84,9 +106,9 @@ def claim_slot(path, slot, target, limit):
         db.execute("DELETE FROM attempts WHERE day < ?", (cutoff,))
         result = db.execute(
             """INSERT OR IGNORE INTO attempts (day, target, minute)
-               SELECT ?, ?, ? WHERE (
+               SELECT ?, ?, ? WHERE ? IS NULL OR (
                    SELECT COUNT(*) FROM attempts WHERE day = ? AND target = ?
                ) < ?""",
-            (day, target, minute, day, target, limit),
+            (day, target, minute, limit, day, target, limit),
         )
         return result.rowcount == 1

@@ -65,6 +65,8 @@ let storedSongs = [];
 let visibleRecordings = new Map();
 let selectedRecording = "";
 let spontaneousLists = { whitelist: new Set(), blacklist: new Set() };
+let holidaySchedules = [];
+let editingHoliday = -1;
 let storedJobs = [];
 let storedJobLimit = 1;
 let catalogRevision = "";
@@ -449,7 +451,7 @@ window.addEventListener("beforeunload", () => {
 });
 
 function hasSettingsDraft() {
-  return dirty || !$("voice-editor").hidden || !$("flowbee-editor").hidden;
+  return dirty || !$("voice-editor").hidden || !$("flowbee-editor").hidden || !$("holiday-editor").hidden;
 }
 function updateSaveState() {
   const hasDraft = hasSettingsDraft();
@@ -936,6 +938,12 @@ function render(next) {
     blacklist: new Set(s.spontaneous_song_blacklist),
   };
   renderSpontaneousSongs();
+  $("holiday-enabled").checked = s.holiday_enabled;
+  $("holiday-group-mode").value = s.holiday_group_mode;
+  $("holiday-blacklist").value = s.holiday_group_blacklist.join("\n");
+  $("holiday-whitelist").value = s.holiday_group_whitelist.join("\n");
+  holidaySchedules = [...s.holiday_schedules];
+  renderHolidayGroupMode();
   $("sing-pending-reply").value = s.sing_pending_reply;
   $("sing-ready-reply").value = s.sing_ready_reply;
   $("sing-stored-reply").value = s.sing_stored_reply;
@@ -969,6 +977,7 @@ function render(next) {
   stale = false;
   closeEditor();
   closeFlowbeeEditor();
+  closeHolidayEditor();
   renderLibrary(s.default_voice);
   renderFlowbeeLibrary(s.flowbee_voice);
   renderUsage(state.usage);
@@ -1137,6 +1146,11 @@ function changes() {
     spontaneous_song_mode: $("spontaneous-song-mode").value,
     spontaneous_song_whitelist: [...spontaneousLists.whitelist],
     spontaneous_song_blacklist: [...spontaneousLists.blacklist],
+    holiday_enabled: $("holiday-enabled").checked,
+    holiday_group_mode: $("holiday-group-mode").value,
+    holiday_group_blacklist: idList("holiday-blacklist"),
+    holiday_group_whitelist: idList("holiday-whitelist"),
+    holiday_schedules: holidaySchedules,
     sing_pending_reply: $("sing-pending-reply").value.trim(),
     sing_ready_reply: $("sing-ready-reply").value.trim(),
     sing_stored_reply: $("sing-stored-reply").value.trim(),
@@ -1188,6 +1202,21 @@ for (const id of [
 $("spontaneous-song-search").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing) event.preventDefault();
 });
+$("holiday-group-mode").addEventListener("input", renderHolidayGroupMode);
+$("holiday-add").addEventListener("click", () => openHolidayEditor(-1));
+$("holiday-cancel").addEventListener("click", () => closeHolidayEditor(true));
+$("holiday-apply").addEventListener("click", applyHolidayPlan);
+$("holiday-date").addEventListener("input", (event) => event.target.setCustomValidity(""));
+$("holiday-song").addEventListener("change", (event) => event.target.setCustomValidity(""));
+$("holiday-song-search").addEventListener("input", () => renderHolidaySongOptions());
+$("holiday-editor").addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
+  if (event.key === "Enter" && event.target.matches("input")) {
+    event.preventDefault();
+    if (event.target.id !== "holiday-song-search") applyHolidayPlan();
+  }
+  if (event.key === "Escape") closeHolidayEditor(true);
+});
 $("flowbee-voice-add").addEventListener("click", () => openFlowbeeEditor());
 $("flowbee-voice-search").addEventListener("input", renderFlowbeeVoices);
 $("flowbee-editor-cancel").addEventListener("click", closeFlowbeeEditor);
@@ -1228,6 +1257,12 @@ $("reload-settings").addEventListener("click", () => refreshSettings(true));
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy || !state) return;
+  if (!$("holiday-editor").hidden) {
+    revealSettingsPanel($("settings-holiday"));
+    $("holiday-editor-status").hidden = false;
+    $("holiday-apply").focus();
+    return;
+  }
   if (!$("flowbee-editor").hidden) {
     revealSettingsPanel($("settings-voices"));
     flowbeeEditorStatus("请先点击「确定」或「取消」完成音色编辑。");
@@ -1260,7 +1295,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   $("save").textContent = "保存中…";
   try {
     render(await bridge.apiPost("settings/save", payload));
-    notice("设置已保存，新的点歌请求和随心唱会使用最新设置。");
+    notice("设置已保存。");
   } catch (error) {
     notice(error.message || "保存失败，请重试。", true);
     $("notice").scrollIntoView({ block: "nearest" });
@@ -1450,6 +1485,124 @@ function renderSpontaneousSongs() {
   list.replaceChildren(rows);
   if (nextFocus) nextFocus.focus({ preventScroll: true });
   else if (focusKey) view.focus();
+}
+
+function renderHolidayGroupMode() {
+  const whitelist = $("holiday-group-mode").value === "whitelist";
+  $("holiday-blacklist-field").hidden = whitelist;
+  $("holiday-whitelist-field").hidden = !whitelist;
+  $("holiday-group-help").textContent = whitelist
+    ? "只发送到名单中机器人已加入的群。留空时暂停发送。"
+    : "名单中的群不会收到节日歌曲。留空时发送到机器人已加入的所有群。";
+}
+
+function holidaySongLabel(song) {
+  return [storedVersionNumber(song), recordingTitle(song), song.version_name,
+    STORED_SCOPE[song.scope], song.voice].filter(Boolean).join(" · ");
+}
+
+function renderHolidayPlans() {
+  const list = $("holiday-plans");
+  const tracks = new Map(storedSongs.map((song) => [song.reference, song]));
+  const editorOpen = !$("holiday-editor").hidden;
+  $("holiday-add").disabled = editorOpen;
+  $("holiday-add").setAttribute("aria-expanded", String(editorOpen));
+  const rows = holidaySchedules.map((plan, index) => {
+    const row = el("li");
+    const info = el("div");
+    const when = `${plan.date.length === 5 ? "每年 " : ""}${plan.date} ${plan.time}`;
+    const song = tracks.get(plan.reference);
+    let label = "正在读取歌曲版本…";
+    if (song) label = holidaySongLabel(song);
+    else if (catalogLoadFailed) label = "无法读取歌库";
+    else if (catalogRevision) label = "歌库版本已不可用";
+    info.append(el("strong", "", when), el("small", "muted", label));
+    const edit = button("编辑", () => openHolidayEditor(index));
+    const remove = button("删除", () => {
+      holidaySchedules.splice(index, 1);
+      markDirty();
+      renderHolidayPlans();
+      list.focus({ preventScroll: true });
+    }, "quiet");
+    edit.disabled = remove.disabled = editorOpen;
+    edit.setAttribute("aria-label", `编辑 ${when} ${label}`);
+    remove.setAttribute("aria-label", `删除 ${when} ${label}`);
+    const actions = el("div", "save-actions");
+    actions.append(edit, remove);
+    row.append(info, actions);
+    return row;
+  });
+  list.replaceChildren(...(rows.length ? rows : [el("li", "muted", "暂无发送计划。")]));
+  if (editorOpen) renderHolidaySongOptions();
+}
+
+function renderHolidaySongOptions(selected = $("holiday-song").value) {
+  const select = $("holiday-song");
+  const query = $("holiday-song-search").value.trim().toLowerCase();
+  const choices = [...storedSongs]
+    .sort((a, b) => a.number - b.number || a.version_number - b.version_number)
+    .map((song) => ({ song, label: holidaySongLabel(song) }))
+    .filter(({ song, label }) => song.reference === selected
+      || `${label} ${song.original_title} ${song.netease_id}`.toLowerCase().includes(query));
+  let prompt = "选择歌库版本";
+  if (!catalogRevision) prompt = catalogLoadFailed ? "无法读取歌库" : "正在读取歌库…";
+  else if (!choices.length) prompt = storedSongs.length ? "没有匹配的版本" : "歌库暂无歌曲";
+  const options = [new Option(prompt, ""), ...choices.map(({ label, song }) => new Option(label, song.reference))];
+  const missing = selected && !choices.some(({ song }) => song.reference === selected);
+  if (missing) {
+    const option = new Option(catalogRevision ? "原歌曲版本已不可用" : prompt, selected);
+    option.disabled = true;
+    options.push(option);
+  }
+  select.replaceChildren(...options);
+  select.value = selected;
+  select.setCustomValidity(missing ? "请重新选择歌库版本。" : "");
+}
+
+function openHolidayEditor(index) {
+  editingHoliday = index;
+  const plan = holidaySchedules[index];
+  const editor = $("holiday-editor");
+  editor.hidden = editor.disabled = false;
+  $("holiday-date").setCustomValidity("");
+  $("holiday-date").value = plan?.date || "";
+  $("holiday-time").value = plan?.time || "";
+  $("holiday-song-search").value = "";
+  renderHolidaySongOptions(plan?.reference || "");
+  renderHolidayPlans();
+  updateSaveState();
+  $("holiday-date").focus();
+}
+
+function closeHolidayEditor(restoreFocus = false) {
+  const editor = $("holiday-editor");
+  editor.hidden = editor.disabled = true;
+  $("holiday-editor-status").hidden = true;
+  renderHolidayPlans();
+  updateSaveState();
+  if (restoreFocus) $("holiday-add").focus();
+}
+
+function applyHolidayPlan() {
+  const date = $("holiday-date");
+  const time = $("holiday-time");
+  const song = $("holiday-song");
+  date.value = date.value.trim();
+  date.setCustomValidity("");
+  if (!date.reportValidity()) return;
+  const fullDate = date.value.length === 5 ? `2000-${date.value}` : date.value;
+  const parsed = new Date(`${fullDate}T00:00:00Z`);
+  if (fullDate.startsWith("0000-") || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== fullDate) {
+    date.setCustomValidity("请填写有效的公历日期。");
+    date.reportValidity();
+    return;
+  }
+  if (!time.reportValidity() || !song.reportValidity()) return;
+  const plan = { date: date.value, time: time.value, reference: song.value };
+  if (editingHoliday < 0) holidaySchedules.push(plan);
+  else holidaySchedules[editingHoliday] = plan;
+  markDirty();
+  closeHolidayEditor(true);
 }
 
 function versionDetails(song) {
@@ -1649,6 +1802,7 @@ function renderCatalog() {
   else if (previewReference) resetPreview();
   renderStoredSongs();
   renderSpontaneousSongs();
+  renderHolidayPlans();
   renderConnection();
   if (preloadDialog.open) {
     renderPreloadChoices();
@@ -2600,6 +2754,7 @@ async function initialize() {
     catalogLoadFailed = true;
     renderStoredSongs();
     renderSpontaneousSongs();
+    renderHolidayPlans();
     storedStatus(error.message || "无法读取歌库，请刷新页面。", true);
   }
 }

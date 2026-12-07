@@ -3,6 +3,7 @@
 import os
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from string import Formatter
 from urllib.parse import unquote, urlsplit
 
@@ -30,6 +31,7 @@ PITCH_OFFSETS = {
 }
 GENDERS = {"female": "女声", "male": "男声", "other": "其他"}
 SPONTANEOUS_SONG_MODES = ("all", "whitelist", "blacklist")
+HOLIDAY_GROUP_MODES = ("blacklist", "whitelist")
 
 _VOICE_NAME = re.compile(r"[0-9A-Za-z_\-\u3040-\u30ff\u3400-\u9fff]{1,32}")
 _LOCAL_MODEL_ID = re.compile(r"[0-9a-f]{32}")
@@ -38,6 +40,8 @@ _VERSION = re.compile(r"[0-9a-f]{64}")
 _QQ_ID = re.compile(r"[0-9]{1,30}")
 _TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
 _SINGING_WINDOW = re.compile(rf"({_TIME})\s*[-－–—]\s*({_TIME}|24:00)")
+_HOLIDAY_DATE = re.compile(r"(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}")
+_HOLIDAY_REFERENCE = re.compile(r"#[0-9a-f]{16}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _VOICE_WORD = re.compile(r"音\s*色|声\s*线|\bvoices?\b", re.IGNORECASE)
 _NOTE = re.compile(r"([A-G])([#b]?)([0-8])", re.IGNORECASE)
@@ -118,6 +122,11 @@ class Settings:
     spontaneous_song_mode: str = "all"
     spontaneous_song_whitelist: list[str] = field(default_factory=list)
     spontaneous_song_blacklist: list[str] = field(default_factory=list)
+    holiday_enabled: bool = False
+    holiday_group_mode: str = "blacklist"
+    holiday_group_whitelist: list[str] = field(default_factory=list)
+    holiday_group_blacklist: list[str] = field(default_factory=list)
+    holiday_schedules: list[dict[str, str]] = field(default_factory=list)
     sing_pending_reply: str = "🎤 收到，{platform} 正在生成，请稍等。"
     sing_ready_reply: str = "🎤 {track}\n不是这首的话说一声，可以换一版。"
     sing_stored_reply: str = "🎵 正在发送歌库里的{track}。"
@@ -513,6 +522,36 @@ def _singing_recordings(values, label):
     return list(dict.fromkeys(value.strip() for value in values))
 
 
+def _holiday_schedules(values):
+    if not isinstance(values, list):
+        raise SettingsError("节日发送计划必须为列表。")
+    schedules = {}
+    for index, item in enumerate(values, 1):
+        label = f"第 {index} 条节日发送计划"
+        if not isinstance(item, dict) or set(item) != {"date", "time", "reference"}:
+            raise SettingsError(f"{label}需要填写日期、时间和歌曲版本。")
+        day = _text(item["date"], f"{label}的日期", 10, True)
+        if not _HOLIDAY_DATE.fullmatch(day):
+            raise SettingsError(f"{label}的日期请填写 MM-DD 或 YYYY-MM-DD。")
+        try:
+            # Validate annual February 29 using a leap year.
+            date.fromisoformat(f"2000-{day}" if len(day) == 5 else day)
+        except ValueError:
+            raise SettingsError(f"{label}的日期不存在。") from None
+        time = _text(item["time"], f"{label}的时间", 5, True)
+        if not re.fullmatch(_TIME, time):
+            raise SettingsError(f"{label}的时间请填写 00:00 至 23:59。")
+        reference = _text(item["reference"], f"{label}的歌曲版本", 17, True)
+        if not _HOLIDAY_REFERENCE.fullmatch(reference):
+            raise SettingsError(f"{label}需要选择有效的歌库版本。")
+        schedules[day, time, reference] = {
+            "date": day,
+            "time": time,
+            "reference": reference,
+        }
+    return list(schedules.values())
+
+
 def validate_patch(values, strict_voices=True):
     if not isinstance(values, dict):
         raise SettingsError("配置必须是 JSON 对象。")
@@ -531,6 +570,7 @@ def validate_patch(values, strict_voices=True):
         "spontaneous_private_enabled",
         "spontaneous_full_enabled",
         "spontaneous_clip_enabled",
+        "holiday_enabled",
         "allow_user_mix",
         "full_song",
         "manual_full_upgrade",
@@ -622,11 +662,17 @@ def validate_patch(values, strict_voices=True):
     ):
         if key in result:
             result[key] = _singing_recordings(result[key], label)
+    if result.get("holiday_group_mode", "blacklist") not in HOLIDAY_GROUP_MODES:
+        raise SettingsError("节日歌曲的接收群聊模式必须选择黑名单或白名单。")
+    if "holiday_schedules" in result:
+        result["holiday_schedules"] = _holiday_schedules(result["holiday_schedules"])
     for key, label in (
         ("allowed_group_ids", "群号"),
         ("admin_qq_ids", "管理员 QQ 号"),
         ("spontaneous_group_ids", "随心唱群号"),
         ("spontaneous_user_ids", "随心唱个人 QQ 号"),
+        ("holiday_group_whitelist", "节日歌曲群白名单"),
+        ("holiday_group_blacklist", "节日歌曲群黑名单"),
     ):
         if key not in result:
             continue
@@ -640,7 +686,7 @@ def validate_patch(values, strict_voices=True):
         ):
             raise SettingsError(f"{label}必须是纯数字。")
         ids = [value.strip() for value in ids]
-        if key in ("spontaneous_group_ids", "spontaneous_user_ids"):
+        if key not in ("allowed_group_ids", "admin_qq_ids"):
             ids = [value.lstrip("0") for value in ids]
             if "" in ids:
                 raise SettingsError(f"{label}必须大于 0。")
