@@ -1,3 +1,5 @@
+import { createListening } from "./listen.js";
+
 const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
 const $ = (id) => document.getElementById(id);
 const settingsPanels = [...document.querySelectorAll("[data-settings-panel]")];
@@ -89,6 +91,8 @@ let addGenerationDraft = null;
 let versionDraft = null;
 let previewURL = null;
 let previewReference = "";
+let previewListId = "";
+let skipOnError = false;
 let previewRevision = "";
 let previewRequest = 0;
 const recentAudio = new Map();
@@ -100,6 +104,9 @@ let settingsPanel = settingsPanels[0];
 const requestList = { page: 1, pages: 1, version: 0, pending: false, snapshot: "" };
 const requestDetail = { id: 0, version: 0, pending: false, snapshot: "" };
 const requestAudio = { id: 0, version: 0, url: "" };
+const listening = createListening({
+  $, el, button, bridge, storedVersionNumber, previewAudio, togglePreviewPlayback, loadStoredAudio, loadStoredSongs,
+});
 
 for (const prefix of GENERATION_FORMS) {
   const fields = $("generation-fields-template").content.cloneNode(true);
@@ -114,9 +121,11 @@ for (const prefix of GENERATION_FORMS) {
 function showWorkspace(route) {
   const libraryOpen = route === "song-library";
   const requestsOpen = route === "song-requests";
-  const settingsOpen = !libraryOpen && !requestsOpen;
+  const listenOpen = route === "listen";
+  const settingsOpen = !libraryOpen && !requestsOpen && !listenOpen;
   const nextPanel = settingsPanels.find((panel) => panel.id === route) || settingsPanel;
   const changed = $("song-library").hidden === libraryOpen
+    || $("listen").hidden === listenOpen
     || $("song-requests").hidden === requestsOpen || nextPanel !== settingsPanel;
   settingsPanel = nextPanel;
   $("settings-workspace").hidden = !settingsOpen;
@@ -131,6 +140,12 @@ function showWorkspace(route) {
   }
   $("song-library").hidden = !libraryOpen;
   $("song-requests").hidden = !requestsOpen;
+  $("listen").hidden = !listenOpen;
+  $("nav-listen").setAttribute("aria-current", listenOpen ? "page" : "false");
+  if (listenOpen) {
+    listening.renderList();
+    if (state) listening.refresh();
+  }
 
   const settingsHash = `#${settingsPanel.id}`;
   $("nav-settings").href = settingsHash;
@@ -380,6 +395,7 @@ function renderRequestPlayback() {
 }
 
 function resetRequestAudio() {
+  listening.requestSong(null);
   requestAudio.version++;
   requestAudio.id = 0;
   const player = $("request-audio");
@@ -406,6 +422,7 @@ async function playRequestedSong(record) {
   } else {
     resetRequestAudio();
     requestAudio.id = record.id;
+    listening.requestSong(record.song);
     $("request-player").hidden = false;
     $("request-player-title").textContent = [record.song.title, record.song.artist].filter(Boolean).join(" · ");
     requestStatus("request-audio-status", "正在读取歌库音频…");
@@ -1662,7 +1679,8 @@ function storedVersionRow(song, preferred) {
   const remove = button("删除", chooseAction(() => confirmStoredDelete(song)), "secondary danger");
   remove.dataset.jobReference = song.reference;
   remove.setAttribute("aria-label", `删除《${song.title}》 ${reference}`);
-  actions.append(preload, chooseDefault, edit, regenerate, remove);
+  const addToList = button("加入歌单", chooseAction(() => listening.choose(song)));
+  actions.append(addToList, preload, chooseDefault, edit, regenerate, remove);
   menu.append(summary, actions);
   entry.append(play, label, menu);
   return entry;
@@ -1790,6 +1808,7 @@ function renderStoredSongs() {
 }
 
 function renderCatalog() {
+  listening.catalog(storedRecordings());
   const audioKeys = new Set(storedSongs.map(audioCacheKey));
   for (const [key, audio] of recentAudio) {
     if (!audioKeys.has(key)) {
@@ -2480,6 +2499,8 @@ function collapseCompactPreview() {
 function resetPreview() {
   previewRequest++;
   previewReference = "";
+  previewListId = "";
+  skipOnError = false;
   previewRevision = "";
   if (previewURL) {
     previewPlayer.pause();
@@ -2509,6 +2530,7 @@ function renderPreviewSong(song) {
 function renderPreviewPlayback() {
   const ready = Boolean(previewURL && !previewPlayer.error);
   const playing = ready && !previewPlayer.paused && !previewPlayer.ended;
+  listening.playback(previewReference, previewListId, playing, ready);
   const label = playing ? "暂停试听" : "播放试听";
   for (const control of previewDock.querySelectorAll("[data-preview-play]")) {
     control.disabled = !ready;
@@ -2614,10 +2636,18 @@ async function loadStoredAudio(song) {
   return request;
 }
 
-async function previewAudio(song) {
+function previewFailure(message) {
+  // Skip a broken track during automatic transitions, but stop on consecutive failures.
+  if (skipOnError && listening.skipFailed()) return;
+  previewStatus(message, true);
+}
+
+async function previewAudio(song, listId = "", automaticAdvance = false) {
   const collapsed = previewDock.hidden ? compactPreview.matches : previewDock.hasAttribute("data-collapsed");
   resetPreview();
   previewReference = song.reference;
+  previewListId = listId;
+  skipOnError = automaticAdvance;
   previewRevision = song.audio_revision || "";
   renderPreviewSong(song);
   setPreviewCollapsed(collapsed);
@@ -2636,7 +2666,7 @@ async function previewAudio(song) {
     renderPreviewPlayback();
     togglePreviewPlayback();
   } catch (error) {
-    if (request === previewRequest) previewStatus(error.message || "无法试听该版本。", true);
+    if (request === previewRequest) previewFailure(error.message || "无法试听该版本。");
   }
 }
 
@@ -2652,12 +2682,15 @@ function togglePreviewPlayback() {
   }).catch((error) => {
     if (request !== previewRequest || error.name === "AbortError") return;
     if (error.name === "NotAllowedError") previewStatus("点击播放按钮试听。");
-    else previewStatus("该版本的音频无法播放。", true);
+    else previewFailure("该版本的音频无法播放。");
   });
 }
 
 function playStoredVersion(song) {
   if (song.reference === previewReference && previewURL && !previewPlayer.error) {
+    previewListId = "";
+    skipOnError = false;
+    renderPreviewPlayback();
     togglePreviewPlayback();
   } else {
     previewAudio(song);
@@ -2702,12 +2735,16 @@ for (const event of ["play", "pause", "ended"]) previewPlayer.addEventListener(e
 for (const event of ["loadedmetadata", "durationchange", "timeupdate"]) previewPlayer.addEventListener(event, renderPreviewTimeline);
 previewPlayer.addEventListener("play", () => {
   for (const audio of document.querySelectorAll("audio")) if (audio !== previewPlayer) audio.pause();
+  listening.preloadNext();
+});
+previewPlayer.addEventListener("ended", () => {
+  if (previewPlayer.ended && previewListId) listening.step(1, true);
 });
 previewPlayer.addEventListener("error", () => {
   if (!previewURL || !previewPlayer.error) return;
   renderPreviewPlayback();
   renderPreviewTimeline();
-  previewStatus("该版本的音频无法播放。", true);
+  previewFailure("该版本的音频无法播放。");
 });
 window.addEventListener("beforeunload", () => { if (previewURL) URL.revokeObjectURL(previewURL); });
 
@@ -2735,6 +2772,8 @@ async function initialize() {
   if (!bridge) throw new Error("请从 AstrBot 管理面板的插件详情中打开本页面。");
   await bridge.ready();
   render(await bridge.apiGet("state"));
+  listening.refresh();
+  window.addEventListener("focus", listening.refresh);
   refreshPitchModel();
   refreshSongRequests();
   const refresh = () => {
@@ -2752,6 +2791,7 @@ async function initialize() {
     await loadStoredSongs();
   } catch (error) {
     catalogLoadFailed = true;
+    listening.catalogError(error.message);
     renderStoredSongs();
     renderSpontaneousSongs();
     renderHolidayPlans();

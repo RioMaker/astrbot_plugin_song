@@ -20,6 +20,7 @@ from time import time_ns
 from . import media
 from .netease import song_id_from_url
 from .pitch import PitchResult
+from .playlists import discard_version
 from .settings import (
     FLOWBEE_VOICE_MAX_LENGTH,
     VOLUME_MAX,
@@ -836,9 +837,6 @@ class SongLibrary:
 
     def set_default(self, song, enabled):
         self._existing_directory(song)
-        self._write_default(song, enabled)
-
-    def _write_default(self, song, enabled):
         with closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db, db:
             if enabled:
                 db.execute(
@@ -913,12 +911,19 @@ class SongLibrary:
                 target.rename(removed)
             except FileNotFoundError:
                 raise SettingsError("歌库曲目不存在。", 404) from None
-            if song.is_default:
-                try:
-                    self._write_default(song, False)
-                except sqlite3.Error:
-                    removed.rename(target)
-                    raise
+            try:
+                with (
+                    closing(sqlite3.connect(self.root / "song_numbers.sqlite3")) as db,
+                    db,
+                ):
+                    discard_version(db, song.reference)
+                    if song.is_default:
+                        db.execute(
+                            "DELETE FROM song_defaults WHERE song_id = ?", (song.id,)
+                        )
+            except sqlite3.Error:
+                removed.rename(target)
+                raise
 
     def new_song(
         self,

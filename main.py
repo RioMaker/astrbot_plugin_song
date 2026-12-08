@@ -39,6 +39,7 @@ from . import (
 )
 from .netease import MusicError
 from .pitch import PitchError, PitchModelBusy
+from .playlists import playlists
 from .replicate_api import ReplicateError
 from .request_history import RequestHistory, capture_generation, clean_text, now_ms
 from .settings import (
@@ -228,6 +229,8 @@ class SongPlugin(Star):
             ("voices/upload", self.page_voice_upload, "POST"),
             ("voices/upload/<model_id>", self.page_voice_upload, "POST"),
             ("library/list", self.page_library_list, "GET"),
+            ("playlists/list", self.page_playlists, "GET"),
+            ("playlists/change", self.page_playlist_change, "POST"),
             ("library/export", self.page_library_export, "GET"),
             ("library/import", self.page_library_import, "POST"),
             ("library/generate", self.page_library_generate, "POST"),
@@ -1722,6 +1725,16 @@ class SongPlugin(Star):
         async with self._library_lock:
             revision = self._catalog_revision
             return self._library_catalog(await self.library.songs(), revision)
+
+    async def page_playlists(self):
+        return await asyncio.to_thread(playlists, self.library, request.username)
+
+    async def page_playlist_change(self):
+        payload = await self._body()
+        async with self._library_lock:
+            return await asyncio.to_thread(
+                playlists, self.library, request.username, payload
+            )
 
     async def page_library_export(self):
         if self._library_export_lock.locked():

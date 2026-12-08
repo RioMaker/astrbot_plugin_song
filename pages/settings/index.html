@@ -15,6 +15,7 @@
         <div><strong>AI 点歌</strong><small>AstrBot 插件</small></div>
       </div>
       <nav class="workspace-nav" aria-label="插件页面">
+        <a id="nav-listen" href="#listen"><span class="nav-icon" aria-hidden="true">♫</span>听歌</a>
         <a id="nav-library" href="#song-library"><span class="nav-icon library-icon" aria-hidden="true"></span>歌库管理</a>
         <a id="nav-requests" href="#song-requests"><span class="nav-icon requests-icon" aria-hidden="true"></span>点歌记录</a>
         <a id="nav-settings" href="#settings-access" aria-current="page"><span class="nav-icon" aria-hidden="true">⚙︎</span>插件设置<span class="nav-caret" aria-hidden="true"></span></a>
@@ -500,6 +501,30 @@
       </form>
     </div>
 
+    <section id="listen" aria-labelledby="listen-heading" hidden>
+      <header class="page-head">
+        <h1 id="listen-heading">听歌</h1>
+        <button id="playlist-create" class="secondary" type="button">＋ 新建歌单</button>
+      </header>
+      <div id="listen-lists" role="group" aria-label="切换歌单"></div>
+      <div class="listen-cover">
+        <h2 id="listen-title">全部歌曲</h2>
+        <p id="listen-info"></p>
+        <div class="listen-actions">
+          <button id="listen-start" class="primary" type="button" disabled>播放全部</button>
+          <button id="listen-pick" class="secondary" type="button" hidden>＋ 添加歌曲</button>
+          <button id="playlist-edit" class="secondary" type="button" hidden>管理</button>
+        </div>
+      </div>
+      <div id="listen-error" class="notice error" role="alert" hidden>
+        <span></span> <button class="secondary" type="button">重新加载</button>
+      </div>
+      <div class="panel listen-panel">
+        <div class="stored-search"><input id="listen-search" type="search" aria-label="搜索当前歌单" placeholder="搜索歌名、原唱、版本或编号"></div>
+        <ul id="listen-songs" aria-labelledby="listen-title"></ul>
+      </div>
+    </section>
+
     <section id="song-requests" aria-labelledby="request-heading" hidden>
       <header class="page-head">
         <h1 id="request-heading">点歌记录</h1>
@@ -508,6 +533,8 @@
       <div id="request-player" class="panel request-player" hidden>
         <div class="preview-title"><strong>试听</strong><span id="request-player-title"></span></div>
         <audio id="request-audio" controls preload="none" aria-label="点歌记录试听" hidden></audio>
+        <button id="request-like" class="listen-icon" type="button" aria-label="喜欢"></button>
+        <button id="request-add" class="secondary" type="button">加入歌单</button>
         <button id="request-player-close" class="secondary" type="button">关闭试听</button>
         <p id="request-audio-status" class="small-status" role="status" hidden></p>
       </div>
@@ -787,6 +814,19 @@
     </dialog>
     </main>
   </div>
+  <dialog id="playlist-dialog" class="stored-dialog" aria-labelledby="playlist-heading">
+    <div class="section-head">
+      <h2 id="playlist-heading"></h2>
+      <button type="button" class="secondary" id="playlist-close">关闭</button>
+    </div>
+    <p id="playlist-description" class="help"></p>
+    <form id="playlist-form">
+      <div id="playlist-content"></div>
+      <p class="help error" id="playlist-error" role="alert"></p>
+      <div id="playlist-actions" class="inline-actions end"></div>
+    </form>
+  </dialog>
+  <div id="listen-toast" role="status" hidden></div>
   <section class="library-preview" id="library-preview" aria-label="歌库试听播放器" hidden>
     <audio id="preview-player" preload="metadata" hidden></audio>
     <div class="preview-header">
@@ -796,11 +836,14 @@
         <p id="preview-meta"></p>
         <p id="preview-status" role="status"></p>
       </div>
+      <button id="preview-like" class="listen-icon" type="button" aria-label="喜欢"></button>
+      <button id="preview-add" class="listen-icon" type="button" aria-label="加入歌单" title="加入歌单">＋</button>
       <button id="preview-mini-play" class="play-control preview-play" data-preview-play type="button" aria-label="播放试听" disabled></button>
       <button id="preview-toggle" class="preview-action" type="button" aria-controls="preview-details" aria-expanded="true" aria-label="折叠播放器" title="折叠播放器"></button>
       <button id="preview-close" class="preview-action" type="button" aria-label="关闭播放器" title="关闭播放器"></button>
     </div>
     <div class="preview-details" id="preview-details">
+      <div id="preview-source" class="muted" hidden></div>
       <div class="preview-seek">
         <span id="preview-current" aria-hidden="true">0:00</span>
         <input id="preview-seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="试听进度" disabled>
@@ -808,9 +851,11 @@
       </div>
       <div class="preview-controls">
         <div class="preview-transport">
+          <button id="preview-prev" class="preview-action" type="button" aria-label="上一首" title="上一首" hidden></button>
           <button id="preview-backward" class="preview-action" type="button" aria-label="后退 10 秒" title="后退 10 秒" disabled>−10</button>
           <button id="preview-play" class="play-control preview-play" data-preview-play type="button" aria-label="播放试听" disabled></button>
           <button id="preview-forward" class="preview-action" type="button" aria-label="前进 10 秒" title="前进 10 秒" disabled>+10</button>
+          <button id="preview-next" class="preview-action" type="button" aria-label="下一首" title="下一首" hidden></button>
         </div>
         <div class="preview-tools">
           <button id="preview-mute" class="preview-action" type="button" aria-pressed="false" disabled>静音</button>
