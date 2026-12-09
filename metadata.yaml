@@ -2,7 +2,7 @@ name: astrbot_plugin_song
 display_name: AI 点歌
 short_desc: 预生成歌库与网易云 AI 翻唱，群内生成按白名单开放。
 desc: 播放歌库里的翻唱成品，支持 FlowBee 在线翻唱。配置页可管理音色和歌曲版本，也可导入 MP3。
-version: "0.12.0"
+version: "0.12.1"
 author: Rio
 repo: ""
 astrbot_version: ">=4.29.4,<5"
