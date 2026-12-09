@@ -836,6 +836,17 @@
         <p id="preview-meta"></p>
         <p id="preview-status" role="status"></p>
       </div>
+      <button id="preview-mode" class="preview-action" type="button" aria-label="切换播放模式" hidden>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <defs>
+            <path id="mode-order" d="M3 5h13M3 11h13M3 17h5m4 0h9m-4-4 4 4-4 4"/>
+            <path id="mode-shuffle" d="M3 6h2c5 0 9 12 14 12h2m-4-4 4 4-4 4M3 18h2c2 0 4-2 5.5-4.3M14 8.5C16 6.5 17 6 19 6h2m-4-4 4 4-4 4"/>
+            <path id="mode-single" d="M3 10V8a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 14v2a3 3 0 0 1-3 3H4m3 3-3-3 3-3M10 11l2-1.5V15"/>
+          </defs>
+          <use href="#mode-order"/>
+        </svg>
+      </button>
       <button id="preview-like" class="listen-icon" type="button" aria-label="喜欢"></button>
       <button id="preview-add" class="listen-icon" type="button" aria-label="加入歌单" title="加入歌单">＋</button>
       <button id="preview-mini-play" class="play-control preview-play" data-preview-play type="button" aria-label="播放试听" disabled></button>

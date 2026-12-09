@@ -23,6 +23,69 @@ export function adjacentSong(queue, current, direction, removedIndex) {
   return queue[(next + queue.length) % queue.length];
 }
 
+const PLAYBACK_MODES = {
+  order: { label: "顺序播放", next: "shuffle" },
+  shuffle: { label: "随机播放", next: "single" },
+  single: { label: "单曲循环", next: "order" },
+};
+
+function shuffled(references) {
+  const order = [...references];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order;
+}
+
+export class ShuffleQueue {
+  constructor(songs, current) {
+    this.tracks = new Map();
+    this.history = [];
+    this.upcoming = [];
+    this.update(songs, current);
+  }
+
+  update(songs, current) {
+    const tracks = new Map(songs.map((song) => [song.reference, song]));
+    const added = [...tracks.keys()].filter((ref) => !this.tracks.has(ref) && ref !== current);
+    this.history = this.history.filter((ref) => tracks.has(ref));
+    // The next track is at the end. Keep it when the catalog or playlist is refreshed.
+    this.upcoming = shuffled(added).concat(this.upcoming.filter((ref) => tracks.has(ref)));
+    this.tracks = tracks;
+  }
+
+  peek(current) {
+    if (!this.upcoming.length) {
+      this.upcoming = shuffled(this.tracks.keys());
+    }
+    const last = this.upcoming.length - 1;
+    if (last > 0 && this.upcoming[last] === current) {
+      const other = Math.floor(Math.random() * last);
+      [this.upcoming[last], this.upcoming[other]] = [this.upcoming[other], current];
+    }
+    return this.tracks.get(this.upcoming[last]) ?? null;
+  }
+
+  step(current, direction) {
+    if (direction < 0) {
+      const previous = this.history.pop();
+      if (previous) {
+        if (this.tracks.has(current)) this.upcoming.push(current);
+        return this.tracks.get(previous);
+      }
+      if (this.tracks.has(current)) return this.tracks.get(current);
+    }
+    const next = this.peek(current);
+    this.upcoming.pop();
+    if (next && current !== next.reference && this.tracks.has(current)) {
+      this.history.push(current);
+      if (this.history.length > this.tracks.size) this.history.shift();
+    }
+    return next;
+  }
+}
+
 export function createListening({
   $, el, button, bridge, storedVersionNumber, previewAudio, togglePreviewPlayback, loadStoredAudio, loadStoredSongs,
 }) {
@@ -30,12 +93,14 @@ export function createListening({
   const content = $("playlist-content");
   const actions = $("playlist-actions");
   const player = $("preview-player");
+  const modeButton = $("preview-mode");
   let songs = new Map();
   let automatic = automaticLists(new Map());
   let saved = [{ id: "liked", name: "喜欢的歌", references: [] }];
   let lists = new Map();
   let likes = new Set();
   let selected = "all";
+  let mode = "order", shuffle = null;
   let current = "", source = "", ready = false, playing = false;
   let historySong = null;
   let pending = false, revision = 0, toastTimer;
@@ -111,6 +176,7 @@ export function createListening({
     for (const list of saved) {
       lists.set(list.id, { ...list, songs: list.references.map((ref) => songs.get(ref)).filter(Boolean) });
     }
+    if (shuffle) shuffle.update(lists.get(source)?.songs ?? [], current);
     likes = new Set(lists.get("liked").references);
     if (!lists.has(selected)) selected = "all";
     const tabs = $("listen-lists");
@@ -160,7 +226,7 @@ export function createListening({
     }
     $("listen-title").textContent = list.name;
     $("listen-info").textContent = !loaded ? "正在读取歌库…" :
-      list.songs.length + " 首 · 列表循环" + (selected === "all" ? " · 整首优先" : "");
+      list.songs.length + " 首" + (selected === "all" ? " · 整首优先" : "");
     $("listen-start").disabled = !list.songs.length;
     $("listen-pick").hidden = Boolean(list.automatic);
     $("playlist-edit").hidden = Boolean(list.automatic || selected === "liked");
@@ -193,7 +259,7 @@ export function createListening({
       row.dataset.reference = song.reference;
       const play = button("", () => {
         if (current === song.reference && source === list.id && ready) togglePreviewPlayback();
-        else previewAudio(song, list.id);
+        else start(list, song);
       }, "listen-track");
       play.append(el("span", "play-control"), label(song));
       const love = button("", () => like(song), "listen-icon");
@@ -230,20 +296,44 @@ export function createListening({
   function syncControls() {
     const list = lists.get(source);
     const queued = Boolean(list?.songs.length);
-    $("preview-prev").hidden = $("preview-next").hidden = !queued;
+    modeButton.hidden = $("preview-prev").hidden = $("preview-next").hidden = !queued;
     $("preview-source").hidden = !queued;
-    $("preview-source").textContent = queued ? "循环播放 · " + list.name : "";
+    $("preview-source").textContent = queued ? list.name : "";
     heart($("preview-like"), songs.get(current));
     heart($("request-like"), historySong);
     syncRows();
   }
 
-  function adjacent(direction) {
-    return adjacentSong(lists.get(source)?.songs, current, direction, removedIndex);
+  function start(list, song) {
+    if (!song) return;
+    shuffle = mode === "shuffle" ? new ShuffleQueue(list.songs, song.reference) : null;
+    previewAudio(song, list.id);
+  }
+
+  function renderMode() {
+    const { label, next } = PLAYBACK_MODES[mode];
+    modeButton.querySelector("use").setAttribute("href", "#mode-" + mode);
+    modeButton.setAttribute("aria-label", label + "，切换为" + PLAYBACK_MODES[next].label);
+  }
+
+  function queuedSong(direction, { onEnd = false, advance = false } = {}) {
+    const queue = lists.get(source)?.songs;
+    if (!queue?.length) return null;
+    if (shuffle) return advance ? shuffle.step(current, direction) : shuffle.peek(current);
+    const offset = mode === "single" && onEnd ? 0 : direction;
+    return adjacentSong(queue, current, offset, removedIndex);
+  }
+
+  function preloadNext() {
+    const next = queuedSong(1, { onEnd: true });
+    if (next && next.reference !== current) {
+      // A failed preload can be retried normally when this track is reached.
+      loadStoredAudio(next).catch(() => {});
+    }
   }
 
   function step(direction, automaticAdvance = false) {
-    const next = adjacent(direction);
+    const next = queuedSong(direction, { onEnd: automaticAdvance, advance: true });
     if (!next) return;
     if (next.reference === current && ready) {
       player.currentTime = 0;
@@ -354,7 +444,17 @@ export function createListening({
   dialog.oncancel = (event) => { if (pending) event.preventDefault(); };
   $("listen-search").oninput = renderSongs;
   $("listen-pick").onclick = pick;
-  $("listen-start").onclick = () => previewAudio(lists.get(selected).songs[0], selected);
+  $("listen-start").onclick = () => {
+    const list = lists.get(selected);
+    const index = mode === "shuffle" ? Math.floor(Math.random() * list.songs.length) : 0;
+    start(list, list.songs[index]);
+  };
+  modeButton.onclick = () => {
+    mode = PLAYBACK_MODES[mode].next;
+    shuffle = mode === "shuffle" ? new ShuffleQueue(lists.get(source).songs, current) : null;
+    renderMode();
+    if (playing) preloadNext();
+  };
   $("preview-like").onclick = () => like(songs.get(current));
   $("preview-add").onclick = () => choose(songs.get(current));
   $("request-like").onclick = () => like(historySong);
@@ -371,12 +471,13 @@ export function createListening({
       errors();
     }
   };
+  renderMode();
   rebuild();
 
   return {
-    refresh, renderList, choose, step,
+    refresh, renderList, choose, step, preloadNext,
     skipFailed() {
-      const next = adjacent(1);
+      const next = queuedSong(1);
       if (!next || next.reference === current) return false;
       toast("《" + songs.get(current)?.title + "》暂时无法播放，已跳过。");
       step(1);
@@ -408,13 +509,6 @@ export function createListening({
     requestSong(song) {
       historySong = song;
       heart($("request-like"), song);
-    },
-    preloadNext() {
-      const next = adjacent(1);
-      if (next && next.reference !== current) {
-        // A failed preload can be retried normally when this track is reached.
-        loadStoredAudio(next).catch(() => {});
-      }
     },
   };
 }
