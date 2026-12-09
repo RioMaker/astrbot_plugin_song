@@ -155,6 +155,15 @@ def _event_field(value, key):
     return value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
 
 
+def _audio_byte_range(value, size):
+    match = re.fullmatch(r"([0-9]{1,8})-([0-9]{1,8})", value)
+    if match:
+        start, end = map(int, match.groups())
+        if 0 <= start <= end < size and end - start < library.AUDIO_CACHE_CHUNK_BYTES:
+            return start, end
+    raise SettingsError("请求的音频分段无效。", 416)
+
+
 def _request_song_snapshot(track):
     return {
         "title": track.display_title(),
@@ -1704,7 +1713,7 @@ class SongPlugin(Star):
             reference = song.get("reference")
             if reference and reference not in revisions:
                 try:
-                    _, revisions[reference] = self.library.audio_source(reference)
+                    _, revisions[reference], _ = self.library.audio_source(reference)
                 except (OSError, SettingsError):
                     revisions[reference] = None
             revision = revisions.get(reference)
@@ -1952,24 +1961,48 @@ class SongPlugin(Star):
     async def page_library_audio(self):
         reference = request.query.get("reference")
         requested_revision = request.query.get("revision")
+        requested_range = request.query.get("range")
+        byte_range = None
         headers = None
         async with self._library_lock:
-            path, revision = await asyncio.to_thread(
+            path, revision, size = await asyncio.to_thread(
                 self.library.audio_source, reference
             )
+            if requested_range is not None and not requested_revision:
+                raise SettingsError("读取音频分段需要指定版本。")
             if requested_revision is not None:
                 if requested_revision != revision:
                     raise SettingsError("歌库音频已更新，请重新试听或预载。", 409)
-                etag = f'W/"{revision}"'
+                if request.query.get("info") == "1":
+                    return json_response(
+                        {
+                            "size_bytes": size,
+                            "chunk_bytes": library.AUDIO_CACHE_CHUNK_BYTES,
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
+                validator = revision
                 headers = {
                     "Cache-Control": "private, no-cache",
-                    "ETag": etag,
                     "Vary": "Authorization, Cookie, Accept-Encoding",
                 }
+                if requested_range is not None:
+                    byte_range = _audio_byte_range(requested_range, size)
+                    validator = f"{revision}:{requested_range}"
+                    headers["Cache-Control"] = "private, max-age=2592000, immutable"
+                    # The bridge authenticates with a bearer token. Unrelated dashboard
+                    # cookies may rotate on reload without changing that identity.
+                    authorization = request.headers.get("Authorization", "")
+                    if authorization.lower().startswith("bearer "):
+                        headers["Vary"] = "Authorization, Accept-Encoding"
+                etag = f'W/"{validator}"'
+                headers["ETag"] = etag
                 validators = request.headers.get("If-None-Match", "").split(",")
                 if etag in (value.strip() for value in validators):
                     return Response(status_code=304, headers=headers)
-            audio = await asyncio.to_thread(self.library.read_audio, path, revision)
+            audio = await asyncio.to_thread(
+                self.library.read_audio, path, revision, byte_range
+            )
         data = {"content_type": "audio/mpeg", "audio_base64": audio}
         return json_response(data, headers=headers) if headers else data
 

@@ -1,3 +1,4 @@
+import { fetchStoredAudio } from "./audio.js";
 import { createListening } from "./listen.js";
 
 const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
@@ -2443,7 +2444,8 @@ async function preloadSongs(songs) {
   }
   const result = `已预载 ${processed - failures} / ${songs.length} 个版本`;
   const failed = failures ? ` · 失败 ${failures} 个 · ${firstFailure}` : "";
-  preloadStatus(`${processed < songs.length ? "预载已停止。 " : ""}${result}${failed}`, failures > 0);
+  const hint = processed > 0 && !failures ? "，刷新后可直接播放。" : "";
+  preloadStatus(`${processed < songs.length ? "预载已停止。 " : ""}${result}${failed}${hint}`, failures > 0);
   preloadBatch = null;
   progress.hidden = true;
   stop.hidden = true;
@@ -2584,35 +2586,13 @@ function renderPreviewVolume() {
   $("preview-mute").title = level ? "静音" : "取消静音";
 }
 
-function decodePreview(value) {
-  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(value);
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
 function audioCacheKey(song) {
   return song.audio_revision ? `${song.reference}:${song.audio_revision}` : "";
 }
 
-async function fetchStoredAudio(song) {
-  const params = { reference: song.reference };
-  if (song.audio_revision) params.revision = song.audio_revision;
-  const result = await bridge.apiGet("library/audio", params);
-  if (result?.content_type !== "audio/mpeg" || typeof result.audio_base64 !== "string" || !result.audio_base64) {
-    throw new Error("歌库音频格式无效。");
-  }
-  const bytes = decodePreview(result.audio_base64);
-  if (song.audio_revision && bytes.length !== song.size_bytes) {
-    throw new Error("歌库音频大小与版本记录不一致。");
-  }
-  return new Blob([bytes], { type: "audio/mpeg" });
-}
-
 async function loadStoredAudio(song) {
   const key = audioCacheKey(song);
-  if (!key) return fetchStoredAudio(song);
+  if (!key) return fetchStoredAudio(bridge, song);
   const cached = recentAudio.get(key);
   if (cached) {
     recentAudio.delete(key);
@@ -2620,7 +2600,7 @@ async function loadStoredAudio(song) {
     return cached;
   }
   if (audioRequests.has(key)) return audioRequests.get(key);
-  const request = fetchStoredAudio(song).then((audio) => {
+  const request = fetchStoredAudio(bridge, song).then((audio) => {
     if (audio.size <= RECENT_AUDIO_LIMIT && storedSongs.some((entry) => audioCacheKey(entry) === key)) {
       while (recentAudioBytes + audio.size > RECENT_AUDIO_LIMIT) {
         const oldest = recentAudio.keys().next().value;

@@ -33,6 +33,7 @@ from .settings import (
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_STORED_AUDIO_BYTES = 50 * 1024 * 1024
+AUDIO_CACHE_CHUNK_BYTES = 1024 * 1024
 VERSION_NAME_MAX_LENGTH = 40
 SONG_REMARK_MAX_LENGTH = 80
 _CLIP_PARAMETERS = ("clip_start", "clip_duration", "auto_clip_start")
@@ -883,21 +884,28 @@ class SongLibrary:
         _, path, snapshot = stored
         if snapshot.st_size > MAX_STORED_AUDIO_BYTES:
             raise SettingsError("歌库音频超过 50 MiB，无法预览。", 413)
-        return path, _audio_revision(path, snapshot)
+        return path, _audio_revision(path, snapshot), snapshot.st_size
 
-    def read_audio(self, path, revision):
+    def read_audio(self, path, revision, byte_range=None):
         try:
             with path.open("rb") as audio:
-                data = audio.read(MAX_STORED_AUDIO_BYTES + 1)
+                length = MAX_STORED_AUDIO_BYTES + 1
+                if byte_range is not None:
+                    start, end = byte_range
+                    audio.seek(start)
+                    length = end - start + 1
+                data = audio.read(length)
                 snapshot = os.fstat(audio.fileno())
         except FileNotFoundError:
             raise SettingsError("歌库音频不存在。", 404) from None
-        if not data:
-            raise SettingsError("歌库音频为空。", 404)
-        if len(data) > MAX_STORED_AUDIO_BYTES:
+        if max(snapshot.st_size, len(data)) > MAX_STORED_AUDIO_BYTES:
             raise SettingsError("歌库音频超过 50 MiB，无法预览。", 413)
         if revision != _audio_revision(path, snapshot):
             raise SettingsError("歌库音频已更新，请重新试听或预载。", 409)
+        if byte_range is not None and len(data) != length:
+            raise SettingsError("歌库音频分段不完整，请重新读取。", 409)
+        if not data:
+            raise SettingsError("歌库音频为空。", 404)
         return base64.b64encode(data).decode("ascii")
 
     def delete(self, song):

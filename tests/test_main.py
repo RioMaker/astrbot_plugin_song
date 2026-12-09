@@ -570,6 +570,60 @@ async def test_versioned_audio_revalidates_without_reading_mp3_and_rejects_old_r
     assert (await plugin.route("library/audio")())["status"] == 401
 
 
+async def test_audio_cache_checks_access_and_revision_before_reusing_private_ranges(
+    plugin, monkeypatch
+):
+    monkeypatch.setattr(plugin.main.media, "validate_mp3", AsyncMock())
+    monkeypatch.setattr(plugin.main, "json_response", JSONResponse)
+    monkeypatch.setattr(plugin.main.library, "AUDIO_CACHE_CHUNK_BYTES", 4)
+    library = plugin.instance.library
+    song = await library.save_mp3(library.new_song({"title": "晴天"}), b"ID3abcdef")
+    audio = plugin.route("library/audio")
+    params = {"reference": song.reference, "revision": song.audio_revision}
+    read_audio = Mock(wraps=library.read_audio)
+    monkeypatch.setattr(library, "read_audio", read_audio)
+    plugin.request.query = {**params, "info": "1"}
+    info = await audio()
+    assert json.loads(info.body) == {"size_bytes": 9, "chunk_bytes": 4}
+    assert info.headers["cache-control"] == "no-store"
+    read_audio.assert_not_called()
+
+    chunks = []
+    etags = []
+    for byte_range in ("0-3", "4-7", "8-8"):
+        plugin.request.headers = {"Authorization": "Bearer test"}
+        plugin.request.query = {**params, "range": byte_range}
+        part = await audio()
+        assert part.headers["cache-control"] == "private, max-age=2592000, immutable"
+        assert set(part.headers["vary"].split(", ")) == {
+            "Authorization",
+            "Accept-Encoding",
+        }
+        etags.append(part.headers["etag"])
+        chunks.append(base64.b64decode(json.loads(part.body)["audio_base64"]))
+    assert b"".join(chunks) == b"ID3abcdef"
+    assert len(set(etags)) == 3
+    plugin.request.headers = {"If-None-Match": etags[-1]}
+    unchanged = await audio()
+    assert unchanged.status_code == 304 and not unchanged.body
+    assert "Cookie" in unchanged.headers["vary"]
+    assert read_audio.call_count == 3
+
+    for invalid in ("0-4", "8-9", "2-1", "-1-2", "x", ""):
+        plugin.request.query = {**params, "range": invalid}
+        assert (await audio())["status"] == 416
+    plugin.request.query = {"reference": song.reference, "range": "0-3"}
+    assert (await audio())["status"] == 400
+    await library.save_mp3(song, b"ID3ABCDEF", previous=song)
+    for query in ({"info": "1"}, {"range": "8-8"}):
+        plugin.request.query = {**params, **query}
+        assert (await audio())["status"] == 409
+        plugin.request.username = ""
+        assert (await audio())["status"] == 401
+        plugin.request.username = "admin"
+    assert read_audio.call_count == 3
+
+
 async def add_stored(plugin, **fields):
     plugin.request.payload = {
         "title": "晴天",
