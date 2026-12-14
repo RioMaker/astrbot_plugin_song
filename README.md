@@ -28,6 +28,18 @@ FlowBee 按歌名生成片段时，会在可读取的网易云候选中选择同
 
 要**离线安装模型**，将 `rmvpe.onnx` 放到 AstrBot 数据目录下的 `plugin_data/astrbot_plugin_song/pitch/rmvpe.onnx`。Docker 部署使用挂载的数据卷。下次自动移调时，插件会校验并加载这个文件。正确文件为 361,688,443 字节，SHA-256 为 `5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd`。[Hugging Face 下载](https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.onnx) · [魔搭下载](https://modelscope.cn/models/licyks/rvc-model/resolve/c443c93cffbeb98680f79607eaa9a2ff468cc450/rmvpe/rmvpe.onnx)
 
+### 网易云返回 -110 时的备用音源
+
+FlowBee 自动移调优先读取网易云直链。只有播放接口返回 `code=-110` 且没有直链时，插件才尝试用 [ncm-api](https://github.com/moeyy01/ncm-api) 按原歌曲 ID 查找完整音频，优先请求 320 kbps MP3。备用音频仅供本地 RMVPE 分析，提交给 FlowBee 的仍是网易云歌曲页面。手动移调、歌库播放和 Replicate 不调用这个服务。
+
+启用时，在 AstrBot **运行环境**中准备 Node.js 24 和 npm，在 AstrBot 根目录执行一次以下命令。自定义了数据目录时，请相应调整路径。
+
+```sh
+npm install --prefix ./data/plugin_data/astrbot_plugin_song/pitch/ncm-api --no-save --ignore-scripts --no-audit --no-fund --omit=dev @neteasecloudmusicapienhanced/api@4.41.1 @neteasecloudmusicapienhanced/unblockmusic-utils@0.4.6
+```
+
+插件按需启动本地 Node 子进程，不需要开放端口或填写账号。匹配服务会向第三方音源查询歌曲 ID。插件仅接收网易云音乐 CDN 上的文件，并对照该 ID 的歌曲详情核验文件大小，仍受 40 MiB 上限约束。若缺少依赖、返回试听或未通过核验，插件会继续尝试其他候选，指定 ID 时保留该版本。没有可用音源时沿用手动回退值。生成日志会记录尝试原因和实际采用的音质。
+
 ## 整首与片段额度
 
 在「演唱参数」把「生成范围」设为「整首优先」并保存。在线点歌先查歌库的整首版本。需要在线生成时，整首从原曲开头生成到结束。整首额度用完后，按片段设置尝试生成片段。「仅生成片段」继续使用片段额度。

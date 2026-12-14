@@ -184,6 +184,7 @@ async def _fetch_weights(path, report_progress):
 class PitchAnalyzer:
     def __init__(self, data_dir):
         self.model_path = data_dir / "rmvpe.onnx"
+        self.ncm_api_dir = data_dir / "ncm-api"
         self._lock = asyncio.Lock()
         self._rmvpe = None
         self._download_task = None

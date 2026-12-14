@@ -163,6 +163,14 @@ async def detail(session, song_id: str) -> Song | None:
         return None
 
 
+async def detail_rows(session, batch):
+    """Return raw metadata, including per-encoding sizes for the requested IDs."""
+    params = {"id": str(batch[0]), "ids": json.dumps(batch)}
+    payload = await asyncio.wait_for(_json(session, DETAIL_URL, params), timeout=5)
+    rows = payload.get("songs") if isinstance(payload, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
 async def details(session, song_ids):
     """Fetch known recordings in batches and retain results from completed requests."""
     requested = {song_id: int(song_id) for song_id in song_ids}
@@ -170,14 +178,10 @@ async def details(session, song_ids):
     found = {}
     for start in range(0, len(numbers), DETAIL_BATCH_SIZE):
         batch = numbers[start : start + DETAIL_BATCH_SIZE]
-        params = {"id": str(batch[0]), "ids": json.dumps(batch)}
         try:
-            payload = await asyncio.wait_for(
-                _json(session, DETAIL_URL, params), timeout=5
-            )
+            rows = await detail_rows(session, batch)
         except (aiohttp.ClientError, ValueError, asyncio.TimeoutError):
             break
-        rows = payload.get("songs") if isinstance(payload, dict) else None
         found.update((song.id, song) for song in _parse_songs(rows))
     return {
         song_id: found[str(number)]
@@ -441,11 +445,18 @@ async def download(session, song_id, target: Path, *, require_full=False):
     await download_audio(session, direct, target)
 
 
-async def download_audio(session, direct, target: Path):
+async def download_audio(session, direct, target: Path, *, verified_sizes=None):
     """Download a playback URL already resolved through the player API."""
     try:
-        async with session.get(direct, headers=HEADERS) as response:
+        options = {} if verified_sizes is None else {"allow_redirects": False}
+        async with session.get(direct, headers=HEADERS, **options) as response:
             response.raise_for_status()
+            if verified_sizes is not None and (
+                response.status != 200
+                or response.content_length is not None
+                and response.content_length not in verified_sizes
+            ):
+                raise MusicError("备用音源与原曲文件不匹配。")
             size = 0
             with target.open("wb") as handle:
                 async for chunk in response.content.iter_chunked(65536):
@@ -457,3 +468,6 @@ async def download_audio(session, direct, target: Path):
         raise MusicError("下载歌曲失败，请稍后再试。") from exc
     if size == 0:
         raise MusicError("下载到的歌曲为空，请换一首。")
+    if verified_sizes is not None and size not in verified_sizes:
+        raise MusicError("备用音源与原曲文件不匹配。")
+    return size

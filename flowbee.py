@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import netease
+from . import ncm_api, netease
 from .library import MAX_STORED_AUDIO_BYTES
 from .pitch import InsufficientPitch, PitchError, PitchResult, manual_shift
 from .request_history import generation_step
@@ -281,7 +281,14 @@ async def _log_pitch_source_issue(song_id, reason):
 
 
 async def _source_for_pitch(
-    session, token, payload, target, *, auto_clip_start=False, full_seconds=None
+    session,
+    token,
+    payload,
+    target,
+    *,
+    auto_clip_start=False,
+    full_seconds=None,
+    ncm_dir=None,
 ):
     song_id = netease.song_id_from_url(payload.get("url"))
     if song_id:
@@ -299,6 +306,29 @@ async def _source_for_pitch(
                 candidate_id, f"播放接口读取失败（{_request_error_detail(exc)}）"
             )
             continue
+        sizes = None
+        if not source.url and source.code == -110 and ncm_dir is not None:
+            await generation_step(
+                f"网易云 {candidate_id} 未提供直链（code=-110），尝试 ncm-api 备用音源。"
+            )
+            try:
+                source, sizes = await ncm_api.resolve(session, ncm_dir, candidate_id)
+            except (
+                netease.MusicError,
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                ValueError,
+                OSError,
+            ) as exc:
+                detail = (
+                    str(exc)
+                    if isinstance(exc, netease.MusicError)
+                    else _request_error_detail(exc)
+                )
+                reason = await _log_pitch_source_issue(
+                    candidate_id, f"播放受限（code=-110），ncm-api 失败（{detail}）"
+                )
+                continue
         if not source.url:
             code = f"（接口 code={source.code}）" if source.code is not None else ""
             reason = await _log_pitch_source_issue(
@@ -366,8 +396,9 @@ async def _source_for_pitch(
             )
             continue
         try:
-            await asyncio.wait_for(
-                netease.download_audio(session, source.url, target), 45
+            options = {} if sizes is None else {"verified_sizes": sizes}
+            size = await asyncio.wait_for(
+                netease.download_audio(session, source.url, target, **options), 45
             )
         except (netease.MusicError, asyncio.TimeoutError) as exc:
             detail = (
@@ -375,10 +406,15 @@ async def _source_for_pitch(
                 if isinstance(exc, netease.MusicError) and exc.__cause__ is None
                 else _request_error_detail(exc.__cause__ or exc)
             )
+            origin = "ncm-api 备用" if sizes is not None else ""
             reason = await _log_pitch_source_issue(
-                candidate_id, f"音频下载失败（{detail}）"
+                candidate_id, f"{origin}音频下载失败（{detail}）"
             )
             continue
+        if sizes is not None:
+            await generation_step(
+                f"网易云 {candidate_id} 已通过 ncm-api 获取原唱（{sizes[size]}），文件大小与原曲一致。"
+            )
         starts = [clamped]
         if auto_clip_start and not timestamps:
             await generation_step(
@@ -419,6 +455,7 @@ async def _set_automatic_pitch(
                     original,
                     auto_clip_start=auto_clip_start,
                     full_seconds=full_seconds,
+                    ncm_dir=analyzer.ncm_api_dir,
                 ),
                 75,
             )
