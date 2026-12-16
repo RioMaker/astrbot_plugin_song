@@ -5,6 +5,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from importlib import import_module
 from pathlib import Path
 
 import aiohttp
@@ -110,7 +111,14 @@ class Singer:
                     pass
 
     async def sing(
-        self, settings, query, voice, mix=None, *, skip_concurrency_limit=False
+        self,
+        settings,
+        query,
+        voice,
+        mix=None,
+        *,
+        skip_concurrency_limit=False,
+        detune_cents=None,
     ):
         token = settings.generation_key()
         if not token:
@@ -123,10 +131,24 @@ class Singer:
         self.status["active"] = self.active
         job = uuid.uuid4().hex
         target = self.output_dir / f"{job}.mp3"
-        cover = None
+        ready = False
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(self._cleanup)
+            if detune_cents:
+                await generation_step("正在准备跑调清唱所需的音高分析模型。")
+                try:
+                    # SciPy's first import can take seconds on the bot host.
+                    detune = await asyncio.to_thread(
+                        import_module, ".detune", __package__
+                    )
+                except ImportError as exc:
+                    raise SingError(
+                        "无法加载跑调依赖，请检查 NumPy、SciPy 安装。"
+                    ) from exc
+                if not media.ffmpeg_path():
+                    raise SingError("服务器未安装 ffmpeg，无法生成跑调清唱。")
+                await self.pitch_analyzer.prepare_detune()
             session = await self.session()
             if settings.generation_provider == "flowbee":
                 cover = await self._sing_flowbee(
@@ -135,6 +157,10 @@ class Singer:
             else:
                 cover = await self._sing_replicate(
                     session, token, settings, query, voice, mix, target
+                )
+            if detune_cents:
+                await detune.process(
+                    target, self.pitch_analyzer, settings, detune_cents
                 )
             if cover.title_from_query and cover.netease_id:
                 song = await netease.detail(session, cover.netease_id)
@@ -145,18 +171,20 @@ class Singer:
                         artist=cover.artist or song.artist,
                         title_from_query=False,
                     )
+            ready = True
         except (
             netease.MusicError,
             media.MediaError,
             ReplicateError,
             flowbee.FlowBeeError,
+            PitchError,
         ) as exc:
             self.status["last_error"] = str(exc)
             raise SingError(str(exc)) from exc
         finally:
             self.active -= 1
             self.status["active"] = self.active
-            if cover is None:
+            if not ready:
                 with suppress(OSError):
                     target.unlink(missing_ok=True)
         self.status["last_error"] = ""

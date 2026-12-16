@@ -150,3 +150,67 @@ async def decode_for_pitch(source: Path, start: int, duration: int):
     if not audio:
         raise MediaError("ffmpeg 未从原唱解码出片段音频。")
     return audio
+
+
+async def _voice_conversion(target, *args):
+    exe = ffmpeg_path()
+    if not exe:
+        raise MediaError("服务器未安装 ffmpeg，无法处理跑调清唱。")
+    process = await asyncio.create_subprocess_exec(
+        exe,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "file",
+        *args,
+        str(target),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await _communicate(process, 90, "处理跑调音频超时。")
+    if process.returncode or not target.is_file() or not target.stat().st_size:
+        raise MediaError("转换跑调清唱失败，请检查 ffmpeg 的 MP3 支持。")
+
+
+async def detune_pcm(source, target, rate, duration):
+    await _voice_conversion(
+        target,
+        "-f",
+        "mp3",
+        "-i",
+        str(source),
+        "-map",
+        "0:a:0",
+        "-t",
+        str(duration),
+        "-ac",
+        "1",
+        "-ar",
+        str(rate),
+        "-f",
+        "f32le",
+    )
+
+
+async def encode_detuned(source, target, rate, gain):
+    await _voice_conversion(
+        target,
+        "-f",
+        "f32le",
+        "-ar",
+        str(rate),
+        "-ac",
+        "1",
+        "-i",
+        str(source),
+        "-af",
+        f"volume={gain:.8f}",
+        "-ar",
+        "48000",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "160k",
+    )

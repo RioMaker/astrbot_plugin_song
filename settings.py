@@ -8,7 +8,7 @@ from string import Formatter
 from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "astrbot_plugin_song"
-VERSION = "0.12.2"
+VERSION = "0.13.0"
 DEFAULT_MODEL = "zsxkib/realistic-voice-cloning"
 TOKEN_ENV = "REPLICATE_API_TOKEN"
 FLOWBEE_KEY_ENV = "FLOWBEE_API_KEY"
@@ -24,6 +24,7 @@ VOLUME_MAX = 12
 CLIP_START_MAX = 3600
 PITCH_MIN = -24
 PITCH_MAX = 24
+DETUNE_MAX_CENTS = 200
 PITCH_OFFSETS = {
     "no-change": 0,
     "male-to-female": 12,
@@ -144,6 +145,11 @@ class Settings:
     pitch: int = 0
     pitch_mode: str = "no-change"
     auto_pitch: bool = False
+    detune_cents: int = 100
+    detune_limit_cents: int = DETUNE_MAX_CENTS
+    detune_drift_percent: int = 14
+    detune_transition_ms: int = 75
+    detune_reverb: bool = True
     instrumental_volume: int = VOLUME_MIN
     backup_vocals_volume: int = VOLUME_MIN
     allow_user_mix: bool = True
@@ -576,6 +582,7 @@ def validate_patch(values, strict_voices=True):
         "manual_full_upgrade",
         "auto_clip_start",
         "auto_pitch",
+        "detune_reverb",
     ):
         if key in result and type(result[key]) is not bool:
             raise SettingsError(f"{key} 必须为开关值。")
@@ -598,6 +605,19 @@ def validate_patch(values, strict_voices=True):
     ):
         if key in result:
             _number(result[key], key, minimum, maximum)
+    for key, label, minimum, maximum in (
+        ("detune_limit_cents", "跑调幅度上限（音分）", 1, DETUNE_MAX_CENTS),
+        (
+            "detune_cents",
+            "默认跑调幅度（音分）",
+            1,
+            result.get("detune_limit_cents", DETUNE_MAX_CENTS),
+        ),
+        ("detune_transition_ms", "跑调过渡时长（毫秒）", 20, 150),
+        ("detune_drift_percent", "音内波动比例（%）", 0, 50),
+    ):
+        if key in result:
+            _number(result[key], label, minimum, maximum)
     if result.get("pitch_semitones") is not None:
         _number(result["pitch_semitones"], "升降调（半音）", PITCH_MIN, PITCH_MAX)
     if "pitch_mode" in result:

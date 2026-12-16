@@ -8,6 +8,7 @@ const settingsLinks = [...$("settings-nav").querySelectorAll("a")];
 const settingsIntros = {
   "settings-access": "管理群聊和私聊的点歌权限。",
   "settings-generation": "歌库没有匹配曲目时，按这里保存的设置生成翻唱。",
+  "settings-special": "仅在点歌指令末尾加上 -跑调 时启用。普通点歌保持原样。",
 };
 const compactLibrary = window.matchMedia("(max-width: 1000px)");
 const compactPreview = window.matchMedia("(max-width: 760px), (max-height: 420px)");
@@ -28,6 +29,8 @@ const NUMBERS = [
   ["timeout", "prediction_timeout_seconds"], ["clip-start", "clip_start"],
   ["clip-duration", "clip_duration"], ["instrumental", "instrumental_volume"],
   ["backup", "backup_vocals_volume"], ["cooldown", "cooldown_seconds"],
+  ["detune-cents", "detune_cents"], ["detune-limit", "detune_limit_cents"],
+  ["detune-drift", "detune_drift_percent"], ["detune-transition", "detune_transition_ms"],
   ["per-user", "per_user_daily"], ["per-group", "per_group_daily"], ["total", "total_daily"],
   ["spontaneous-daily-limit", "spontaneous_daily_limit"],
   ["clip-per-user", "clip_per_user_daily"], ["clip-per-group", "clip_per_group_daily"],
@@ -324,6 +327,7 @@ function renderRequestDetail(record) {
   $("request-generation").hidden = !provider;
   renderRequestFacts("request-generation-fields", [
     ["生成平台", PROVIDER_NAMES[provider]],
+    ["特殊生成", generation.detune_cents ? `跑调清唱 ±${generation.detune_cents} 音分 · 不入库` : ""],
     ["演唱音色", generation.voice || song.voice],
     ["生成范围", parameters.full_song == null ? "" : parameters.full_song ? "整首" : "片段"],
     ["开始时间", requestTime(generation.started_at)],
@@ -927,6 +931,18 @@ function renderUsage(usage = usageSnapshot) {
     body.replaceChildren(contents);
   }
 }
+function renderDetune() {
+  const limit = $("detune-limit");
+  const cents = $("detune-cents");
+  const max = limit.validity.valid ? limit.valueAsNumber : 200;
+  cents.max = String(max);
+  const valid = limit.validity.valid && cents.validity.valid;
+  $("detune-badge").textContent = valid ? `默认 ±${cents.value} 音分` : "请检查幅度";
+  $("detune-help").textContent = `请输入 1～${max} 之间的整数。`;
+  $("detune-help").classList.toggle("error", !cents.validity.valid);
+  $("detune-example").textContent = `/点歌 #1 -跑调${Math.min(max, 100)}`;
+}
+
 function render(next) {
   state = next;
   const s = state.settings;
@@ -983,6 +999,8 @@ function render(next) {
   renderPitch("pitch", s);
   $("pitch-strategy").value = s.auto_pitch ? "auto" : "manual";
   for (const [id, key] of NUMBERS) $(id).value = s[key];
+  $("detune-reverb").checked = s.detune_reverb;
+  renderDetune();
   $("singing-range").value = s.full_song ? "full" : "clip";
   $("manual-full-upgrade").checked = s.manual_full_upgrade !== false;
   $("clip-start-mode").value = s.auto_clip_start ? "auto" : "fixed";
@@ -1152,6 +1170,7 @@ function changes() {
     library_shorten_titles: $("library-shorten-titles").checked,
     allow_private: $("allow-private").checked,
     allow_user_mix: $("allow-user-mix").checked,
+    detune_reverb: $("detune-reverb").checked,
     allowed_group_ids: idList("groups"),
     admin_qq_ids: idList("admin-qq-ids"),
     spontaneous_group_enabled: $("spontaneous-group-enabled").checked,
@@ -1205,6 +1224,7 @@ $("settings-form").addEventListener("input", (event) => {
   if (event.target.closest("[data-nodirty]")) return;
   markDirty();
   if (event.target.id === "groups") renderGroupWhitelist();
+  if (["detune-limit", "detune-cents"].includes(event.target.id)) renderDetune();
   if (event.target.id === "default-voice") renderVoices();
   if (["flowbee-voice", "online-flowbee-voice"].includes(event.target.id)) selectFlowbeeDefault(event.target.value);
   if (["singing-range", "clip-start-mode"].includes(event.target.id)) renderSingingRange();

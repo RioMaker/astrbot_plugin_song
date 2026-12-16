@@ -291,7 +291,22 @@ class PitchAnalyzer:
             return PitchError("音高分析模型缓存无法读写，请检查目录权限")
         return PitchError("音高分析模型缓存读写失败，请检查缓存路径")
 
-    async def analyze(self, path, vocal_range, *, start, duration, expected):
+    async def _load_model(self):
+        if self._rmvpe is None:
+            await self._ensure_weights()
+            self._rmvpe = await asyncio.to_thread(_Rmvpe, self.model_path)
+
+    async def prepare_detune(self):
+        """Fail before paying for a cover if local pitch detection is unavailable."""
+        async with self._lock:
+            try:
+                await self._load_model()
+            except PitchError:
+                raise
+            except Exception as exc:
+                raise PitchError(f"无法加载 RMVPE（{type(exc).__name__}）") from exc
+
+    async def _extract(self, path, start, duration, expected, *, contour=False):
         async with self._lock:
             try:
                 pcm = await media.decode_for_pitch(path, start, duration)
@@ -300,12 +315,12 @@ class PitchAnalyzer:
                     raise PitchError(
                         f"原唱片段只解码出 {decoded_seconds:g} 秒，需要 {expected:g} 秒音频"
                     )
-                if self._rmvpe is None:
-                    await self._ensure_weights()
+                await self._load_model()
                 cancel = threading.Event()
-                work = asyncio.create_task(asyncio.to_thread(self._notes, pcm, cancel))
+                extract = self._rmvpe.contour if contour else self._rmvpe.notes
+                work = asyncio.create_task(asyncio.to_thread(extract, pcm, cancel))
                 try:
-                    notes = await asyncio.shield(work)
+                    return await asyncio.shield(work), len(pcm) // (4 * _HOP)
                 except asyncio.CancelledError:
                     cancel.set()
                     await asyncio.gather(work, return_exceptions=True)
@@ -321,8 +336,15 @@ class PitchAnalyzer:
             except Exception as exc:
                 _logger.warning("RMVPE 运行失败（%s）", type(exc).__name__)
                 raise PitchError(f"RMVPE 音高分析失败（{type(exc).__name__}）") from exc
+
+    async def vocal_contour(self, path, duration):
+        contour, _ = await self._extract(path, 0, duration, 0, contour=True)
+        return contour
+
+    async def analyze(self, path, vocal_range, *, start, duration, expected):
+        notes, total = await self._extract(path, start, duration, expected)
         frames = sum(notes.values())
-        minimum = max(100, len(pcm) / (4 * _HOP) * 0.035)
+        minimum = max(100, total * 0.035)
         if frames < minimum:
             frame_seconds = _HOP / _SAMPLE_RATE
             raise InsufficientPitch(
@@ -330,11 +352,6 @@ class PitchAnalyzer:
                 f"可靠音高，至少需要 {minimum * frame_seconds:.2f} 秒"
             )
         return choose_shift(notes, vocal_range)
-
-    def _notes(self, pcm, cancel):
-        if self._rmvpe is None:
-            self._rmvpe = _Rmvpe(self.model_path)
-        return self._rmvpe.notes(pcm, cancel)
 
 
 class _Rmvpe:
@@ -388,7 +405,7 @@ class _Rmvpe:
         midi = 69 + 12 * np.log2(10 / 440) + (1997.3794 + 20 * center) / 100
         return np.where(salience.max(axis=1) >= _CONFIDENCE, midi, np.nan)
 
-    def notes(self, pcm, cancel):
+    def contour(self, pcm, cancel):
         np = self.np
         audio = np.frombuffer(pcm, dtype="<f4")
         frames = len(audio) // _HOP
@@ -402,9 +419,11 @@ class _Rmvpe:
             right = min(frames, end + _CONTEXT_FRAMES)
             estimate = self._estimate(audio[left * _HOP : right * _HOP])
             contour.append(estimate[start - left : end - left])
-        if not contour:
-            return Counter()
-        contour = np.concatenate(contour)
+        return np.concatenate(contour) if contour else np.empty(0)
+
+    def notes(self, pcm, cancel):
+        np = self.np
+        contour = self.contour(pcm, cancel)
         voiced = np.isfinite(contour)
         continuous = voiced[:-1] & voiced[1:] & (np.abs(np.diff(contour)) <= 1.5)
         segments = np.split(contour, np.flatnonzero(~continuous) + 1)

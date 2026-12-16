@@ -63,6 +63,7 @@ from .usage import UsageLog
 from .voice_files import MAX_VOICE_FILE_BYTES
 
 _EFFECT_ARGUMENT = re.compile(r"\s+[|｜]\s+|\s+(?:带)?伴奏(?:[+-]?\d+)?$")
+_DETUNE_ARGUMENT = re.compile(r"(?<!\S)-跑调")
 LIBRARY_PAGE_SIZE = 12
 LIBRARY_COMMAND_PAGE_SIZE = 100
 LIBRARY_SCOPE_LABELS = {"full": "整首", "clip": "片段", "unknown": ""}
@@ -74,7 +75,7 @@ LIBRARY_SEARCH_TIMEOUT = 4
 GROUP_LIST_TIMEOUT = 3
 SPONTANEOUS_SEND_TIMEOUT = 60
 DENIED_TOOL = "当前会话没有开通点歌功能，请告诉用户需要管理员开通。"
-SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。可以用 /歌库 查看歌曲编号。"
+SING_USAGE = "请发送 /点歌 歌名 或 /点歌 #1。跑调清唱用 /点歌 歌名 -跑调。可以用 /歌库 查看歌曲编号。"
 SING_FAILED = "❌ 点歌失败，请稍后再试。"
 LIBRARY_MISS = "歌库里没有匹配的成品。可以用 /歌库 查看歌曲编号。"
 SELECTION_UNAVAILABLE = "当前无法按所选设置点歌，请使用默认设置重试。"
@@ -83,6 +84,23 @@ SELECTION_UNAVAILABLE = "当前无法按所选设置点歌，请使用默认设�
 def command_arg(event, name):
     text = (getattr(event, "message_str", "") or "").strip().lstrip("/／").strip()
     return text[len(name) :].strip() if text.startswith(name) else text
+
+
+def _detune_argument(song, settings):
+    marker = _DETUNE_ARGUMENT.search(song)
+    if not marker:
+        return song, None
+    query, value = song[: marker.start()].strip(), song[marker.end() :].strip()
+    if not query:
+        raise SettingsError(SING_USAGE)
+    if not value:
+        return query, settings.detune_cents
+    limit = settings.detune_limit_cents
+    if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= limit:
+        raise SettingsError(
+            f"跑调幅度须为 1～{limit} 的整数（音分），例如 /点歌 歌名 -跑调{settings.detune_cents}。"
+        )
+    return query, int(value)
 
 
 def _library_matches(songs, argument, *, include_voice, scope):
@@ -419,6 +437,16 @@ class SongPlugin(Star):
     async def _resolve_song_request(
         self, event, settings, song, voice_name, mix, request_id, *, command_request
     ):
+        detune_cents = None
+        if command_request:
+            try:
+                song, detune_cents = _detune_argument(song, settings)
+            except SettingsError as exc:
+                return await self._skip_song_request(request_id, str(exc))
+            if detune_cents and settings.library_only:
+                return await self._skip_song_request(
+                    request_id, "跑调清唱需要在线生成，当前仅允许播放歌库。"
+                )
         reference = library.is_reference(song)
         mix = mix if settings.allow_user_mix and mix else {}
         mix_key = ""
@@ -491,6 +519,7 @@ class SongPlugin(Star):
                         request_id,
                         command_request=command_request,
                         source_song=source,
+                        detune_cents=detune_cents,
                     )
             # Keep playback and library edits available during the online lookup.
             source = await self._lookup_recording(song)
@@ -520,6 +549,7 @@ class SongPlugin(Star):
         *,
         command_request,
         source_song,
+        detune_cents=None,
     ):
         reference = library.is_reference(song)
         include_voice = not (event.get_group_id() or command_request)
@@ -533,10 +563,39 @@ class SongPlugin(Star):
                 f"{item.command_reference} {item.label(include_voice=include_voice)}"
                 for item in matches[:5]
             )
+            suffix = f" -跑调{detune_cents}" if detune_cents else ""
             return await self._skip_song_request(
-                request_id, f"歌库匹配到多首歌曲，可用 /点歌 #编号 选择一首。\n{listed}"
+                request_id,
+                f"歌库匹配到多首歌曲，可用 /点歌 #编号{suffix} 选择一首。\n{listed}",
             )
         track = matches[0] if matches else None
+        if detune_cents:
+            # Use the recording as a source only. Never transpose a stored mix,
+            # fall back to normal playback or promote a clip during this request.
+            if reference and not track:
+                return await self._skip_song_request(request_id, LIBRARY_MISS)
+            if track and track.netease_id:
+                song = f"https://music.163.com/song?id={track.netease_id}"
+            elif track:
+                song = f"{track.title} {track.artist}".strip()
+            settings = replace(
+                settings,
+                instrumental_volume=VOLUME_MIN,
+                backup_vocals_volume=VOLUME_MIN,
+            )
+            return await self._submit(
+                event,
+                settings,
+                song,
+                "",
+                {},
+                f"detune:{detune_cents}",
+                None,
+                request_id,
+                command_request=True,
+                include_voice=include_voice,
+                detune_cents=detune_cents,
+            )
         by_number = track is not None and track.command_reference == song
         if (
             track
@@ -627,6 +686,7 @@ class SongPlugin(Star):
         *,
         command_request,
         include_voice,
+        detune_cents=None,
     ):
         """Reserve quota and start an online job while holding the library lock."""
         is_admin = self._is_admin(settings, event)
@@ -717,7 +777,11 @@ class SongPlugin(Star):
         )
         if key in self._generating:
             await self.usage.release(ticket)
-            pending = "这首歌正在生成，完成后可以从歌库点播。"
+            pending = (
+                "这首歌的跑调清唱正在生成，请稍后再试。"
+                if detune_cents
+                else "这首歌正在生成，完成后可以从歌库点播。"
+            )
             if clip:
                 return self._play_stored(
                     event, settings, clip, include_voice, request_id, reason=pending
@@ -730,6 +794,8 @@ class SongPlugin(Star):
             "parameters": library.version_parameters(settings, mix),
             "timeout_seconds": settings.prediction_timeout_seconds,
         }
+        if detune_cents:
+            generation["detune_cents"] = detune_cents
         try:
             await self._update_song_request(
                 request_id,
@@ -757,6 +823,7 @@ class SongPlugin(Star):
                 include_voice,
                 request_id=request_id,
                 generation=generation,
+                detune_cents=detune_cents,
                 key=key,
                 alias=alias,
                 mix_key=mix_key,
@@ -767,6 +834,8 @@ class SongPlugin(Star):
         if command_request:
             platform = GENERATION_PROVIDERS[settings.generation_provider]
             pending = settings.sing_pending_reply.format(platform=platform)
+            if detune_cents:
+                pending += f"\n跑调清唱 · 逐音随机 ±{detune_cents} 音分，仅本次发送。"
         else:
             pending = "已开始生成，完成后音频会自动发送到当前会话，请告诉用户稍等。"
         return f"{notice}\n本次生成片段。\n{pending}" if notice else pending
@@ -817,6 +886,7 @@ class SongPlugin(Star):
         *,
         request_id,
         generation,
+        detune_cents,
         key,
         alias,
         mix_key,
@@ -838,9 +908,23 @@ class SongPlugin(Star):
             self._queued -= 1
             waiting_to_start = False
             with capture_generation(partial(self._update_song_request, request_id)):
+                special = {"detune_cents": detune_cents} if detune_cents else {}
                 cover = await self.singer.sing(
-                    settings, query, voice, mix, skip_concurrency_limit=ticket is None
+                    settings,
+                    query,
+                    voice,
+                    mix,
+                    skip_concurrency_limit=ticket is None,
+                    **special,
                 )
+            if detune_cents:
+                # This task owns the temporary file through delivery. Clean it
+                # up even on cancellation or a failure while recording usage.
+                def remove_audio(_task):
+                    with suppress(OSError):
+                        cover.path.unlink(missing_ok=True)
+
+                asyncio.current_task().add_done_callback(remove_audio)
             elapsed_seconds = monotonic() - started_at
             generation.update(
                 finished_at=now_ms(), elapsed_seconds=round(elapsed_seconds, 3)
@@ -852,19 +936,21 @@ class SongPlugin(Star):
                     artist=clip.artist or cover.artist,
                     title_from_query=False,
                 )
-            entry = self.library.online_song(
-                cover,
-                alias,
-                voice,
-                mix_key,
-                settings,
-                mix,
-                created_at_ns=created_at_ns,
-            )
-            await self._update_song_request(
-                request_id, message="正在将生成的音频保存到歌库。"
-            )
-            stored = await self._save_cover(entry, cover.path, clip)
+            stored = None
+            if not detune_cents:
+                entry = self.library.online_song(
+                    cover,
+                    alias,
+                    voice,
+                    mix_key,
+                    settings,
+                    mix,
+                    created_at_ns=created_at_ns,
+                )
+                await self._update_song_request(
+                    request_id, message="正在将生成的音频保存到歌库。"
+                )
+                stored = await self._save_cover(entry, cover.path, clip)
             await self.usage.commit(ticket)
         except SingError as exc:
             failure_log = _history_generation_error(exc, settings)
@@ -919,22 +1005,40 @@ class SongPlugin(Star):
             source_preview=cover.preview_only,
             pitch_label=cover.pitch_result.label() if cover.pitch_result else "",
         )
+        snapshot = (
+            _request_song_snapshot(stored)
+            if stored
+            else {
+                "title": cover.title,
+                "original_title": cover.title,
+                "artist": cover.artist,
+                "voice": cover.voice,
+                "netease_id": cover.netease_id,
+                "scope": "full" if settings.full_song else "clip",
+                "reference": "",
+            }
+        )
         await self._update_song_request(
             request_id,
             status="generated",
-            song=_request_song_snapshot(stored),
+            song=snapshot,
             generation=generation,
             delivery="pending",
-            message="生成成功，音频已入库。",
+            message="跑调清唱生成成功，仅本次发送。"
+            if detune_cents
+            else "生成成功，音频已入库。",
         )
-        title = stored.remark or cover.title
+        remark = stored.remark if stored else ""
+        title = remark or cover.title
         track = f"《{title}》"
-        if event.get_group_id() and cover.title_from_query and not stored.remark:
+        if event.get_group_id() and cover.title_from_query and not remark:
             title = track = "点播歌曲"
         if cover.artist:
             track += f" — {cover.artist}"
         if not settings.full_song:
             track += " · 片段"
+        if detune_cents:
+            track += f" · 跑调清唱 ±{detune_cents} 音分"
         if include_voice:
             track += f"\n音色：{cover.voice}"
         message = settings.sing_ready_reply.format(
@@ -948,12 +1052,12 @@ class SongPlugin(Star):
         logger.info(
             "[点歌] %s 生成完成，曲目 %s，用时 %.1f 秒",
             GENERATION_PROVIDERS[settings.generation_provider],
-            entry.reference,
+            stored.reference if stored else "跑调清唱（不入库）",
             elapsed_seconds,
         )
         await self._send_text(event, message)
         await self._send_requested_audio(event, cover.path, request_id)
-        if entry.full_song:
+        if stored and stored.full_song:
             await self._cleanup_clips(stored)
 
     async def _save_cover(self, entry, path, clip):
@@ -2037,8 +2141,10 @@ class SongPlugin(Star):
         )
         queries = {source.query, library.text_key(source_query)} - {""}
         return any(
-            full and (recording == source.recording_key or query in queries)
-            for (query, _, _, full), (_, recording) in self._generating.items()
+            full
+            and not mix.startswith("detune:")
+            and (recording == source.recording_key or query in queries)
+            for (query, _, mix, full), (_, recording) in self._generating.items()
         )
 
     def _start_library_job(self, song, settings, *, previous=None):

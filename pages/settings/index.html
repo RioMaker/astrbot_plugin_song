@@ -25,6 +25,7 @@
         <a href="#settings-spontaneous">随心唱</a>
         <a href="#settings-holiday">节日歌曲</a>
         <a href="#settings-generation">在线生成</a>
+        <a href="#settings-special">特殊生成</a>
         <a href="#settings-pitch-model">音高分析模型</a>
         <a href="#settings-usage">额度与用量</a>
         <a href="#settings-replies">点歌回复</a>
@@ -301,6 +302,47 @@
               <p id="pitch-model-link" class="help" hidden><a href="#settings-pitch-model">管理音高分析模型</a></p>
               <p class="help">-60 dB 为静音（纯人声），0 为原始音量。</p>
               <label class="check-row"><input id="allow-user-mix" type="checkbox">允许通过 AI 对话指定伴奏 / 和声</label>
+              <p class="help"><a href="#settings-special">设置 /点歌 的跑调清唱 ›</a></p>
+            </section>
+          </div>
+
+          <div id="settings-special" class="settings-group" data-settings-panel hidden>
+            <section class="panel" aria-labelledby="detune-heading">
+              <div class="section-head">
+                <h2 id="detune-heading">逐音随机跑调</h2>
+                <span class="badge" id="detune-badge" aria-live="polite"></span>
+              </div>
+              <p class="help">每个音独立随机偏高或偏低。100 音分等于一个半音。</p>
+              <div class="grid two">
+                <div>
+                  <label class="label" for="detune-cents">默认幅度（音分）</label>
+                  <input type="number" id="detune-cents" min="1" max="200" step="1" required aria-describedby="detune-help">
+                  <p class="help" id="detune-help"></p>
+                </div>
+                <div>
+                  <label class="label" for="detune-limit">可指定的上限（音分）</label>
+                  <input type="number" id="detune-limit" min="1" max="200" step="1" required aria-describedby="detune-limit-help">
+                  <p class="help" id="detune-limit-help">1～200 的整数。超出上限会提示范围，不消耗额度。</p>
+                </div>
+                <div>
+                  <label class="label" for="detune-drift">音内波动比例（%）</label>
+                  <input type="number" id="detune-drift" min="0" max="50" step="1" required aria-describedby="detune-drift-help">
+                  <p class="help" id="detune-drift-help">0～50。设为 0 时，每个音只抽取一次偏差。调高会让长音缓慢起伏，总偏差仍在指定幅度内。</p>
+                </div>
+                <div>
+                  <label class="label" for="detune-transition">音与音之间的过渡（毫秒）</label>
+                  <input type="number" id="detune-transition" min="20" max="150" step="1" required aria-describedby="detune-transition-help">
+                  <p class="help" id="detune-transition-help">20～150。数值越大，音高变化越平滑。建议从 75 毫秒开始。</p>
+                </div>
+              </div>
+              <label class="check-row"><input type="checkbox" id="detune-reverb">添加轻微混响，让清唱尾音自然衔接</label>
+            </section>
+            <section class="panel" aria-labelledby="special-command-heading">
+              <h2 id="special-command-heading">点歌示例</h2>
+              <p><code>/点歌 晴天 -跑调</code> 使用默认幅度</p>
+              <p><code id="detune-example">/点歌 #1 -跑调100</code> 只为本次点歌指定幅度</p>
+              <p class="help">每次都按<a href="#settings-generation">在线生成</a>的音色、选段和移调设置重新生成清唱，关闭伴奏与和声。沿用在线权限、额度与冷却，只发送到当前会话，不加入歌库。</p>
+              <p class="help">需要 <a href="#settings-pitch-model">RMVPE 音高分析模型</a>。首次使用会自动下载，也可提前准备。</p>
             </section>
           </div>
 
@@ -311,7 +353,7 @@
                 <span id="pitch-model-status" class="badge" role="status">正在读取…</span>
               </div>
               <h3>RMVPE <code>rmvpe.onnx</code></h3>
-              <p class="help">用于自动移调前的原唱音高分析。可提前下载到 AstrBot 服务器。</p>
+              <p class="help">用于自动移调和跑调清唱的音高分析。可提前下载到 AstrBot 服务器。</p>
               <p id="pitch-model-size" class="help"></p>
               <progress id="pitch-model-progress" class="pitch-model-progress" aria-label="模型下载进度" hidden></progress>
               <p id="pitch-model-error" class="help error" role="status" hidden></p>
